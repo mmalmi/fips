@@ -79,9 +79,9 @@ go test -mod=readonly portal.go payments.go settings.go routing.go guest_test.go
 
 Routing tests substitute command boundaries; they check ownership, teardown order and failures, not the live kernel or OpenWrt service lifecycle. Cross-compilation alone does not establish router acceptance. Rebuild the APK from the changed source and repeat stop/uninstall, connection and phone-payment checks before deployment; earlier package evidence applies only to its recorded source manifest.
 
-On a root-owned Linux staging filesystem, provide the hash of the input source manifest and run the package builder. The verified Alpine aarch64 apk-tools-static 3.0.8-r0 archive has SHA-256 `8b5da539b70bb9dfca6567d336821bb316193544fd420213784584f285e99bb1`; its extracted `sbin/apk.static` has SHA-256 `0b5895ca7d881b2cf7af67cfae9e1629f602f7242b92a038243689527b86732c`. The APK records both the manifest digest and executable digest in `/usr/share/freedom-guest/build.json`. Inspect the APK and verify its digest before private installation. Distribution via a public feed uses the release owner's signing and provenance checks.
+On a root-owned Linux staging filesystem, provide the hash of the input source manifest and run the package builder. The verified Alpine aarch64 apk-tools-static 3.0.8-r0 archive has SHA-256 `8b5da539b70bb9dfca6567d336821bb316193544fd420213784584f285e99bb1`; its extracted `sbin/apk.static` has SHA-256 `0b5895ca7d881b2cf7af67cfae9e1629f602f7242b92a038243689527b86732c`. The 0.1.0-r3 package uses Alpine aarch64 apk-tools-static 3.0.9-r0. Its archive SHA-256 is `1f4c822fd14e8eb51ba27e17d5a1649aef33c91611c77eddeb318e8f2cb57fb1` and its executable SHA-256 is `aae57532c73dda4a06c27e6f3ebd40ac748fd35f3388dd79ca6b211aae455d2d`. The APK records both the manifest digest and executable digest in `/usr/share/freedom-guest/build.json`. Inspect the APK and verify its digest before private installation. Distribution via a public feed uses the release owner's signing and provenance checks.
 
 ```sh
 ./build-apk.sh /path/to/apk.static /tmp/freedom-guest aarch64_cortex-a53 \
-  0.1.0-r1 "$SOURCE_SHA256" /tmp/freedom-guest-0.1.0-r1.apk
+  0.1.0-r3 "$SOURCE_SHA256" /tmp/freedom-guest-0.1.0-r3.apk
 ```
