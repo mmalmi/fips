@@ -159,7 +159,8 @@ mod portable_io_tests {
     fn portable_send_preserves_datagram_boundaries_order_and_ready_batch_tail() {
         for bind in ["127.0.0.1:0", "[::1]:0"] {
             let sender = UdpRawSocket::open(bind.parse().unwrap(), 65536, 65536).unwrap();
-            let receiver = UdpRawSocket::open(bind.parse().unwrap(), 65536, 1024 * 1024).unwrap();
+            // The receiver must hold the whole burst, including per-datagram kernel overhead.
+            let receiver = UdpRawSocket::open(bind.parse().unwrap(), 1024 * 1024, 65536).unwrap();
             let payloads = Payloads(
                 (0..SEND_BATCH_SIZE + 2)
                     .map(|n| {
