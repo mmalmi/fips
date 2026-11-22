@@ -134,7 +134,7 @@ impl UdpSendSnapshot {
     where
         B: UdpPayloadBatch + ?Sized,
     {
-        self.send_payload_batch_scalar_to(payloads, remote_addr)
+        self.send_payload_batch_portable_to(payloads, remote_addr)
             .await
     }
 
@@ -147,12 +147,27 @@ impl UdpSendSnapshot {
             target_os = "android"
         ))
     ))]
-    async fn send_payload_batch_scalar_to<B>(&self, payloads: &B, remote_addr: SocketAddr) -> usize
+    async fn send_payload_batch_portable_to<B>(&self, payloads: &B, remote_addr: SocketAddr) -> usize
     where
         B: UdpPayloadBatch + ?Sized,
     {
         let mut scratch = Vec::new();
-        for index in 0..payloads.len() {
+        let mut index = 0;
+        while index < payloads.len() {
+            #[cfg(windows)]
+            match self.socket.try_send_segmented(payloads, index, remote_addr, self.mtu) {
+                Ok(Some((count, bytes))) => {
+                    crate::perf_profile::record_udp_send_gso_batch(count);
+                    self.stats.record_send_batch(count, bytes);
+                    index += count;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    self.stats.record_send_error();
+                    return payloads.len() - index;
+                }
+            }
             let expected_len = payloads.payload_len(index);
             let data = match payloads.contiguous_payload(index) {
                 Some(data) => data,
@@ -165,6 +180,7 @@ impl UdpSendSnapshot {
             if let Ok(bytes_sent) = result {
                 debug_assert_eq!(bytes_sent, expected_len);
                 self.stats.record_send(bytes_sent);
+                index += 1;
             } else {
                 self.stats.record_send_error();
                 // Completion accounting treats successful sends as a prefix.

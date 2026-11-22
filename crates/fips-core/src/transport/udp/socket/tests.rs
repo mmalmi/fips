@@ -1,12 +1,10 @@
 use super::*;
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android"))]
 #[derive(Debug)]
 struct TestPayloadBatch {
     payloads: Vec<Vec<Vec<u8>>>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android"))]
 impl TestPayloadBatch {
     fn new(payloads: Vec<Vec<&[u8]>>) -> Self {
         Self {
@@ -18,7 +16,6 @@ impl TestPayloadBatch {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android"))]
 impl crate::transport::udp::UdpPayloadBatch for TestPayloadBatch {
     fn len(&self) -> usize {
         self.payloads.len()
@@ -51,18 +48,18 @@ async fn scalar_batch_send_preserves_successful_prefix() {
     assert_batch_preserves_successful_prefix(false).await;
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android", windows))]
 #[tokio::test]
 async fn native_batch_send_preserves_successful_prefix() {
     assert_batch_preserves_successful_prefix(true).await;
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android", windows))]
 async fn assert_batch_preserves_successful_prefix(native: bool) {
     use crate::transport::udp::{UdpSendSnapshot, UdpStats};
     use tokio::time::{Duration, timeout};
 
-    for failure_at in [Some(0), Some(1), None] {
+    for failure_at in [Some(0), Some(1), Some(2), None] {
         let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let socket = UdpRawSocket::open("127.0.0.1:0".parse().unwrap(), 65_536, 65_536).unwrap();
         let stats = Arc::new(UdpStats::new());
@@ -72,31 +69,32 @@ async fn assert_batch_preserves_successful_prefix(native: bool) {
             mtu: u16::MAX,
             stats: stats.clone(),
         };
-        let mut payloads = TestPayloadBatch::new(vec![vec![b"a"], vec![b"b", b"b"], vec![b"ccc"]]);
+        // The third failure follows a segmentable pair and precedes a valid suffix.
+        let expected = [b"aa", b"bb", b"cc", b"dd"];
+        let mut payloads = TestPayloadBatch::new(vec![
+            vec![b"aa"], vec![b"b", b"b"], vec![b"cc"], vec![b"dd"],
+        ]);
         if let Some(index) = failure_at {
             // Force a kernel send failure inside the production send path.
             payloads.payloads[index] = vec![vec![0; 65_536]];
         }
-        let sent = failure_at.unwrap_or(3);
+        let sent = failure_at.unwrap_or(expected.len());
         let failed = if native {
             sender
                 .send_payload_batch_to(&payloads, receiver.local_addr().unwrap())
                 .await
         } else {
             sender
-                .send_payload_batch_scalar_to(&payloads, receiver.local_addr().unwrap())
+                .send_payload_batch_portable_to(&payloads, receiver.local_addr().unwrap())
                 .await
         };
-        assert_eq!(failed, 3 - sent, "failure at {failure_at:?}");
+        assert_eq!(failed, expected.len() - sent, "failure at {failure_at:?}");
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.packets_sent, sent as u64);
-        assert_eq!(snapshot.bytes_sent, (sent * (sent + 1) / 2) as u64);
+        assert_eq!(snapshot.bytes_sent, (sent * 2) as u64);
         assert_eq!(snapshot.send_errors, u64::from(failure_at.is_some()));
         let mut buffer = [0; 8];
-        for expected in [b"a".as_slice(), b"bb".as_slice(), b"ccc".as_slice()]
-            .iter()
-            .take(sent)
-        {
+        for expected in expected.iter().take(sent) {
             let length = timeout(Duration::from_secs(1), receiver.recv(&mut buffer))
                 .await
                 .unwrap()
@@ -223,7 +221,6 @@ fn raw_socket_binds_to_named_underlay_interface() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn udp_gso_prefix_accepts_vectored_equal_len_payloads() {
     let payloads = TestPayloadBatch::new(vec![
@@ -232,10 +229,9 @@ fn udp_gso_prefix_accepts_vectored_equal_len_payloads() {
         vec![b"DFP1".as_slice(), b"cccccccc".as_slice()],
     ]);
 
-    assert_eq!(super::platform::udp_gso_prefix_len(&payloads, 0, 64), 3);
+    assert_eq!(super::udp_gso_prefix_len(&payloads, 0, 64), 3);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn udp_gso_prefix_stops_before_longer_vectored_payload() {
     let payloads = TestPayloadBatch::new(vec![
@@ -243,10 +239,9 @@ fn udp_gso_prefix_stops_before_longer_vectored_payload() {
         vec![b"DFP1".as_slice(), b"bbbbbbbb".as_slice()],
     ]);
 
-    assert_eq!(super::platform::udp_gso_prefix_len(&payloads, 0, 64), 0);
+    assert_eq!(super::udp_gso_prefix_len(&payloads, 0, 64), 0);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn udp_gso_prefix_preserves_short_tail_segment() {
     let payloads = TestPayloadBatch::new(vec![
@@ -256,7 +251,88 @@ fn udp_gso_prefix_preserves_short_tail_segment() {
         vec![b"DFP1".as_slice(), b"dddddddd".as_slice()],
     ]);
 
-    assert_eq!(super::platform::udp_gso_prefix_len(&payloads, 0, 64), 3);
+    assert_eq!(super::udp_gso_prefix_len(&payloads, 0, 64), 3);
+}
+
+#[test]
+fn udp_gso_prefix_respects_group_and_payload_limits() {
+    let batch = TestPayloadBatch {
+        payloads: vec![vec![vec![0; 1400]]; 80],
+    };
+    assert_eq!(
+        udp_gso_prefix_len(&batch, 0, 128),
+        UDP_GSO_MAX_PAYLOAD / 1400
+    );
+    assert_eq!(udp_gso_prefix_len(&batch, 78, 64), 2);
+    assert_eq!(udp_gso_prefix_len(&batch, 79, 64), 0);
+    assert_eq!(udp_gso_prefix_len(&batch, 80, 64), 0);
+    let small = TestPayloadBatch {
+        payloads: vec![vec![vec![0; 4]]; 80],
+    };
+    assert_eq!(udp_gso_prefix_len(&small, 0, 128), UDP_GSO_MAX_SEGMENTS);
+    let empty = TestPayloadBatch::new(vec![vec![b"a"], vec![b""], vec![b"b"]]);
+    assert_eq!(udp_gso_prefix_len(&empty, 0, 64), 0);
+    assert_eq!(udp_gso_prefix_len(&empty, 1, 64), 0);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_segmented_send_preserves_each_datagram_and_destination() {
+    use crate::transport::udp::{UdpSendSnapshot, UdpStats};
+    use tokio::time::{Duration, timeout};
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let socket = UdpRawSocket::open(bind.parse().unwrap(), 65536, 65536).unwrap();
+        let src = socket.local_addr();
+        let sender = UdpSendSnapshot {
+            local_addr: src,
+            socket: socket.into_async().unwrap(),
+            mtu: 1280,
+            stats: Arc::new(UdpStats::new()),
+        };
+        let peers = [
+            tokio::net::UdpSocket::bind(bind).await.unwrap(),
+            tokio::net::UdpSocket::bind(bind).await.unwrap(),
+        ];
+        let payloads = TestPayloadBatch {
+            payloads: vec![
+                vec![vec![1; 20], vec![2; 1130]],
+                vec![vec![3; 1150]],
+                vec![vec![4; 17]],
+            ],
+        };
+        for peer in &peers {
+            let dst = peer.local_addr().unwrap();
+            assert_eq!(sender.send_payload_batch_to(&payloads, dst).await, 0);
+            let mut buf = [0; 4096];
+            for parts in &payloads.payloads {
+                let (len, addr) = timeout(Duration::from_secs(2), peer.recv_from(&mut buf))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(addr, src);
+                assert_eq!(&buf[..len], parts.concat());
+            }
+            assert!(
+                timeout(Duration::from_millis(30), peer.recv_from(&mut buf))
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(sender.stats.snapshot().packets_sent, 6);
+        assert_eq!(sender.stats.snapshot().bytes_sent, 2 * 2317);
+
+        // Ordinary control sends share this socket and may exceed the last stride.
+        let control = [5u8; 1200];
+        let dst = peers[0].local_addr().unwrap();
+        sender.socket.send_to(&control, &dst).await.unwrap();
+        let mut buf = [0u8; 1280];
+        let (len, addr) = timeout(Duration::from_secs(2), peers[0].recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(addr, src);
+        assert_eq!(&buf[..len], &control);
+    }
 }
 
 #[test]

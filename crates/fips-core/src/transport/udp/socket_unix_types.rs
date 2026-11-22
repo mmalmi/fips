@@ -14,12 +14,8 @@
     #[cfg(any(target_os = "macos", target_os = "ios", all(test, not(any(target_os = "linux", target_os = "android")))))]
     const SEND_BATCH_SIZE: usize = 64;
     #[cfg(target_os = "linux")]
-    const UDP_GSO_MAX_SEGMENTS: usize = 64;
-    #[cfg(target_os = "linux")]
     const UDP_GSO_MAX_IOV: usize =
         UDP_GSO_MAX_SEGMENTS * crate::transport::udp::UDP_PAYLOAD_MAX_SLICES;
-    #[cfg(target_os = "linux")]
-    const UDP_GSO_MAX_PAYLOAD: usize = u16::MAX as usize - 8;
     #[cfg(target_os = "linux")]
     static UDP_GSO_DISABLED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);

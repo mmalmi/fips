@@ -367,9 +367,9 @@ pub(crate) fn record_udp_send_sendmmsg_batch(packets: usize) {
     );
 }
 
-/// Record Linux `sendmsg(2)+UDP_SEGMENT` batches submitted by the dataplane send side.
+/// Record segmented UDP sends submitted by the dataplane.
 #[inline]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn record_udp_send_gso_batch(packets: usize) {
     record_udp_send_batch(Event::UdpSendGsoBatch, Event::UdpSendGsoPackets, packets);
     record_udp_send_batch_tail_buckets(
@@ -418,7 +418,7 @@ pub(crate) fn record_udp_recv_recvmsgx_batch(packets: usize) {
 }
 
 #[inline]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn record_udp_send_batch(batch_event: Event, packet_event: Event, packets: usize) {
     if !enabled() || packets == 0 {
         return;
@@ -428,7 +428,7 @@ fn record_udp_send_batch(batch_event: Event, packet_event: Event, packets: usize
 }
 
 #[inline]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn record_udp_send_batch_tail_buckets(
     packets: usize,
     ge32_event: Event,
@@ -470,7 +470,7 @@ pub(crate) fn record_udp_recv_plain_packet() {
 }
 
 #[inline]
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+#[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 fn udp_send_batch_tail_bucket_flags(packets: usize) -> (bool, bool, bool) {
     (packets >= 32, packets >= 48, packets >= 64)
 }

@@ -30,6 +30,50 @@ use tracing::warn;
 ))]
 const RECV_BATCH_SIZE: usize = super::UDP_RECV_BATCH_SIZE;
 
+#[cfg(any(test, target_os = "linux", windows))]
+const UDP_GSO_MAX_SEGMENTS: usize = 64;
+#[cfg(any(test, target_os = "linux", windows))]
+const UDP_GSO_MAX_PAYLOAD: usize = u16::MAX as usize - 8;
+
+#[cfg(any(test, target_os = "linux", windows))]
+fn udp_gso_prefix_len<B>(payloads: &B, offset: usize, candidate: usize) -> usize
+where
+    B: crate::transport::udp::UdpPayloadBatch + ?Sized,
+{
+    let max = payloads
+        .len()
+        .saturating_sub(offset)
+        .min(candidate)
+        .min(UDP_GSO_MAX_SEGMENTS);
+    if max < 2 {
+        return 0;
+    }
+
+    let segment_size = payloads.payload_len(offset);
+    if segment_size == 0 || segment_size > u16::MAX as usize {
+        return 0;
+    }
+    let mut total_payload = 0usize;
+    let mut count = 0usize;
+
+    for i in 0..max {
+        let len = payloads.payload_len(offset + i);
+        if len == 0 || len > segment_size {
+            break;
+        }
+        if count > 0 && total_payload.saturating_add(len) > UDP_GSO_MAX_PAYLOAD {
+            break;
+        }
+        total_payload = total_payload.saturating_add(len);
+        count += 1;
+        if len < segment_size {
+            break;
+        }
+    }
+
+    if count > 1 { count } else { 0 }
+}
+
 // ============================================================================
 // Unix implementation
 // ============================================================================

@@ -1,9 +1,11 @@
 #[cfg(windows)]
 mod platform {
     use super::*;
+    use std::os::windows::io::AsRawSocket;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Networking::WinSock as ws;
 
     fn set_windows_exclusive_addr_use(sock: &Socket) -> Result<(), TransportError> {
-        use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{
             SO_EXCLUSIVEADDRUSE, SOL_SOCKET, SOCKET, setsockopt,
         };
@@ -227,7 +229,20 @@ mod platform {
             let tokio_socket = tokio::net::UdpSocket::from_std(std_socket)
                 .map_err(|e| TransportError::StartFailed(format!("tokio socket failed: {}", e)))?;
 
+            let mut segment_size: u32 = 0;
+            let mut len = size_of_val(&segment_size) as i32;
+            // Probe this socket provider without changing how ordinary sends behave.
+            let can_segment = unsafe {
+                ws::getsockopt(
+                    tokio_socket.as_raw_socket() as ws::SOCKET,
+                    ws::IPPROTO_UDP,
+                    ws::UDP_SEND_MSG_SIZE,
+                    (&raw mut segment_size).cast(),
+                    &mut len,
+                ) == 0 && len == size_of::<u32>() as i32
+            };
             Ok(AsyncUdpSocket {
+                can_segment: Arc::new(AtomicBool::new(can_segment)),
                 inner: Arc::new(tokio_socket),
             })
         }
@@ -240,9 +255,110 @@ mod platform {
     #[derive(Clone)]
     pub struct AsyncUdpSocket {
         inner: Arc<tokio::net::UdpSocket>,
+        can_segment: Arc<AtomicBool>,
     }
 
     impl AsyncUdpSocket {
+        /// Submit only complete, already-validated datagrams for one peer. The
+        /// segment size belongs to this send; control traffic shares the socket.
+        pub(crate) fn try_send_segmented<B: crate::transport::udp::UdpPayloadBatch + ?Sized>(
+            &self,
+            payloads: &B,
+            offset: usize,
+            dest: SocketAddr,
+            mtu: u16,
+        ) -> std::io::Result<Option<(usize, usize)>> {
+            if !self.can_segment.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            let count = udp_gso_prefix_len(payloads, offset, UDP_GSO_MAX_SEGMENTS);
+            if count == 0 {
+                return Ok(None);
+            }
+            let stride = payloads.payload_len(offset);
+            if stride > usize::from(mtu) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "UDP segment exceeds MTU",
+                ));
+            }
+
+            use crate::transport::udp::UDP_PAYLOAD_MAX_SLICES;
+            let mut buffers =
+                [std::io::IoSlice::new(&[]); UDP_GSO_MAX_SEGMENTS * UDP_PAYLOAD_MAX_SLICES];
+            let mut used = 0;
+            let mut total = 0;
+            for i in offset..offset + count {
+                let mut parts = [None; UDP_PAYLOAD_MAX_SLICES];
+                let n = payloads.payload_slices(i, &mut parts);
+                let parts = parts
+                    .get(..n)
+                    .ok_or_else(|| std::io::Error::other("invalid UDP slice count"))?;
+                let expected = payloads.payload_len(i);
+                let mut len = 0;
+                for part in parts.iter().flatten() {
+                    if part.len() > expected - len {
+                        return Err(std::io::Error::other("UDP slices exceed datagram length"));
+                    }
+                    buffers[used] = std::io::IoSlice::new(part);
+                    used += 1;
+                    len += part.len();
+                }
+                if len != expected {
+                    return Err(std::io::Error::other(
+                        "UDP slices do not match datagram length",
+                    ));
+                }
+                total += len;
+            }
+
+            // WSA_CMSG_LEN(DWORD) excludes trailing alignment padding;
+            // WSA_CMSG_SPACE(DWORD) includes it. Keep every padding byte initialized.
+            #[repr(C)]
+            struct SegmentSize {
+                header: ws::CMSGHDR,
+                stride: u32,
+                padding: [u8; size_of::<usize>() - size_of::<u32>()],
+            }
+            let control = SegmentSize {
+                header: ws::CMSGHDR {
+                    cmsg_len: size_of::<ws::CMSGHDR>() + size_of::<u32>(),
+                    cmsg_level: ws::IPPROTO_UDP,
+                    cmsg_type: ws::UDP_SEND_MSG_SIZE,
+                },
+                stride: stride as u32,
+                padding: [0; size_of::<usize>() - size_of::<u32>()],
+            };
+            // SegmentSize is aligned as CMSGHDR and has no implicit padding.
+            // The control data and every IoSlice are borrowed for this synchronous send.
+            let control_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    (&raw const control).cast::<u8>(),
+                    size_of::<SegmentSize>(),
+                )
+            };
+            let addr = socket2::SockAddr::from(dest);
+            let message = socket2::MsgHdr::new()
+                .with_addr(&addr)
+                .with_buffers(&buffers[..used])
+                .with_control(control_bytes);
+            match socket2::SockRef::from(self.inner.as_ref()).sendmsg(&message, 0) {
+                Ok(sent) if sent == total => Ok(Some((count, total))),
+                Ok(_) => Err(std::io::Error::other("partial UDP segmented send")),
+                Err(error) => {
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(ws::WSAEOPNOTSUPP | ws::WSAENOPROTOOPT | ws::WSAEINVAL)
+                    ) {
+                        self.can_segment.store(false, Ordering::Relaxed);
+                    }
+                    // No datagram was accepted. Try the original send so that
+                    // provider and route limits preserve per-packet error accounting.
+                    Ok(None)
+                }
+            }
+        }
+
         /// Send a payload to a destination address.
         pub async fn send_to(
             &self,
