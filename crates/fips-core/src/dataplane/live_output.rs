@@ -469,18 +469,8 @@ impl DataplaneOutputSink for DataplaneLiveOutputSink<'_> {
     {
         let mut sent = 0usize;
         for output in outputs {
-            match (&output.target, &output.path) {
-                (OutputTarget::Transport, Some(path)) => {
-                    let transport_id = path.transport_id;
-                    let remote_addr = path.remote_addr.clone();
-                    self.transport
-                        .push_transport(transport_id, remote_addr, output);
-                    sent = sent.saturating_add(1);
-                }
-                _ => drops.push(DataplaneOutputDrop::from_output(
-                    &output,
-                    DataplaneOutputError::NoRoute,
-                )),
+            if self.transport.push_transport_output(output, drops) {
+                sent = sent.saturating_add(1);
             }
         }
         sent

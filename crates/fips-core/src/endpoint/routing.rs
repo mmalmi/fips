@@ -39,16 +39,13 @@ impl FipsEndpoint {
         destination: PeerIdentity,
         next_hop: Option<PeerIdentity>,
     ) -> Result<(), FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "source route binding",
+        self.control("source route binding", |response_tx| {
             NodeEndpointControlCommand::SetSourceRoute {
                 destination,
                 next_hop,
                 response_tx,
-            },
-            response_rx,
-        )
+            }
+        })
         .await?
         .map_err(FipsEndpointError::Node)
     }
@@ -63,16 +60,13 @@ impl FipsEndpoint {
         destination: PeerIdentity,
         feedback_window: Duration,
     ) -> Result<SourceRouteQuality, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "source route quality",
+        self.control("source route quality", |response_tx| {
             NodeEndpointControlCommand::SourceRouteQuality {
                 destination: *destination.node_addr(),
                 feedback_window_ms: feedback_window.as_millis().clamp(50, 60_000) as u64,
                 response_tx,
-            },
-            response_rx,
-        )
+            }
+        })
         .await
     }
 }

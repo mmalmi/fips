@@ -7,15 +7,10 @@ impl FipsEndpoint {
         &self,
         scope: impl Into<String>,
     ) -> Result<Vec<nostr::Event>, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "peer rating snapshot",
-            NodeEndpointControlCommand::PeerRatingEvents {
-                scope: scope.into(),
-                response_tx,
-            },
-            response_rx,
-        )
+        let scope = scope.into();
+        self.control("peer rating snapshot", |response_tx| {
+            NodeEndpointControlCommand::PeerRatingEvents { scope, response_tx }
+        })
         .await?
         .map_err(FipsEndpointError::Node)
     }
@@ -24,12 +19,9 @@ impl FipsEndpoint {
     /// Unsupported, invalid, stale, or incorrectly addressed events return
     /// `false`.
     pub async fn ingest_nostr_event(&self, event: nostr::Event) -> Result<bool, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "Nostr event ingest",
-            NodeEndpointControlCommand::IngestNostrEvent { event, response_tx },
-            response_rx,
-        )
+        self.control("Nostr event ingest", |response_tx| {
+            NodeEndpointControlCommand::IngestNostrEvent { event, response_tx }
+        })
         .await
     }
 
@@ -54,12 +46,9 @@ impl FipsEndpoint {
     pub async fn local_advertised_endpoints(
         &self,
     ) -> Result<Vec<crate::discovery::nostr::OverlayEndpointAdvert>, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "local advert snapshot",
-            NodeEndpointControlCommand::LocalAdvertSnapshot { response_tx },
-            response_rx,
-        )
+        self.control("local advert snapshot", |response_tx| {
+            NodeEndpointControlCommand::LocalAdvertSnapshot { response_tx }
+        })
         .await
     }
 
@@ -71,28 +60,18 @@ impl FipsEndpoint {
     pub async fn local_nostr_discovery_advert_event(
         &self,
     ) -> Result<Option<nostr::Event>, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        match self
-            .control(
-                "local Nostr discovery advert",
-                NodeEndpointControlCommand::LocalNostrDiscoveryAdvertEvent { response_tx },
-                response_rx,
-            )
-            .await?
-        {
-            Ok(event) => Ok(event),
-            Err(error) => Err(FipsEndpointError::Node(error)),
-        }
+        self.control("local Nostr discovery advert", |response_tx| {
+            NodeEndpointControlCommand::LocalNostrDiscoveryAdvertEvent { response_tx }
+        })
+        .await?
+        .map_err(FipsEndpointError::Node)
     }
 
     /// Snapshot live Nostr relay states used by the embedded endpoint.
     pub async fn relay_statuses(&self) -> Result<Vec<FipsEndpointRelayStatus>, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "relay snapshot",
-            NodeEndpointControlCommand::RelaySnapshot { response_tx },
-            response_rx,
-        )
+        self.control("relay snapshot", |response_tx| {
+            NodeEndpointControlCommand::RelaySnapshot { response_tx }
+        })
         .await
         .map(|relays| {
             relays
@@ -104,15 +83,12 @@ impl FipsEndpoint {
 
     /// Replace Nostr discovery relays without rebuilding the endpoint.
     pub async fn update_relays(&self, advert_relays: Vec<String>) -> Result<(), FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "relay update",
+        self.control("relay update", |response_tx| {
             NodeEndpointControlCommand::UpdateRelays {
                 advert_relays,
                 response_tx,
-            },
-            response_rx,
-        )
+            }
+        })
         .await?
         .map_err(FipsEndpointError::Node)
     }

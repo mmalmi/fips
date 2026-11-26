@@ -82,8 +82,9 @@ pub use endpoint_event::{
 pub(in crate::node) use endpoint_service::EndpointServiceRuntime;
 pub(crate) use endpoint_service::{
     EndpointServiceDatagramDelivery, EndpointServiceEventReceiver, EndpointServiceEventSender,
-    NodeEndpointServiceEvent,
 };
+#[cfg(test)]
+pub(crate) use endpoint_service::NodeEndpointServiceEvent;
 pub(crate) use endpoint_traffic::{PendingEndpointData, PendingSessionTrafficQueues};
 pub(in crate::node) use identity_cache::IdentityCache;
 pub(in crate::node) use link_registry::{LinkRegistry, PendingConnect, TransportDropTracker};

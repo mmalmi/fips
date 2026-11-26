@@ -321,10 +321,13 @@ impl<'a> DataplaneFmpPacketRxSource<'a> {
             }
             _ => packet,
         };
-        if let Some(raw) = classify_direct_fsp_packet(direct_fsp_sources, &packet) {
-            push(raw);
-            return true;
-        }
+        let packet = match classify_direct_fsp_packet(direct_fsp_sources, packet) {
+            Ok(raw) => {
+                push(raw);
+                return true;
+            }
+            Err(packet) => packet,
+        };
         if from_direct_fragment {
             return true;
         }
@@ -408,17 +411,21 @@ impl DataplaneRawIngressSource for DataplaneFmpPacketRxSource<'_> {
 
 fn classify_direct_fsp_packet(
     direct_fsp_sources: &DataplaneDirectFspSources,
-    packet: &ReceivedPacket,
-) -> Option<DataplaneRawIngress>
-{
-    let prefix = FspWireHeader::parse_encrypted(packet.data.as_slice()).ok()?;
+    packet: ReceivedPacket,
+) -> Result<DataplaneRawIngress, ReceivedPacket> {
+    let Ok(prefix) = FspWireHeader::parse_encrypted(packet.data.as_slice()) else {
+        return Err(packet);
+    };
     if prefix.flags() & crate::node::session_wire::FSP_FLAG_DIRECT_TRANSPORT == 0 {
-        return None;
+        return Err(packet);
     }
-    let source =
-        lookup_direct_fsp_source(direct_fsp_sources, packet.transport_id, &packet.remote_addr)?;
-    Some(
-        DataplaneRawIngress::from_live_received(PacketProtocol::Fsp, packet.clone())
+    let Some(source) =
+        lookup_direct_fsp_source(direct_fsp_sources, packet.transport_id, &packet.remote_addr)
+    else {
+        return Err(packet);
+    };
+    Ok(
+        DataplaneRawIngress::from_live_received(PacketProtocol::Fsp, packet)
             .with_fsp_source(source.source_addr)
             .with_previous_hop(source.source_addr)
             .with_path_mtu(source.path_mtu),

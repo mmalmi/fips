@@ -110,17 +110,15 @@ impl UdpRawSocket {
                 Err(error) => return Err(error),
             };
             if flags.is_truncated() || len > bufs[count].capacity() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "recvmsg reported a truncated UDP datagram",
-                ));
+                // Skip truncated/oversized datagrams per slot without dropping
+                // valid sibling datagrams or stalling the receive loop.
+                count += 1;
+                continue;
             }
-            let source = source.as_socket().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "UDP source is not an IP address",
-                )
-            })?;
+            let Some(source) = source.as_socket() else {
+                count += 1;
+                continue;
+            };
             // SAFETY: recvmsg initialized exactly len bytes in the Vec's
             // spare capacity; truncation and capacity were checked above.
             unsafe {
@@ -319,14 +317,11 @@ mod portable_io_tests {
     }
 
     #[test]
-    fn portable_receive_rejects_invalid_capacity_and_truncated_packets() {
+    fn portable_receive_rejects_invalid_capacity_and_skips_truncated_packets() {
         let sender = UdpRawSocket::open("127.0.0.1:0".parse().unwrap(), 65536, 65536).unwrap();
         let receiver = UdpRawSocket::open("127.0.0.1:0".parse().unwrap(), 65536, 65536).unwrap();
-        let mut addrs = [None];
-        let mut gro = [usize::MAX];
-        sender
-            .send_to(b"oversized", &receiver.local_addr())
-            .unwrap();
+        let mut addrs = [None; 3];
+        let mut gro = [usize::MAX; 3];
         assert_eq!(
             receiver
                 .recv_batch_portable(&mut [], &mut addrs, &mut gro)
@@ -335,34 +330,44 @@ mod portable_io_tests {
         );
         assert_eq!(
             receiver
-                .recv_batch_portable(&mut [Vec::new()], &mut addrs, &mut gro)
+                .recv_batch_portable(&mut [Vec::new()], &mut addrs[..1], &mut gro[..1])
                 .unwrap_err()
                 .kind(),
             std::io::ErrorKind::InvalidInput
         );
+        sender.send_to(b"ok1", &receiver.local_addr()).unwrap();
+        sender
+            .send_to(b"oversized", &receiver.local_addr())
+            .unwrap();
+        sender.send_to(b"ok2", &receiver.local_addr()).unwrap();
         wait_readable(&receiver);
-        let mut bufs = [Vec::with_capacity(4)];
-        assert_eq!(
-            receiver
+        let mut bufs = [
+            Vec::with_capacity(4),
+            Vec::with_capacity(4),
+            Vec::with_capacity(4),
+        ];
+        let mut collected = Vec::new();
+        let mut skipped = 0usize;
+        while collected.len() + skipped < 3 {
+            wait_readable(&receiver);
+            let (count, drops) = receiver
                 .recv_batch_portable(&mut bufs, &mut addrs, &mut gro)
-                .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::InvalidData
-        );
-        assert!(
-            bufs[0].is_empty(),
-            "a truncated frame must not expose a partial datagram"
-        );
-        assert_eq!(addrs, [None]);
-        sender.send_to(b"ok", &receiver.local_addr()).unwrap();
-        wait_readable(&receiver);
-        assert_eq!(
-            receiver
-                .recv_batch_portable(&mut bufs, &mut addrs, &mut gro)
-                .unwrap(),
-            (1, 0)
-        );
-        assert_eq!(bufs[0], b"ok");
-        assert_eq!(addrs, [Some(sender.local_addr())]);
+                .unwrap();
+            assert_eq!(drops, 0);
+            for i in 0..count {
+                if let Some(addr) = addrs[i] {
+                    assert_eq!(addr, sender.local_addr());
+                    collected.push(bufs[i].clone());
+                } else {
+                    assert!(
+                        bufs[i].is_empty(),
+                        "a truncated frame must not expose a partial datagram"
+                    );
+                    skipped += 1;
+                }
+            }
+        }
+        assert_eq!(skipped, 1);
+        assert_eq!(collected, vec![b"ok1".to_vec(), b"ok2".to_vec()]);
     }
 }

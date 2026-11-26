@@ -122,16 +122,33 @@ impl OriginatedSessionObservation {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct OriginatedSessionPreparation(pub(crate) Arc<dyn OriginatedSessionObserver>);
+pub(crate) struct OriginatedSessionPreparation {
+    observer: Arc<dyn OriginatedSessionObserver>,
+    enqueued_at: tokio::time::Instant,
+}
 
 impl PartialEq for OriginatedSessionPreparation {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.observer, &other.observer)
     }
 }
 impl Eq for OriginatedSessionPreparation {}
 
 impl OriginatedSessionPreparation {
+    pub(crate) fn new(
+        observer: Arc<dyn OriginatedSessionObserver>,
+        enqueued_at: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            observer,
+            enqueued_at,
+        }
+    }
+
+    pub(crate) fn enqueued_at(&self) -> tokio::time::Instant {
+        self.enqueued_at
+    }
+
     pub(crate) fn prepare(
         &self,
         intent: &OriginatedSessionIntent,
@@ -139,7 +156,7 @@ impl OriginatedSessionPreparation {
     {
         use crate::dataplane::OwnerReserveError;
         match self
-            .0
+            .observer
             .prepare_with_retry(intent)
             .map_err(|_| OwnerReserveError::SourcePolicyRetry)?
         {
@@ -156,7 +173,10 @@ impl OriginatedSessionPreparation {
                 );
                 Ok((
                     true,
-                    Some(OriginatedSessionObservation::from_token(&self.0, token)),
+                    Some(OriginatedSessionObservation::from_token(
+                        &self.observer,
+                        token,
+                    )),
                 ))
             }
             OriginatedSessionAdmission::Reject => Err(OwnerReserveError::SourcePolicy),

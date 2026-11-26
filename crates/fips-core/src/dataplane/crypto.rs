@@ -874,10 +874,6 @@ fn execute_seal_crypto_work(
 
     let aad = header.as_aad();
     let aad_len = aad.len();
-    let prefix_len = aad
-        .len()
-        .saturating_add(coord_prefix.len())
-        .saturating_add(inner_prefix.len());
     if packet.payload.try_prepend_slices(
         &[aad, coord_prefix.as_slice(), inner_prefix.as_slice()],
         AEAD_TAG_SIZE,
@@ -886,16 +882,23 @@ fn execute_seal_crypto_work(
     } else {
         crate::perf_profile::record_event(crate::perf_profile::Event::DataplaneSealAllocated);
         let plaintext = std::mem::take(&mut packet.payload);
-        let mut payload = Vec::with_capacity(
-            prefix_len
-                .saturating_add(plaintext.len())
-                .saturating_add(AEAD_TAG_SIZE),
+        let (headroom, tailroom) = match packet.post_seal {
+            OutboundPostSeal::FmpWrap(_) => (
+                crate::protocol::SESSION_DATAGRAM_HEADER_SIZE + FMP_WRAP_OUTER_HEADROOM,
+                AEAD_TAG_SIZE * 2,
+            ),
+            OutboundPostSeal::Transport => (0, AEAD_TAG_SIZE),
+        };
+        packet.payload = PacketBuffer::from_headroom_slices(
+            headroom,
+            &[
+                aad,
+                coord_prefix.as_slice(),
+                inner_prefix.as_slice(),
+                plaintext.as_slice(),
+            ],
+            tailroom,
         );
-        payload.extend_from_slice(aad);
-        payload.extend_from_slice(&coord_prefix);
-        payload.extend_from_slice(&inner_prefix);
-        payload.extend_from_slice(plaintext.as_slice());
-        packet.payload = PacketBuffer::new(payload);
     }
 
     if aad_len > ciphertext_offset || ciphertext_offset > packet.payload.len() {

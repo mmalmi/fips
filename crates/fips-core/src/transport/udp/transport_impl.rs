@@ -228,6 +228,7 @@ async fn udp_receive_loop(
                         let gro_segment_size = gro_segment_sizes[i];
                         gro_segment_sizes[i] = 0;
                         let Some(remote_addr) = addrs[i].take() else {
+                            stats.record_recv_error();
                             reset_recv_buffer(&mut backing[i]);
                             continue;
                         };
@@ -391,6 +392,7 @@ async fn udp_receive_loop(
                         let len = backing[i].len();
                         gro_segment_sizes[i] = 0;
                         let Some(remote_addr) = addrs[i].take() else {
+                            stats.record_recv_error();
                             backing[i].clear();
                             continue;
                         };

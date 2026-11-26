@@ -317,9 +317,14 @@ impl Dataplane {
         Ok(ingress_seq)
     }
 
-    fn submit_socket_packet_batch(&mut self, packets: Vec<SocketPacket>) -> (usize, usize) {
-        if let Some((owner, lane)) = socket_packet_run_owner_lane(&packets) {
-            return self.submit_socket_packet_run(Some(owner), Some(lane), packets);
+    #[cfg(test)]
+    fn submit_socket_packet_batch(&mut self, mut packets: Vec<SocketPacket>) -> (usize, usize) {
+        self.submit_socket_packet_drain(&mut packets)
+    }
+
+    fn submit_socket_packet_drain(&mut self, packets: &mut Vec<SocketPacket>) -> (usize, usize) {
+        if let Some((owner, lane)) = socket_packet_run_owner_lane(packets) {
+            return self.submit_socket_packet_run_drain(Some(owner), Some(lane), packets);
         }
 
         let mut admitted = 0usize;
@@ -328,7 +333,7 @@ impl Dataplane {
         let mut run_owner = None;
         let mut run_lane = None;
 
-        for packet in packets {
+        for packet in packets.drain(..) {
             let owner = packet.owner;
             let lane = packet.lane();
             if run_owner == Some(owner) && run_lane == Some(lane) {
@@ -337,7 +342,7 @@ impl Dataplane {
             }
 
             let (run_admitted, run_dropped) =
-                self.submit_socket_packet_run(run_owner, run_lane, std::mem::take(&mut run));
+                self.submit_socket_packet_run_drain(run_owner, run_lane, &mut run);
             admitted = admitted.saturating_add(run_admitted);
             dropped = dropped.saturating_add(run_dropped);
             run_owner = Some(owner);
@@ -346,19 +351,20 @@ impl Dataplane {
         }
 
         let (run_admitted, run_dropped) =
-            self.submit_socket_packet_run(run_owner, run_lane, run);
+            self.submit_socket_packet_run_drain(run_owner, run_lane, &mut run);
         admitted = admitted.saturating_add(run_admitted);
         dropped = dropped.saturating_add(run_dropped);
         (admitted, dropped)
     }
 
-    fn submit_socket_packet_run(
+    fn submit_socket_packet_run_drain(
         &mut self,
         owner: Option<OwnerId>,
         lane: Option<Lane>,
-        mut packets: Vec<SocketPacket>,
+        packets: &mut Vec<SocketPacket>,
     ) -> (usize, usize) {
         let (Some(owner), Some(lane)) = (owner, lane) else {
+            packets.clear();
             return (0, 0);
         };
         if packets.is_empty() {
@@ -370,9 +376,8 @@ impl Dataplane {
             .lane_capacity(lane)
             .saturating_sub(self.admission_lens.lane(lane));
         let admitted = available.min(packets.len());
-        let dropped_packets = packets.split_off(admitted);
-        let dropped = dropped_packets.len();
-        for packet in dropped_packets {
+        let dropped = packets.len() - admitted;
+        for packet in packets.drain(admitted..) {
             let drop = AdmissionDrop::inbound(&packet);
             self.record_drop(drop.clone().into());
         }
@@ -384,7 +389,8 @@ impl Dataplane {
         let first_seq = self.next_ingress_seq;
         self.next_ingress_seq = self.next_ingress_seq.wrapping_add(admitted as u64);
         let shard = self.owner_shard_index(owner);
-        let lane_ready = self.shards[shard].submit_socket_packet_run_with_seq(packets, first_seq);
+        let lane_ready =
+            self.shards[shard].submit_socket_packet_run_with_seq(packets.drain(..), first_seq);
         self.admission_lens.increment_by(lane, admitted);
         if lane_ready {
             self.ingress_ready_shards.mark_owner(shard, lane, owner);
@@ -422,9 +428,14 @@ impl Dataplane {
         Ok(ingress_seq)
     }
 
-    fn submit_outbound_packet_batch(&mut self, packets: Vec<OutboundPacket>) -> (usize, usize) {
-        if let Some((owner, lane)) = outbound_packet_run_owner_lane(&packets) {
-            return self.submit_outbound_packet_run(Some(owner), Some(lane), packets);
+    #[cfg(test)]
+    fn submit_outbound_packet_batch(&mut self, mut packets: Vec<OutboundPacket>) -> (usize, usize) {
+        self.submit_outbound_packet_drain(&mut packets)
+    }
+
+    fn submit_outbound_packet_drain(&mut self, packets: &mut Vec<OutboundPacket>) -> (usize, usize) {
+        if let Some((owner, lane)) = outbound_packet_run_owner_lane(packets) {
+            return self.submit_outbound_packet_run_drain(Some(owner), Some(lane), packets);
         }
 
         let mut admitted = 0usize;
@@ -433,7 +444,7 @@ impl Dataplane {
         let mut run_owner = None;
         let mut run_lane = None;
 
-        for packet in packets {
+        for packet in packets.drain(..) {
             let owner = packet.owner;
             let lane = packet.lane();
             if run_owner == Some(owner) && run_lane == Some(lane) {
@@ -441,11 +452,8 @@ impl Dataplane {
                 continue;
             }
 
-            let (run_admitted, run_dropped) = self.submit_outbound_packet_run(
-                run_owner,
-                run_lane,
-                std::mem::take(&mut run),
-            );
+            let (run_admitted, run_dropped) =
+                self.submit_outbound_packet_run_drain(run_owner, run_lane, &mut run);
             admitted = admitted.saturating_add(run_admitted);
             dropped = dropped.saturating_add(run_dropped);
             run_owner = Some(owner);
@@ -454,19 +462,20 @@ impl Dataplane {
         }
 
         let (run_admitted, run_dropped) =
-            self.submit_outbound_packet_run(run_owner, run_lane, run);
+            self.submit_outbound_packet_run_drain(run_owner, run_lane, &mut run);
         admitted = admitted.saturating_add(run_admitted);
         dropped = dropped.saturating_add(run_dropped);
         (admitted, dropped)
     }
 
-    fn submit_outbound_packet_run(
+    fn submit_outbound_packet_run_drain(
         &mut self,
         owner: Option<OwnerId>,
         lane: Option<Lane>,
-        mut packets: Vec<OutboundPacket>,
+        packets: &mut Vec<OutboundPacket>,
     ) -> (usize, usize) {
         let (Some(owner), Some(lane)) = (owner, lane) else {
+            packets.clear();
             return (0, 0);
         };
         if packets.is_empty() {
@@ -484,16 +493,15 @@ impl Dataplane {
         {
             let count = packets.len();
             let admitted = packets
-                .into_iter()
+                .drain(..)
                 .map(|p| self.submit_outbound_packet(p))
                 .filter(Result::is_ok)
                 .count();
             return (admitted, count - admitted);
         }
         let admitted = available.min(packets.len());
-        let dropped_packets = packets.split_off(admitted);
-        let dropped = dropped_packets.len();
-        for packet in dropped_packets {
+        let dropped = packets.len() - admitted;
+        for packet in packets.drain(admitted..) {
             let drop = AdmissionDrop::outbound(&packet);
             self.record_drop(drop.clone().into());
         }
@@ -505,7 +513,8 @@ impl Dataplane {
         let first_seq = self.next_outbound_seq;
         self.next_outbound_seq = self.next_outbound_seq.wrapping_add(admitted as u64);
         let shard = self.owner_shard_index(owner);
-        let lane_ready = self.shards[shard].submit_outbound_packet_run_with_seq(packets, first_seq);
+        let lane_ready =
+            self.shards[shard].submit_outbound_packet_run_with_seq(packets.drain(..), first_seq);
         self.outbound_admission_lens.increment_by(lane, admitted);
         if lane_ready {
             self.outbound_ready_shards.mark_owner(shard, lane, owner);

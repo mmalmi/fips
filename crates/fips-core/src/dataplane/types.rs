@@ -256,6 +256,28 @@ enum OutboundPostSeal {
     FmpWrap(DataplaneFspWrapRoute),
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct CryptoPlaintextPrefix {
+    bytes: [u8; 10],
+    len: usize,
+}
+
+impl CryptoPlaintextPrefix {
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn extend_from_slice(&mut self, src: &[u8]) {
+        let end = self.len + src.len();
+        self.bytes[self.len..end].copy_from_slice(src);
+        self.len = end;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OutboundPayloadTransform {
     None,
@@ -422,26 +444,23 @@ impl OutboundPacket {
         &mut self,
         fmp_timestamp_ms: Option<u32>,
         fsp_timestamp_ms: Option<u32>,
-    ) -> Result<Vec<u8>, WireBuildError> {
-        let mut prefix = Vec::new();
+    ) -> Result<CryptoPlaintextPrefix, WireBuildError> {
+        let mut prefix = CryptoPlaintextPrefix::default();
         if self.owner.protocol == PacketProtocol::Fmp
             && let Some(timestamp_ms) = fmp_timestamp_ms
         {
             prefix.extend_from_slice(&timestamp_ms.to_le_bytes());
         }
 
-        match self.payload_transform {
-            OutboundPayloadTransform::None => {}
-            OutboundPayloadTransform::FspInnerHeader {
-                msg_type,
-                inner_flags,
-            } => {
-                let timestamp_ms = fsp_timestamp_ms.ok_or(WireBuildError::MissingFspTimestamp)?;
-                prefix.extend_from_slice(&timestamp_ms.to_le_bytes());
-                prefix.push(msg_type);
-                prefix.push(inner_flags);
-                self.payload_transform = OutboundPayloadTransform::None;
-            }
+        if let OutboundPayloadTransform::FspInnerHeader {
+            msg_type,
+            inner_flags,
+        } = self.payload_transform
+        {
+            let timestamp_ms = fsp_timestamp_ms.ok_or(WireBuildError::MissingFspTimestamp)?;
+            prefix.extend_from_slice(&timestamp_ms.to_le_bytes());
+            prefix.extend_from_slice(&[msg_type, inner_flags]);
+            self.payload_transform = OutboundPayloadTransform::None;
         }
         Ok(prefix)
     }

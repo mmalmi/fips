@@ -407,13 +407,14 @@ impl DataplaneTurnDriver {
             let _transport_send_timer = crate::perf_profile::Timer::start(
                 crate::perf_profile::Stage::DataplaneTransportSend,
             );
-            let groups = transport_output.drain_groups();
-            send_dataplane_transport_groups(
+            send_dataplane_transport_groups_into(
                 transports,
-                groups,
+                transport_output.groups.drain(..),
                 &mut report.output_drops,
                 transport_send_batch_packets,
                 transport_sent_receipts.take(),
+                &mut transport_output.payload_batch,
+                Some(&mut transport_output.recycled_outputs),
             )
             .await
         };

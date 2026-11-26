@@ -71,21 +71,19 @@ impl DataplaneTunOutboundRoute {
         Ok(self)
     }
 
-    pub(crate) fn to_outbound_packet(&self, mut payload: Vec<u8>) -> OutboundPacket {
-        assert!(
-            crate::upper::ipv6_shim::compress_ipv6_with_port_header_in_place(
-                &mut payload,
-                crate::node::session_wire::FSP_PORT_IPV6_SHIM,
-                crate::node::session_wire::FSP_PORT_IPV6_SHIM,
-            ),
-            "TUN outbound preflight must match IPv6 shim compression preflight"
-        );
+    pub(crate) fn to_outbound_packet(&self, payload: Vec<u8>) -> OutboundPacket {
+        let payload = crate::upper::ipv6_shim::compress_ipv6_with_port_header_packet_buffer(
+            payload,
+            crate::node::session_wire::FSP_PORT_IPV6_SHIM,
+            crate::node::session_wire::FSP_PORT_IPV6_SHIM,
+        )
+        .expect("TUN outbound preflight must match IPv6 shim compression preflight");
         OutboundPacket::fsp(
             self.owner,
             self.generation,
             self.class,
             self.flags,
-            PacketBuffer::new(payload),
+            payload,
         )
         .with_fsp_inner_header(
             crate::protocol::SessionMessageType::DataPacket.to_byte(),

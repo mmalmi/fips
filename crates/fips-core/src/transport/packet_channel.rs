@@ -116,6 +116,41 @@ impl PacketBuffer {
         }
     }
 
+    pub(crate) fn with_start(data: Vec<u8>, start: usize) -> Self {
+        debug_assert!(start <= data.len());
+        Self {
+            start: start.min(data.len()),
+            data,
+            pool: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_headroom_slices(headroom: usize, parts: &[&[u8]], tailroom: usize) -> Self {
+        let body_len = parts
+            .iter()
+            .fold(0usize, |total, part| total.saturating_add(part.len()));
+        let mut data =
+            Vec::with_capacity(headroom.saturating_add(body_len).saturating_add(tailroom));
+        if headroom > 0 {
+            data.resize(headroom, 0);
+        }
+        for part in parts {
+            if !part.is_empty() {
+                data.extend_from_slice(part);
+            }
+        }
+        Self {
+            data,
+            start: headroom,
+            pool: None,
+        }
+    }
+
+    pub(crate) fn headroom(&self) -> usize {
+        self.start
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.data[self.start..]
     }

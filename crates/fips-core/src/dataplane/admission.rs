@@ -70,7 +70,6 @@ impl AdmissionDrop {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct QueuedAdmission<P> {
     ingress_seq: u64,
-    enqueued_at: tokio::time::Instant,
     packet: P,
 }
 
@@ -189,11 +188,7 @@ struct OwnerAdmissionCursor {
     owner_has_more: bool,
 }
 
-#[derive(Debug)]
-struct OwnerAdmissionPop<T> {
-    item: T,
-    cursor: OwnerAdmissionCursor,
-}
+const ADMISSION_IDLE_OWNER_CAP: usize = 64;
 
 impl<T> OwnerAdmissionQueues<T>
 where
@@ -245,10 +240,12 @@ where
     where
         I: IntoIterator<Item = T>,
     {
+        let items = items.into_iter();
         let mut pushed = 0usize;
         let was_empty = {
             let queue = self.owners.entry(owner).or_default().lane_mut(lane);
             let was_empty = queue.is_empty();
+            queue.reserve(items.size_hint().0);
             for item in items {
                 debug_assert_eq!(item.owner(), owner);
                 debug_assert_eq!(item.lane(), lane);
@@ -296,85 +293,53 @@ where
         }
         debug_assert!(items.is_empty());
 
-        let first = self.pop_lane(lane)?;
-        let mut cursor = first.cursor;
-        items.reserve(limit.min(self.len().saturating_add(1)));
-        items.push(first.item);
-
-        let first_bid = items[0].bid();
-        while items.len() < limit && cursor.owner_has_more {
-            if first_bid > 0
-                && self
-                    .owners
-                    .get(&cursor.owner)
-                    .and_then(|q| q.bulk.front())
-                    .is_some_and(|next| next.bid() < first_bid)
-            {
-                break;
-            }
-            let Some(next) = self.pop_owner_continue(cursor) else {
-                cursor.owner_has_more = false;
-                break;
-            };
-            cursor = next.cursor;
-            items.push(next.item);
-        }
-
-        Some(cursor)
-    }
-
-    fn pop_owner_continue(
-        &mut self,
-        cursor: OwnerAdmissionCursor,
-    ) -> Option<OwnerAdmissionPop<T>> {
-        if !cursor.owner_has_more {
-            return None;
-        }
-        let (item, owner_has_more, owner_empty) =
-            self.pop_owner_lane(cursor.owner, cursor.lane)?;
-        self.decrement_lane_len(cursor.lane);
-        if owner_empty {
-            self.owners.remove(&cursor.owner);
-        }
-        Some(OwnerAdmissionPop {
-            item,
-            cursor: OwnerAdmissionCursor {
-                owner: cursor.owner,
-                lane: cursor.lane,
-                owner_has_more,
-            },
-        })
-    }
-
-    fn pop_lane(&mut self, lane: Lane) -> Option<OwnerAdmissionPop<T>> {
         loop {
             let owner = self.pop_ready_front(lane)?;
-            let Some((item, owner_has_more, owner_empty)) = self.pop_owner_lane(owner, lane) else {
+            let Some(queues) = self.owners.get_mut(&owner) else {
                 continue;
             };
-            self.decrement_lane_len(lane);
-            if owner_empty {
+            let queue = queues.lane_mut(lane);
+            let Some(first) = queue.pop_front() else {
+                continue;
+            };
+            let first_bid = first.bid();
+            let mut ranked_popped = usize::from(first_bid > 0);
+            items.reserve(limit.min(queue.len().saturating_add(1)));
+            items.push(first);
+            while items.len() < limit {
+                if first_bid > 0 && queue.front().is_some_and(|next| next.bid() < first_bid) {
+                    break;
+                }
+                let Some(next) = queue.pop_front() else {
+                    break;
+                };
+                ranked_popped += usize::from(next.bid() > 0);
+                items.push(next);
+            }
+            let owner_has_more = !queue.is_empty();
+            let owner_empty = !owner_has_more && queues.is_empty();
+            let popped = items.len();
+            self.ranked_len -= ranked_popped;
+            self.decrement_lane_len_by(lane, popped);
+            if owner_empty && self.owners.len() > ADMISSION_IDLE_OWNER_CAP {
                 self.owners.remove(&owner);
             }
-            return Some(OwnerAdmissionPop {
-                item,
-                cursor: OwnerAdmissionCursor {
-                    owner,
-                    lane,
-                    owner_has_more,
-                },
+            return Some(OwnerAdmissionCursor {
+                owner,
+                lane,
+                owner_has_more,
             });
         }
     }
 
-    fn pop_owner_lane(&mut self, owner: OwnerId, lane: Lane) -> Option<(T, bool, bool)> {
-        let queues = self.owners.get_mut(&owner)?;
-        let queue = queues.lane_mut(lane);
-        let item = queue.pop_front()?;
-        self.ranked_len -= usize::from(item.bid() > 0);
-        let owner_has_more = !queue.is_empty();
-        let owner_empty = queues.is_empty();
-        Some((item, owner_has_more, owner_empty))
+    fn remove_if_empty(&mut self, owner: OwnerId) {
+        if self
+            .owners
+            .get(&owner)
+            .is_some_and(OwnerLaneQueues::is_empty)
+        {
+            self.owners.remove(&owner);
+        }
     }
 
     fn increment_lane_len_by(&mut self, lane: Lane, count: usize) {
@@ -385,11 +350,11 @@ where
         }
     }
 
-    fn decrement_lane_len(&mut self, lane: Lane) {
+    fn decrement_lane_len_by(&mut self, lane: Lane, count: usize) {
         match lane {
-            Lane::Priority => self.priority_len = self.priority_len.saturating_sub(1),
-            Lane::Bulk => self.bulk_len = self.bulk_len.saturating_sub(1),
-            Lane::Background => self.background_len = self.background_len.saturating_sub(1),
+            Lane::Priority => self.priority_len = self.priority_len.saturating_sub(count),
+            Lane::Bulk => self.bulk_len = self.bulk_len.saturating_sub(count),
+            Lane::Background => self.background_len = self.background_len.saturating_sub(count),
         }
     }
 
@@ -503,30 +468,36 @@ where
         self.queues.push(
             QueuedAdmission {
                 ingress_seq,
-                enqueued_at: tokio::time::Instant::now(),
                 packet,
             },
             false,
         )
     }
 
-    fn admit_run_with_seq(&mut self, packets: Vec<P>, first_seq: u64) -> bool {
-        let Some(first) = packets.first() else {
+    fn admit_run_with_seq<I>(&mut self, packets: I, first_seq: u64) -> bool
+    where
+        I: IntoIterator<Item = P>,
+    {
+        let mut iter = packets.into_iter();
+        let Some(first) = iter.next() else {
             return false;
         };
         let owner = first.owner();
         let lane = first.lane();
         let mut ingress_seq = first_seq;
-        let queued = packets.into_iter().map(move |packet| {
+        let queued = std::iter::once(first).chain(iter).map(move |packet| {
             let queued = QueuedAdmission {
                 ingress_seq,
-                enqueued_at: tokio::time::Instant::now(),
                 packet,
             };
             ingress_seq = ingress_seq.wrapping_add(1);
             queued
         });
         self.queues.push_run_back(owner, lane, queued)
+    }
+
+    fn remove_if_empty(&mut self, owner: OwnerId) {
+        self.queues.remove_if_empty(owner);
     }
 
     fn pop_next_run_into(

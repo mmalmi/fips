@@ -48,7 +48,12 @@ impl SourceAdmissionWait {
 
     fn retain(&mut self, queued: QueuedOutboundPacket) -> Option<QueuedOutboundPacket> {
         let now = tokio::time::Instant::now();
-        let expires = queued.enqueued_at + SOURCE_ADMISSION_MAX_AGE;
+        let enqueued_at = queued
+            .packet
+            .originated_preparation
+            .as_ref()
+            .map_or(now, OriginatedSessionPreparation::enqueued_at);
+        let expires = enqueued_at + SOURCE_ADMISSION_MAX_AGE;
         let Some(next_hop) = queued.packet.fsp_next_hop() else {
             return Some(queued);
         };

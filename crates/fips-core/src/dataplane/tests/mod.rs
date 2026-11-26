@@ -26,5 +26,6 @@ include!("live_node_session_ingress.rs");
 include!("live_node_runtime_output.rs");
 include!("background.rs");
 
+mod hotpath_perf;
 mod idle_control;
 mod turn_allocation;

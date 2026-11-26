@@ -287,12 +287,12 @@ impl FipsEndpoint {
     async fn control<T>(
         &self,
         operation: &'static str,
-        command: NodeEndpointControlCommand,
-        response_rx: oneshot::Receiver<T>,
+        build: impl FnOnce(oneshot::Sender<T>) -> NodeEndpointControlCommand,
     ) -> Result<T, FipsEndpointError> {
+        let (response_tx, response_rx) = oneshot::channel();
         tokio::time::timeout(ENDPOINT_OPERATION_TIMEOUT, async {
             self.endpoint_control_tx
-                .send(command)
+                .send(build(response_tx))
                 .await
                 .map_err(|_| FipsEndpointError::Closed)?;
             response_rx.await.map_err(|_| FipsEndpointError::Closed)
@@ -337,12 +337,9 @@ impl FipsEndpoint {
     pub async fn websocket_connection_counts(
         &self,
     ) -> Result<Option<WebSocketConnectionCounts>, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "WebSocket connection counts",
-            NodeEndpointControlCommand::WebSocketConnectionCounts { response_tx },
-            response_rx,
-        )
+        self.control("WebSocket connection counts", |response_tx| {
+            NodeEndpointControlCommand::WebSocketConnectionCounts { response_tx }
+        })
         .await
     }
 
@@ -351,12 +348,9 @@ impl FipsEndpoint {
     pub async fn bound_udp_listen_addrs(
         &self,
     ) -> Result<Vec<std::net::SocketAddr>, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "bound UDP listener snapshot",
-            NodeEndpointControlCommand::BoundUdpListenAddrs { response_tx },
-            response_rx,
-        )
+        self.control("bound UDP listener snapshot", |response_tx| {
+            NodeEndpointControlCommand::BoundUdpListenAddrs { response_tx }
+        })
         .await
     }
 
@@ -379,16 +373,13 @@ impl FipsEndpoint {
                 let changed = self.local_capability_directory.listener_change();
                 tokio::pin!(changed);
                 changed.as_mut().enable();
-                let (response_tx, response_rx) = oneshot::channel();
                 let (addresses, pending) = self
-                    .control(
-                        "authenticated local UDP listeners",
+                    .control("authenticated local UDP listeners", |response_tx| {
                         NodeEndpointControlCommand::AuthenticatedLocalUdpListenAddrs {
                             peer,
                             response_tx,
-                        },
-                        response_rx,
-                    )
+                        }
+                    })
                     .await?;
                 if !pending {
                     return Ok(addresses);
@@ -478,18 +469,15 @@ impl FipsEndpoint {
             return Err(FipsEndpointError::ServicePortReserved { port });
         }
 
-        let (response_tx, response_rx) = oneshot::channel();
         if !self
-            .control(
-                "service registration",
+            .control("service registration", |response_tx| {
                 NodeEndpointControlCommand::RegisterService {
                     port,
                     sender: sender.clone(),
                     capability,
                     response_tx,
-                },
-                response_rx,
-            )
+                }
+            })
             .await?
         {
             return Err(FipsEndpointError::ServicePortAlreadyRegistered { port });
@@ -674,25 +662,11 @@ impl FipsEndpoint {
         messages: &mut Vec<FipsEndpointMessage>,
         max: usize,
     ) -> Option<usize> {
-        let max = max.clamp(1, ENDPOINT_RECV_BATCH_MAX);
-        messages.clear();
-
-        let mut state = self.inbound_endpoint_rx.lock().await;
-        state.drain_pending_into(messages, max);
-
-        while messages.len() < max {
-            let event = if messages.is_empty() {
-                state.rx.recv().await?
-            } else {
-                match state.rx.try_recv() {
-                    Ok(event) => event,
-                    Err(_) => break,
-                }
-            };
-            state.push_event_into(event, messages, max);
-        }
-
-        Some(messages.len())
+        self.inbound_endpoint_rx
+            .lock()
+            .await
+            .recv_batch_into(messages, max)
+            .await
     }
 
     /// Receive one registered service datagram and drain ready follow-ons.
@@ -701,23 +675,11 @@ impl FipsEndpoint {
         datagrams: &mut Vec<FipsEndpointServiceDatagram>,
         max: usize,
     ) -> Option<usize> {
-        let max = max.clamp(1, ENDPOINT_RECV_BATCH_MAX);
-        datagrams.clear();
-
-        let mut state = self.inbound_service_rx.lock().await;
-        state.drain_pending_into(datagrams, max);
-        while datagrams.len() < max {
-            let event = if datagrams.is_empty() {
-                state.rx.recv().await?
-            } else {
-                match state.rx.try_recv() {
-                    Ok(event) => event,
-                    Err(_) => break,
-                }
-            };
-            state.push_event_into(event, datagrams, max);
-        }
-        Some(datagrams.len())
+        self.inbound_service_rx
+            .lock()
+            .await
+            .recv_batch_into(datagrams, max)
+            .await
     }
 
     /// Synchronous blocking batch send to one resolved remote identity.
@@ -772,25 +734,9 @@ impl FipsEndpoint {
         messages: &mut Vec<FipsEndpointMessage>,
         max: usize,
     ) -> Option<usize> {
-        let max = max.clamp(1, ENDPOINT_RECV_BATCH_MAX);
-        messages.clear();
-
-        let mut state = self.inbound_endpoint_rx.blocking_lock();
-        state.drain_pending_into(messages, max);
-
-        while messages.len() < max {
-            let event = if messages.is_empty() {
-                state.rx.blocking_recv()?
-            } else {
-                match state.rx.try_recv() {
-                    Ok(event) => event,
-                    Err(_) => break,
-                }
-            };
-            state.push_event_into(event, messages, max);
-        }
-
-        Some(messages.len())
+        self.inbound_endpoint_rx
+            .blocking_lock()
+            .blocking_recv_batch_into(messages, max)
     }
 
     /// Synchronous blocking receive of registered service datagrams.
@@ -799,23 +745,9 @@ impl FipsEndpoint {
         datagrams: &mut Vec<FipsEndpointServiceDatagram>,
         max: usize,
     ) -> Option<usize> {
-        let max = max.clamp(1, ENDPOINT_RECV_BATCH_MAX);
-        datagrams.clear();
-
-        let mut state = self.inbound_service_rx.blocking_lock();
-        state.drain_pending_into(datagrams, max);
-        while datagrams.len() < max {
-            let event = if datagrams.is_empty() {
-                state.rx.blocking_recv()?
-            } else {
-                match state.rx.try_recv() {
-                    Ok(event) => event,
-                    Err(_) => break,
-                }
-            };
-            state.push_event_into(event, datagrams, max);
-        }
-        Some(datagrams.len())
+        self.inbound_service_rx
+            .blocking_lock()
+            .blocking_recv_batch_into(datagrams, max)
     }
 
     /// Replace the runtime peer list. Newly added auto-connect peers get
@@ -833,18 +765,12 @@ impl FipsEndpoint {
         &self,
         peers: Vec<crate::config::PeerConfig>,
     ) -> Result<UpdatePeersOutcome, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        match self
-            .control(
-                "peer update",
-                NodeEndpointControlCommand::UpdatePeers { peers, response_tx },
-                response_rx,
-            )
-            .await?
-        {
-            Ok(outcome) => Ok(UpdatePeersOutcome::from(outcome)),
-            Err(error) => Err(FipsEndpointError::Node(error)),
-        }
+        self.control("peer update", |response_tx| {
+            NodeEndpointControlCommand::UpdatePeers { peers, response_tx }
+        })
+        .await?
+        .map(UpdatePeersOutcome::from)
+        .map_err(FipsEndpointError::Node)
     }
 
     /// Replace application neighbor admission on every carrier. Completion is
@@ -856,15 +782,12 @@ impl FipsEndpoint {
         &self,
         policy: crate::config::PeerAdmissionConfig,
     ) -> Result<(), FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "peer admission update",
+        self.control("peer admission update", |response_tx| {
             NodeEndpointControlCommand::UpdatePeerAdmission {
                 policy,
                 response_tx,
-            },
-            response_rx,
-        )
+            }
+        })
         .await?
         .map_err(FipsEndpointError::Node)
     }
@@ -880,19 +803,12 @@ impl FipsEndpoint {
         &self,
         peers: Vec<PeerIdentity>,
     ) -> Result<usize, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
         let npubs = peers.into_iter().map(|peer| peer.npub()).collect();
-        match self
-            .control(
-                "peer path refresh",
-                NodeEndpointControlCommand::RefreshPeerPaths { npubs, response_tx },
-                response_rx,
-            )
-            .await?
-        {
-            Ok(refreshed) => Ok(refreshed),
-            Err(error) => Err(FipsEndpointError::Node(error)),
-        }
+        self.control("peer path refresh", |response_tx| {
+            NodeEndpointControlCommand::RefreshPeerPaths { npubs, response_tx }
+        })
+        .await?
+        .map_err(FipsEndpointError::Node)
     }
 
     /// Rebind configured UDP carriers after an observed underlay change.
@@ -904,21 +820,14 @@ impl FipsEndpoint {
         &self,
         bind_interface: Option<String>,
     ) -> Result<usize, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        match self
-            .control(
-                "network transport rebind",
-                NodeEndpointControlCommand::RebindNetworkTransports {
-                    bind_interface,
-                    response_tx,
-                },
-                response_rx,
-            )
-            .await?
-        {
-            Ok(rebound) => Ok(rebound),
-            Err(error) => Err(FipsEndpointError::Node(error)),
-        }
+        self.control("network transport rebind", |response_tx| {
+            NodeEndpointControlCommand::RebindNetworkTransports {
+                bind_interface,
+                response_tx,
+            }
+        })
+        .await?
+        .map_err(FipsEndpointError::Node)
     }
 
     /// Register a DNS-resolved peer identity for subsequent IPv6 packet routing.
@@ -930,15 +839,12 @@ impl FipsEndpoint {
         &self,
         identity: PeerIdentity,
     ) -> Result<bool, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "identity registration",
+        self.control("identity registration", |response_tx| {
             NodeEndpointControlCommand::RegisterIdentity {
                 identity,
                 response_tx,
-            },
-            response_rx,
-        )
+            }
+        })
         .await
     }
 
@@ -954,38 +860,29 @@ impl FipsEndpoint {
         destination: PeerIdentity,
         previous_hop: Option<NodeAddr>,
     ) -> Result<Option<PeerIdentity>, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "resolve next hop",
+        self.control("resolve next hop", |response_tx| {
             NodeEndpointControlCommand::ResolveNextHop {
                 destination,
                 previous_hop,
                 response_tx,
-            },
-            response_rx,
-        )
+            }
+        })
         .await
     }
 
     /// Snapshot the negotiated routing role, including legacy compatibility fallback.
     pub async fn routing_status(&self) -> Result<FipsEndpointRoutingStatus, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "routing status",
-            NodeEndpointControlCommand::RoutingStatus { response_tx },
-            response_rx,
-        )
+        self.control("routing status", |response_tx| {
+            NodeEndpointControlCommand::RoutingStatus { response_tx }
+        })
         .await
     }
 
     /// Snapshot authenticated peers known by the endpoint.
     pub async fn peers(&self) -> Result<Vec<FipsEndpointPeer>, FipsEndpointError> {
-        let (response_tx, response_rx) = oneshot::channel();
-        self.control(
-            "peer snapshot",
-            NodeEndpointControlCommand::PeerSnapshot { response_tx },
-            response_rx,
-        )
+        self.control("peer snapshot", |response_tx| {
+            NodeEndpointControlCommand::PeerSnapshot { response_tx }
+        })
         .await
         .map(|peers| peers.into_iter().map(FipsEndpointPeer::from).collect())
     }

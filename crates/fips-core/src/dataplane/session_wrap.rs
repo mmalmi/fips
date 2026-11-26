@@ -1,3 +1,5 @@
+const FMP_WRAP_OUTER_HEADROOM: usize = FMP_ESTABLISHED_HEADER_SIZE + std::mem::size_of::<u32>();
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DataplaneFspWrapRoute {
     fmp_owner: OwnerId,
@@ -59,22 +61,23 @@ impl DataplaneFspWrapRoute {
         header
     }
 
-    fn fmp_payload(self, fsp_wire: PacketBuffer) -> PacketBuffer {
-        let mut fsp_wire = fsp_wire;
+    fn fmp_payload(self, mut fsp_wire: PacketBuffer) -> PacketBuffer {
         let header = self.fmp_payload_header();
-        let outer_fmp_tail = FMP_ESTABLISHED_HEADER_SIZE
-            .saturating_add(std::mem::size_of::<u32>())
-            .saturating_add(AEAD_TAG_SIZE);
-        if fsp_wire.try_prepend_slices(&[&header], outer_fmp_tail) {
+        let reserve_tail = if fsp_wire.headroom()
+            >= crate::protocol::SESSION_DATAGRAM_HEADER_SIZE + FMP_WRAP_OUTER_HEADROOM
+        {
+            AEAD_TAG_SIZE
+        } else {
+            FMP_WRAP_OUTER_HEADROOM + AEAD_TAG_SIZE
+        };
+        if fsp_wire.try_prepend_slices(&[&header], reserve_tail) {
             return fsp_wire;
         }
-
-        let fsp_wire = fsp_wire.into_vec();
-        let mut payload =
-            Vec::with_capacity(crate::protocol::SESSION_DATAGRAM_HEADER_SIZE + fsp_wire.len());
-        payload.extend_from_slice(&header);
-        payload.extend_from_slice(&fsp_wire);
-        PacketBuffer::new(payload)
+        PacketBuffer::from_headroom_slices(
+            FMP_WRAP_OUTER_HEADROOM,
+            &[&header, fsp_wire.as_slice()],
+            AEAD_TAG_SIZE,
+        )
     }
 
     fn into_fmp_outbound(self, class: PacketClass, fsp_wire: PacketBuffer) -> OutboundPacket {

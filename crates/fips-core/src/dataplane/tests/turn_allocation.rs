@@ -99,7 +99,7 @@ fn receipt_only_control_guard_rejects_mixed_controls_and_all_drop_classes() {
         );
         assert_eq!(
             turn.take_fmp_ingress_receipts(),
-            [receipt.clone()],
+            std::slice::from_ref(&receipt),
             "guard must not consume bookkeeping"
         );
     }

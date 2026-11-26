@@ -304,16 +304,20 @@
             // attached to individual datagrams, not guaranteed to the first
             // datagram in a recvmmsg batch.
             const CMSG_BUF_SIZE: usize = RECV_CMSG_BUF_SIZE;
-            let mut cmsg_bufs = [[0u8; CMSG_BUF_SIZE]; RECV_BATCH_SIZE];
+            let mut cmsg_bufs: [std::mem::MaybeUninit<[u8; CMSG_BUF_SIZE]>; RECV_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
 
-            // Stack-allocated parallel arrays; lifetime tied to this call.
-            let mut iovs: [libc::iovec; RECV_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-            let mut storages: [libc::sockaddr_storage; RECV_BATCH_SIZE] =
-                unsafe { std::mem::zeroed() };
-            let mut msgs: [libc::mmsghdr; RECV_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            // Stack-allocated parallel arrays; only 0..n slots are initialized.
+            let mut iovs: [std::mem::MaybeUninit<libc::iovec>; RECV_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
+            let mut storages: [std::mem::MaybeUninit<libc::sockaddr_storage>; RECV_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
+            let mut msgs: [std::mem::MaybeUninit<libc::mmsghdr>; RECV_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
 
             for i in 0..n {
                 bufs[i].clear();
+                addrs[i] = None;
                 gro_segment_sizes[i] = 0;
                 let spare = bufs[i].spare_capacity_mut();
                 if spare.is_empty() {
@@ -322,22 +326,26 @@
                         "UDP receive buffer has no spare capacity",
                     ));
                 }
-                iovs[i].iov_base = spare.as_mut_ptr() as *mut libc::c_void;
-                iovs[i].iov_len = spare.len();
-                msgs[i].msg_hdr.msg_name = &mut storages[i] as *mut _ as *mut libc::c_void;
-                msgs[i].msg_hdr.msg_namelen =
+                cmsg_bufs[i].write([0u8; CMSG_BUF_SIZE]);
+                iovs[i].write(libc::iovec {
+                    iov_base: spare.as_mut_ptr() as *mut libc::c_void,
+                    iov_len: spare.len(),
+                });
+                let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
+                msg.msg_hdr.msg_name = storages[i].as_mut_ptr() as *mut libc::c_void;
+                msg.msg_hdr.msg_namelen =
                     std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                msgs[i].msg_hdr.msg_iov = &mut iovs[i];
-                msgs[i].msg_hdr.msg_iovlen = 1;
-                msgs[i].msg_hdr.msg_control = cmsg_bufs[i].as_mut_ptr() as *mut libc::c_void;
-                msgs[i].msg_hdr.msg_controllen = cmsg_bufs[i].len() as _;
-                msgs[i].msg_len = 0;
+                msg.msg_hdr.msg_iov = iovs[i].as_mut_ptr();
+                msg.msg_hdr.msg_iovlen = 1;
+                msg.msg_hdr.msg_control = cmsg_bufs[i].as_mut_ptr() as *mut libc::c_void;
+                msg.msg_hdr.msg_controllen = CMSG_BUF_SIZE as _;
+                msgs[i].write(msg);
             }
 
             let r = unsafe {
                 libc::recvmmsg(
                     fd,
-                    msgs.as_mut_ptr(),
+                    msgs.as_mut_ptr().cast::<libc::mmsghdr>(),
                     n as libc::c_uint,
                     0,
                     std::ptr::null_mut(),
@@ -347,33 +355,27 @@
                 return Err(std::io::Error::last_os_error());
             }
             let count = r as usize;
+            let mut drops: u32 = 0;
             for i in 0..count {
-                let len = msgs[i].msg_len as usize;
-                if len > bufs[i].capacity() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "recvmmsg reported a datagram larger than the receive buffer",
-                    ));
+                let msg = unsafe { msgs[i].assume_init_ref() };
+                let cmsgs = unsafe { parse_linux_recv_cmsgs(&msg.msg_hdr) };
+                if let Some(sample) = cmsgs.drops {
+                    drops = sample;
                 }
+                let len = msg.msg_len as usize;
+                if (msg.msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 || len > bufs[i].capacity() {
+                    continue;
+                }
+                gro_segment_sizes[i] = cmsgs.gro_segment_size;
                 // SAFETY: `recvmmsg` wrote `len` initialized bytes into
                 // `bufs[i]`'s spare capacity through the iovec above, and
-                // `len <= capacity` was checked before extending the Vec.
+                // `len <= capacity` and `!MSG_TRUNC` were checked above.
                 unsafe {
                     bufs[i].set_len(len);
                 }
-                addrs[i] = sockaddr_to_socket_addr(&storages[i]).ok();
-            }
-
-            // Walk every cmsg chain. Skip when no datagram landed (cmsg
-            // buffers are undefined in that case).
-            let mut drops: u32 = 0;
-            if count > 0 {
-                for (i, msg) in msgs.iter().take(count).enumerate() {
-                    let cmsgs = unsafe { parse_linux_recv_cmsgs(&msg.msg_hdr) };
-                    if let Some(sample) = cmsgs.drops {
-                        drops = sample;
-                    }
-                    gro_segment_sizes[i] = cmsgs.gro_segment_size;
+                if (msg.msg_hdr.msg_namelen as usize) >= std::mem::size_of::<libc::sockaddr_in>() {
+                    addrs[i] =
+                        unsafe { sockaddr_to_socket_addr(storages[i].assume_init_ref()) }.ok();
                 }
             }
 
@@ -402,10 +404,17 @@
             }
             let fd = self.inner.as_raw_fd();
 
-            let mut iovs: [libc::iovec; RECV_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-            let mut storages: [libc::sockaddr_storage; RECV_BATCH_SIZE] =
-                unsafe { std::mem::zeroed() };
-            let mut msgs: [msghdr_x; RECV_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            // Darwin's `recvmsg_x` does not reliably set `MSG_TRUNC` when a
+            // datagram exceeds the provided iovec length, so attach a 1-byte
+            // sentinel iovec per slot: any datagram larger than `bufs[i]` spills
+            // into the sentinel and reports `msg_datalen > bufs[i].capacity()`.
+            let mut trunc_sentinels = [0u8; RECV_BATCH_SIZE];
+            let mut iovs: [std::mem::MaybeUninit<[libc::iovec; 2]>; RECV_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
+            let mut storages: [std::mem::MaybeUninit<libc::sockaddr_storage>; RECV_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
+            let mut msgs: [std::mem::MaybeUninit<msghdr_x>; RECV_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
 
             for i in 0..n {
                 bufs[i].clear();
@@ -418,21 +427,37 @@
                         "UDP receive buffer has no spare capacity",
                     ));
                 }
-                iovs[i].iov_base = spare.as_mut_ptr() as *mut libc::c_void;
-                iovs[i].iov_len = spare.len();
-                msgs[i].msg_name = &mut storages[i] as *mut _ as *mut libc::c_void;
-                msgs[i].msg_namelen =
-                    std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                msgs[i].msg_iov = &mut iovs[i];
-                msgs[i].msg_iovlen = 1;
-                msgs[i].msg_control = std::ptr::null_mut();
-                msgs[i].msg_controllen = 0;
-                msgs[i].msg_flags = 0;
-                msgs[i].msg_datalen = spare.len();
+                iovs[i].write([
+                    libc::iovec {
+                        iov_base: spare.as_mut_ptr() as *mut libc::c_void,
+                        iov_len: spare.len(),
+                    },
+                    libc::iovec {
+                        iov_base: (&mut trunc_sentinels[i] as *mut u8).cast::<libc::c_void>(),
+                        iov_len: 1,
+                    },
+                ]);
+                msgs[i].write(msghdr_x {
+                    msg_name: storages[i].as_mut_ptr() as *mut libc::c_void,
+                    msg_namelen: std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t,
+                    msg_iov: iovs[i].as_mut_ptr().cast::<libc::iovec>(),
+                    msg_iovlen: 2,
+                    msg_control: std::ptr::null_mut(),
+                    msg_controllen: 0,
+                    msg_flags: 0,
+                    msg_datalen: spare.len() + 1,
+                });
             }
 
             let count = loop {
-                let r = unsafe { recvmsg_x(fd, msgs.as_mut_ptr(), n as libc::c_uint, 0) };
+                let r = unsafe {
+                    recvmsg_x(
+                        fd,
+                        msgs.as_mut_ptr().cast::<msghdr_x>(),
+                        n as libc::c_uint,
+                        0,
+                    )
+                };
                 if r >= 0 {
                     break r as usize;
                 }
@@ -444,29 +469,60 @@
             crate::perf_profile::record_udp_recv_recvmsgx_batch(count);
 
             for i in 0..count {
-                if (msgs[i].msg_flags & libc::MSG_TRUNC) != 0 {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "recvmsg_x reported a truncated UDP datagram",
-                    ));
-                }
-                let len = msgs[i].msg_datalen;
-                if len > bufs[i].capacity() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "recvmsg_x reported a datagram larger than the receive buffer",
-                    ));
+                let msg = unsafe { msgs[i].assume_init_ref() };
+                let len = msg.msg_datalen;
+                // Skip truncated/oversized datagrams per slot without discarding
+                // valid sibling datagrams in the same `recvmsg_x` batch.
+                if (msg.msg_flags & libc::MSG_TRUNC) != 0 || len > bufs[i].capacity() {
+                    continue;
                 }
                 // SAFETY: `recvmsg_x` initialized `len` bytes in `bufs[i]`'s
-                // spare capacity through the iovec, and `len <= capacity`
-                // was checked above.
+                // spare capacity through the first iovec, and `len <= capacity`
+                // and `!MSG_TRUNC` were checked above.
                 unsafe {
                     bufs[i].set_len(len);
                 }
-                addrs[i] = sockaddr_to_socket_addr(&storages[i]).ok();
+                if (msg.msg_namelen as usize) >= std::mem::size_of::<libc::sockaddr_in>() {
+                    addrs[i] =
+                        unsafe { sockaddr_to_socket_addr(storages[i].assume_init_ref()) }.ok();
+                }
             }
 
             Ok((count, 0))
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        fn fill_send_iov_row<B>(
+            payloads: &B,
+            payload_index: usize,
+            slot: &mut std::mem::MaybeUninit<
+                [libc::iovec; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES],
+            >,
+        ) -> std::io::Result<(usize, usize)>
+        where
+            B: crate::transport::udp::UdpPayloadBatch + ?Sized,
+        {
+            let mut slices = [None; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES];
+            let expected_len = payloads.payload_len(payload_index);
+            let slice_count = payloads.payload_slices(payload_index, &mut slices);
+            if slice_count == 0 || slice_count > crate::transport::udp::UDP_PAYLOAD_MAX_SLICES {
+                return Err(std::io::Error::other("invalid UDP payload slices"));
+            }
+            let mut iov_row: [libc::iovec; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES] =
+                unsafe { std::mem::zeroed() };
+            let mut slice_total = 0usize;
+            for (slice_idx, data) in slices.iter().take(slice_count).flatten().enumerate() {
+                slice_total = slice_total.saturating_add(data.len());
+                iov_row[slice_idx].iov_base = data.as_ptr() as *mut libc::c_void;
+                iov_row[slice_idx].iov_len = data.len();
+            }
+            if slice_total != expected_len {
+                return Err(std::io::Error::other(
+                    "UDP payload slices do not match payload length",
+                ));
+            }
+            slot.write(iov_row);
+            Ok((slice_count, expected_len))
         }
 
         /// Send same-destination payloads without first materializing
@@ -521,37 +577,30 @@
                 );
             }
 
-            let mut iovs: [[libc::iovec; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES];
-                SEND_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-            let mut msgs: [libc::mmsghdr; SEND_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let mut iovs: [std::mem::MaybeUninit<
+                [libc::iovec; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES],
+            >; SEND_BATCH_SIZE] = [const { std::mem::MaybeUninit::uninit() }; SEND_BATCH_SIZE];
+            let mut msgs: [std::mem::MaybeUninit<libc::mmsghdr>; SEND_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; SEND_BATCH_SIZE];
 
             for i in 0..n {
-                let mut slices = [None; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES];
-                let payload_index = offset + i;
-                let expected_len = payloads.payload_len(payload_index);
-                let slice_count = payloads.payload_slices(payload_index, &mut slices);
-                if slice_count == 0 || slice_count > crate::transport::udp::UDP_PAYLOAD_MAX_SLICES {
-                    return Err(std::io::Error::other("invalid UDP payload slices"));
-                }
-
-                let mut slice_total = 0usize;
-                for (slice_idx, data) in slices.iter().take(slice_count).flatten().enumerate() {
-                    slice_total = slice_total.saturating_add(data.len());
-                    iovs[i][slice_idx].iov_base = data.as_ptr() as *mut libc::c_void;
-                    iovs[i][slice_idx].iov_len = data.len();
-                }
-                if slice_total != expected_len {
-                    return Err(std::io::Error::other(
-                        "UDP payload slices do not match payload length",
-                    ));
-                }
-                msgs[i].msg_hdr.msg_name = &mut storage as *mut _ as *mut libc::c_void;
-                msgs[i].msg_hdr.msg_namelen = sa_len;
-                msgs[i].msg_hdr.msg_iov = iovs[i].as_mut_ptr();
-                msgs[i].msg_hdr.msg_iovlen = slice_count as _;
+                let (slice_count, _) = Self::fill_send_iov_row(payloads, offset + i, &mut iovs[i])?;
+                let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
+                msg.msg_hdr.msg_name = &mut storage as *mut _ as *mut libc::c_void;
+                msg.msg_hdr.msg_namelen = sa_len;
+                msg.msg_hdr.msg_iov = iovs[i].as_mut_ptr().cast::<libc::iovec>();
+                msg.msg_hdr.msg_iovlen = slice_count as _;
+                msgs[i].write(msg);
             }
 
-            let r = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), n as libc::c_uint, 0) };
+            let r = unsafe {
+                libc::sendmmsg(
+                    fd,
+                    msgs.as_mut_ptr().cast::<libc::mmsghdr>(),
+                    n as libc::c_uint,
+                    0,
+                )
+            };
             if r < 0 {
                 return Err(std::io::Error::last_os_error());
             }
@@ -581,43 +630,36 @@
             let sa: socket2::SockAddr = dest.into();
             let sa_len = sa.len();
 
-            let mut iovs: [[libc::iovec; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES];
-                SEND_BATCH_SIZE] = unsafe { std::mem::zeroed() };
-            let mut msgs: [msghdr_x; SEND_BATCH_SIZE] = unsafe { std::mem::zeroed() };
+            let mut iovs: [std::mem::MaybeUninit<
+                [libc::iovec; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES],
+            >; SEND_BATCH_SIZE] = [const { std::mem::MaybeUninit::uninit() }; SEND_BATCH_SIZE];
+            let mut msgs: [std::mem::MaybeUninit<msghdr_x>; SEND_BATCH_SIZE] =
+                [const { std::mem::MaybeUninit::uninit() }; SEND_BATCH_SIZE];
 
             for i in 0..n {
-                let mut slices = [None; crate::transport::udp::UDP_PAYLOAD_MAX_SLICES];
-                let payload_index = offset + i;
-                let expected_len = payloads.payload_len(payload_index);
-                let slice_count = payloads.payload_slices(payload_index, &mut slices);
-                if slice_count == 0 || slice_count > crate::transport::udp::UDP_PAYLOAD_MAX_SLICES {
-                    return Err(std::io::Error::other("invalid UDP payload slices"));
-                }
-
-                let mut slice_total = 0usize;
-                for (slice_idx, data) in slices.iter().take(slice_count).flatten().enumerate() {
-                    slice_total = slice_total.saturating_add(data.len());
-                    iovs[i][slice_idx].iov_base = data.as_ptr() as *mut libc::c_void;
-                    iovs[i][slice_idx].iov_len = data.len();
-                }
-                if slice_total != expected_len {
-                    return Err(std::io::Error::other(
-                        "UDP payload slices do not match payload length",
-                    ));
-                }
-
-                msgs[i].msg_name = sa.as_ptr() as *mut libc::c_void;
-                msgs[i].msg_namelen = sa_len;
-                msgs[i].msg_iov = iovs[i].as_mut_ptr();
-                msgs[i].msg_iovlen = slice_count as libc::c_int;
-                msgs[i].msg_control = std::ptr::null_mut();
-                msgs[i].msg_controllen = 0;
-                msgs[i].msg_flags = 0;
-                msgs[i].msg_datalen = expected_len;
+                let (slice_count, expected_len) =
+                    Self::fill_send_iov_row(payloads, offset + i, &mut iovs[i])?;
+                msgs[i].write(msghdr_x {
+                    msg_name: sa.as_ptr() as *mut libc::c_void,
+                    msg_namelen: sa_len,
+                    msg_iov: iovs[i].as_mut_ptr().cast::<libc::iovec>(),
+                    msg_iovlen: slice_count as libc::c_int,
+                    msg_control: std::ptr::null_mut(),
+                    msg_controllen: 0,
+                    msg_flags: 0,
+                    msg_datalen: expected_len,
+                });
             }
 
             loop {
-                let sent = unsafe { sendmsg_x(fd, msgs.as_ptr(), n as libc::c_uint, 0) };
+                let sent = unsafe {
+                    sendmsg_x(
+                        fd,
+                        msgs.as_ptr().cast::<msghdr_x>(),
+                        n as libc::c_uint,
+                        0,
+                    )
+                };
                 if sent >= 0 {
                     let sent = sent as usize;
                     if sent > n {

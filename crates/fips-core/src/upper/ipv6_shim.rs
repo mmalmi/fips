@@ -59,6 +59,26 @@ pub fn compress_ipv6(ipv6_packet: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const PORT_COMPRESSED_HEADER_SIZE: usize = 4 + 1 + IPV6_SHIM_RESIDUAL_SIZE;
+
+fn build_ipv6_port_compressed_header(
+    packet: &[u8],
+    src_port: u16,
+    dst_port: u16,
+) -> Option<[u8; PORT_COMPRESSED_HEADER_SIZE]> {
+    if packet.len() < IPV6_HEADER_SIZE || packet[0] >> 4 != 6 {
+        return None;
+    }
+    let mut header = [0u8; PORT_COMPRESSED_HEADER_SIZE];
+    header[0..2].copy_from_slice(&src_port.to_le_bytes());
+    header[2..4].copy_from_slice(&dst_port.to_le_bytes());
+    header[4] = IPV6_SHIM_FORMAT_COMPRESSED;
+    header[5..9].copy_from_slice(&packet[0..4]);
+    header[9] = packet[6];
+    header[10] = packet[7];
+    Some(header)
+}
+
 /// Compress an IPv6 packet in-place and prepend the FSP DataPacket port header.
 ///
 /// On success `packet` is rewritten to:
@@ -75,29 +95,28 @@ pub fn compress_ipv6_with_port_header_in_place(
     src_port: u16,
     dst_port: u16,
 ) -> bool {
-    if packet.len() < IPV6_HEADER_SIZE || packet[0] >> 4 != 6 {
+    let Some(header) = build_ipv6_port_compressed_header(packet, src_port, dst_port) else {
         return false;
-    }
-
-    let residual_0_3 = [packet[0], packet[1], packet[2], packet[3]];
-    let next_header = packet[6];
-    let hop_limit = packet[7];
-    let upper_payload_len = packet.len() - IPV6_HEADER_SIZE;
-    const PORT_HEADER_SIZE: usize = 4;
-    let compressed_len = PORT_HEADER_SIZE + 1 + IPV6_SHIM_RESIDUAL_SIZE + upper_payload_len;
-
-    packet[0..2].copy_from_slice(&src_port.to_le_bytes());
-    packet[2..4].copy_from_slice(&dst_port.to_le_bytes());
-    packet[4] = IPV6_SHIM_FORMAT_COMPRESSED;
-    packet[5..9].copy_from_slice(&residual_0_3);
-    packet[9] = next_header;
-    packet[10] = hop_limit;
-    packet.copy_within(
-        IPV6_HEADER_SIZE..,
-        PORT_HEADER_SIZE + 1 + IPV6_SHIM_RESIDUAL_SIZE,
-    );
+    };
+    let compressed_len = PORT_COMPRESSED_HEADER_SIZE + (packet.len() - IPV6_HEADER_SIZE);
+    packet[..PORT_COMPRESSED_HEADER_SIZE].copy_from_slice(&header);
+    packet.copy_within(IPV6_HEADER_SIZE.., PORT_COMPRESSED_HEADER_SIZE);
     packet.truncate(compressed_len);
     true
+}
+
+/// Compress an IPv6 packet with the FSP DataPacket port header into a
+/// [`PacketBuffer`] without shifting the upper-layer payload, preserving the
+/// reclaimed IPv6 header bytes as front headroom for subsequent FSP sealing.
+pub(crate) fn compress_ipv6_with_port_header_packet_buffer(
+    mut packet: Vec<u8>,
+    src_port: u16,
+    dst_port: u16,
+) -> Option<PacketBuffer> {
+    let header = build_ipv6_port_compressed_header(&packet, src_port, dst_port)?;
+    let start = IPV6_HEADER_SIZE - PORT_COMPRESSED_HEADER_SIZE;
+    packet[start..IPV6_HEADER_SIZE].copy_from_slice(&header);
+    Some(PacketBuffer::with_start(packet, start))
 }
 
 /// Decompress a shim payload back to a full IPv6 packet.

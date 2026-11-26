@@ -19,17 +19,28 @@ enum DataplaneTransportPayloadItem {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct DataplaneTransportPayloadBatch {
     records: Vec<DataplaneTransportPayloadRecord>,
     items: Vec<DataplaneTransportPayloadItem>,
 }
 
 impl DataplaneTransportPayloadBatch {
+    #[cfg(test)]
     fn with_capacity(record_capacity: usize) -> Self {
         Self {
             records: Vec::with_capacity(record_capacity),
             items: Vec::with_capacity(record_capacity),
+        }
+    }
+
+    fn reserve_records(&mut self, record_capacity: usize) {
+        if self.records.capacity() == 0 {
+            self.records.reserve_exact(record_capacity);
+            self.items.reserve_exact(record_capacity);
+        } else {
+            self.records.reserve(record_capacity);
+            self.items.reserve(record_capacity);
         }
     }
 
@@ -193,6 +204,7 @@ struct DataplaneTransportPlanGroup {
 }
 
 impl DataplaneTransportPlanGroup {
+    #[cfg(test)]
     fn new(
         transport_id: TransportId,
         remote_addr: TransportAddr,
@@ -211,23 +223,25 @@ impl DataplaneTransportPlanGroup {
         self.lane == lane && self.transport_id == transport_id && &self.remote_addr == remote_addr
     }
 
-    fn may_precede(&self, earlier: &Self) -> bool {
-        self.lane.priority() < earlier.lane.priority()
-            && !self.outputs.iter().any(|output| {
-                earlier.outputs.iter().any(|other| output.owner() == other.owner())
-            })
+    fn may_be_preceded_by(&self, lane: Lane, owner: OwnerId) -> bool {
+        lane.priority() < self.lane.priority()
+            && !self.outputs.iter().any(|other| other.owner() == owner)
     }
 
     fn push(&mut self, output: PacketOutput) {
         debug_assert_eq!(self.lane, output.lane());
         self.outputs.push(output);
     }
-
 }
+
+const DATAPLANE_RECYCLED_GROUP_OUTPUTS_CAP: usize = 16;
+const DATAPLANE_RECYCLED_GROUP_OUTPUTS_MAX_LEN: usize = 256;
 
 #[derive(Debug, Default)]
 struct DataplaneTransportSendGroups {
     groups: Vec<DataplaneTransportPlanGroup>,
+    recycled_outputs: Vec<Vec<PacketOutput>>,
+    payload_batch: DataplaneTransportPayloadBatch,
 }
 
 impl DataplaneTransportSendGroups {
@@ -236,13 +250,16 @@ impl DataplaneTransportSendGroups {
     }
 
     fn clear(&mut self) {
-        self.groups.clear();
+        for mut group in self.groups.drain(..) {
+            recycle_group_outputs(&mut self.recycled_outputs, &mut group.outputs);
+        }
     }
 
     fn planned_packets(&self) -> usize {
         self.groups.iter().map(|group| group.outputs.len()).sum()
     }
 
+    #[cfg(test)]
     fn drain_groups(&mut self) -> std::vec::Drain<'_, DataplaneTransportPlanGroup> {
         // The output turn owns this buffer across the send await. Draining
         // consumes every group, including on cancellation, while retaining
@@ -250,84 +267,186 @@ impl DataplaneTransportSendGroups {
         self.groups.drain(..)
     }
 
+    #[cfg(test)]
     fn push_transport(
         &mut self,
         transport_id: TransportId,
         remote_addr: TransportAddr,
         output: PacketOutput,
     ) {
+        self.push_transport_inner(transport_id, &remote_addr, output);
+    }
+
+    fn push_transport_output(
+        &mut self,
+        output: PacketOutput,
+        drops: &mut Vec<DataplaneOutputDrop>,
+    ) -> bool {
+        let Some(path) = (output.target == OutputTarget::Transport)
+            .then_some(output.path.as_ref())
+            .flatten()
+        else {
+            drops.push(DataplaneOutputDrop::from_output(
+                &output,
+                DataplaneOutputError::NoRoute,
+            ));
+            return false;
+        };
+        let transport_id = path.transport_id;
         let lane = output.lane();
-        if let Some(group) = self.groups.last_mut()
-            && group.matches(lane, transport_id, &remote_addr)
-        {
-            group.push(output);
+        let pos = self.group_insert_pos(lane, output.owner());
+        if pos > 0 && self.groups[pos - 1].matches(lane, transport_id, &path.remote_addr) {
+            self.groups[pos - 1].push(output);
+            return true;
+        }
+        let remote_addr = path.remote_addr.clone();
+        self.insert_group(pos, lane, transport_id, remote_addr, output);
+        true
+    }
+
+    #[cfg(test)]
+    fn push_transport_inner(
+        &mut self,
+        transport_id: TransportId,
+        remote_addr: &TransportAddr,
+        output: PacketOutput,
+    ) {
+        let lane = output.lane();
+        let pos = self.group_insert_pos(lane, output.owner());
+        if pos > 0 && self.groups[pos - 1].matches(lane, transport_id, remote_addr) {
+            self.groups[pos - 1].push(output);
             return;
         }
-        self.groups
-            .push(DataplaneTransportPlanGroup::new(transport_id, remote_addr, output));
-        // Move independent owners ahead of lower-priority groups. An owner’s
-        // already-sealed counters stay in order, including on byte streams.
-        let mut index = self.groups.len() - 1;
-        while index > 0 && self.groups[index].may_precede(&self.groups[index - 1]) {
-            self.groups.swap(index, index - 1);
-            index -= 1;
+        self.insert_group(pos, lane, transport_id, remote_addr.clone(), output);
+    }
+
+    fn group_insert_pos(&self, lane: Lane, owner: OwnerId) -> usize {
+        let mut pos = self.groups.len();
+        while pos > 0 && self.groups[pos - 1].may_be_preceded_by(lane, owner) {
+            pos -= 1;
         }
+        pos
+    }
+
+    fn insert_group(
+        &mut self,
+        pos: usize,
+        lane: Lane,
+        transport_id: TransportId,
+        remote_addr: TransportAddr,
+        output: PacketOutput,
+    ) {
+        let mut outputs = self.recycled_outputs.pop().unwrap_or_default();
+        outputs.clear();
+        outputs.push(output);
+        self.groups.insert(
+            pos,
+            DataplaneTransportPlanGroup {
+                lane,
+                transport_id,
+                remote_addr,
+                outputs,
+            },
+        );
     }
 }
 
+fn recycle_group_outputs(
+    pool: &mut Vec<Vec<PacketOutput>>,
+    outputs: &mut Vec<PacketOutput>,
+) {
+    outputs.clear();
+    if pool.len() < DATAPLANE_RECYCLED_GROUP_OUTPUTS_CAP
+        && outputs.capacity() > 0
+        && outputs.capacity() <= DATAPLANE_RECYCLED_GROUP_OUTPUTS_MAX_LEN
+    {
+        pool.push(std::mem::take(outputs));
+    }
+}
+
+struct ClearPayloadBatchOnDrop<'a>(&'a mut DataplaneTransportPayloadBatch);
+
+impl Drop for ClearPayloadBatchOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
+
+#[cfg(test)]
 async fn send_dataplane_transport_groups(
     transports: &HashMap<TransportId, TransportHandle>,
     groups: impl IntoIterator<Item = DataplaneTransportPlanGroup>,
     drops: &mut Vec<DataplaneOutputDrop>,
     max_batch_packets: usize,
+    sent_receipts: Option<&mut Vec<DataplaneTransportSentReceipt>>,
+) -> usize {
+    let mut payload_batch = DataplaneTransportPayloadBatch::default();
+    send_dataplane_transport_groups_into(
+        transports,
+        groups,
+        drops,
+        max_batch_packets,
+        sent_receipts,
+        &mut payload_batch,
+        None,
+    )
+    .await
+}
+
+async fn send_dataplane_transport_groups_into(
+    transports: &HashMap<TransportId, TransportHandle>,
+    groups: impl IntoIterator<Item = DataplaneTransportPlanGroup>,
+    drops: &mut Vec<DataplaneOutputDrop>,
+    max_batch_packets: usize,
     mut sent_receipts: Option<&mut Vec<DataplaneTransportSentReceipt>>,
-) -> usize
-{
+    payload_batch: &mut DataplaneTransportPayloadBatch,
+    mut recycled_outputs: Option<&mut Vec<Vec<PacketOutput>>>,
+) -> usize {
+    let payload_batch = ClearPayloadBatchOnDrop(payload_batch);
+    payload_batch.0.clear();
     let mut sent = 0usize;
-    for group in groups {
-        let Some(transport) = transports.get(&group.transport_id) else {
-            drop_transport_plan_group(group, drops, DataplaneOutputError::NoRoute);
-            continue;
-        };
-
-        let TransportHandle::Udp(udp) = transport else {
-            send_non_udp_transport_plan_group(
-                transport,
-                group,
-                drops,
-                &mut sent_receipts,
-                &mut sent,
-            )
-            .await;
-            continue;
-        };
-
-        send_udp_transport_plan_group(
-            udp,
-            group,
-            drops,
-            max_batch_packets,
-            &mut sent_receipts,
-            &mut sent,
-        )
-        .await;
+    for mut group in groups {
+        match transports.get(&group.transport_id) {
+            None => drop_transport_plan_group(&mut group, drops, DataplaneOutputError::NoRoute),
+            Some(TransportHandle::Udp(udp)) => {
+                send_udp_transport_plan_group(
+                    udp,
+                    &mut group,
+                    drops,
+                    max_batch_packets,
+                    &mut sent_receipts,
+                    &mut sent,
+                    payload_batch.0,
+                )
+                .await;
+            }
+            Some(transport) => {
+                send_non_udp_transport_plan_group(
+                    transport,
+                    &mut group,
+                    drops,
+                    &mut sent_receipts,
+                    &mut sent,
+                )
+                .await;
+            }
+        }
+        if let Some(pool) = recycled_outputs.as_deref_mut() {
+            recycle_group_outputs(pool, &mut group.outputs);
+        }
     }
     sent
 }
 
 async fn send_non_udp_transport_plan_group(
     transport: &TransportHandle,
-    group: DataplaneTransportPlanGroup,
+    group: &mut DataplaneTransportPlanGroup,
     drops: &mut Vec<DataplaneOutputDrop>,
     sent_receipts: &mut Option<&mut Vec<DataplaneTransportSentReceipt>>,
     sent: &mut usize,
 ) {
-    let DataplaneTransportPlanGroup {
-        remote_addr,
-        outputs,
-        ..
-    } = group;
-    for output in outputs {
+    let remote_addr = &group.remote_addr;
+    for output in group.outputs.drain(..) {
         let output = if transport.uses_fips_byte_stream_framing() {
             DataplaneDirectFspTransportOutput::Whole(output)
         } else {
@@ -337,7 +456,7 @@ async fn send_non_udp_transport_plan_group(
             DataplaneDirectFspTransportOutput::Whole(output) => {
                 match send_non_udp_transport_payload(
                     transport,
-                    &remote_addr,
+                    remote_addr,
                     output.lane(),
                     output.payload(),
                 )
@@ -363,7 +482,7 @@ async fn send_non_udp_transport_plan_group(
                 let lane = segments.output.lane();
                 for index in 0..segments.len() {
                     let payload = segments.contiguous_payload(index);
-                    match send_non_udp_transport_payload(transport, &remote_addr, lane, &payload).await
+                    match send_non_udp_transport_payload(transport, remote_addr, lane, &payload).await
                     {
                         Ok(bytes) => segments.output.record_service_carrier(
                             transport.transport_type().name, bytes,
@@ -424,11 +543,12 @@ fn non_udp_transport_send_timeout(
 
 async fn send_udp_transport_plan_group(
     udp: &crate::transport::udp::UdpTransport,
-    group: DataplaneTransportPlanGroup,
+    group: &mut DataplaneTransportPlanGroup,
     drops: &mut Vec<DataplaneOutputDrop>,
     max_batch_packets: usize,
     sent_receipts: &mut Option<&mut Vec<DataplaneTransportSentReceipt>>,
     sent: &mut usize,
+    payload_batch: &mut DataplaneTransportPayloadBatch,
 ) {
     let snapshot = match udp.send_snapshot() {
         Ok(snapshot) => snapshot,
@@ -458,10 +578,11 @@ async fn send_udp_transport_plan_group(
     let mut packets = DataplaneUdpTransportSendBatch::new(
         &snapshot,
         socket_addr,
+        payload_batch,
         total_outputs.min(max_batch_packets),
         max_batch_packets,
     );
-    for output in group.outputs {
+    for output in group.outputs.drain(..) {
         packets
             .push_record(output, drops, sent_receipts, sent)
             .await;
@@ -472,7 +593,7 @@ async fn send_udp_transport_plan_group(
 struct DataplaneUdpTransportSendBatch<'a> {
     snapshot: &'a crate::transport::udp::UdpSendSnapshot,
     socket_addr: std::net::SocketAddr,
-    packets: DataplaneTransportPayloadBatch,
+    packets: &'a mut DataplaneTransportPayloadBatch,
     max_batch_packets: usize,
 }
 
@@ -480,13 +601,16 @@ impl<'a> DataplaneUdpTransportSendBatch<'a> {
     fn new(
         snapshot: &'a crate::transport::udp::UdpSendSnapshot,
         socket_addr: std::net::SocketAddr,
+        packets: &'a mut DataplaneTransportPayloadBatch,
         record_capacity: usize,
         max_batch_packets: usize,
     ) -> Self {
+        packets.clear();
+        packets.reserve_records(record_capacity);
         Self {
             snapshot,
             socket_addr,
-            packets: DataplaneTransportPayloadBatch::with_capacity(record_capacity),
+            packets,
             max_batch_packets,
         }
     }
@@ -550,7 +674,7 @@ impl<'a> DataplaneUdpTransportSendBatch<'a> {
         );
         let failed = self
             .snapshot
-            .send_payload_batch_to(&self.packets, self.socket_addr)
+            .send_payload_batch_to(self.packets, self.socket_addr)
             .await;
         record_dataplane_udp_send_failed(failed);
         let sent_items = self.packets.len().saturating_sub(failed);
@@ -571,11 +695,11 @@ fn validate_dataplane_udp_payload(
 }
 
 fn drop_transport_plan_group(
-    group: DataplaneTransportPlanGroup,
+    group: &mut DataplaneTransportPlanGroup,
     drops: &mut Vec<DataplaneOutputDrop>,
     reason: DataplaneOutputError,
 ) {
-    for output in group.outputs {
+    for output in group.outputs.drain(..) {
         drops.push(DataplaneOutputDrop::from_output(&output, reason));
     }
 }

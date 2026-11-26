@@ -252,13 +252,15 @@ pub(crate) struct DataplaneFastIngressRun {
 }
 
 impl DataplaneFastIngressRun {
-    fn new(packet: SocketPacket) -> Self {
+    fn with_capacity(packet: SocketPacket, capacity: usize) -> Self {
         let owner = packet.owner;
         let lane = packet.lane();
+        let mut packets = Vec::with_capacity(capacity.max(1));
+        packets.push(packet);
         Self {
             owner,
             lane,
-            packets: vec![packet],
+            packets,
         }
     }
 
@@ -294,7 +296,8 @@ impl DataplaneFastIngressRun {
 pub(crate) struct DataplaneFastIngressBatch {
     runs: Vec<DataplaneFastIngressRun>,
     packet_count: usize,
-    reservations: Vec<DataplaneFastIngressReservation>,
+    reservation: Option<DataplaneFastIngressReservation>,
+    extra_reservations: Vec<DataplaneFastIngressReservation>,
 }
 
 impl DataplaneFastIngressBatch {
@@ -306,7 +309,8 @@ impl DataplaneFastIngressBatch {
         Self {
             runs,
             packet_count,
-            reservations: vec![reservation],
+            reservation: Some(reservation),
+            extra_reservations: Vec::new(),
         }
     }
 
@@ -315,7 +319,17 @@ impl DataplaneFastIngressBatch {
     }
 
     pub(crate) fn absorb(&mut self, mut other: Self) {
-        self.reservations.append(&mut other.reservations);
+        if let Some(mut incoming) = other.reservation.take() {
+            match &mut self.reservation {
+                Some(existing) => {
+                    if !existing.try_merge(&mut incoming) {
+                        self.extra_reservations.push(incoming);
+                    }
+                }
+                None => self.reservation = Some(incoming),
+            }
+        }
+        self.extra_reservations.append(&mut other.extra_reservations);
         for run in std::mem::take(&mut other.runs) {
             self.push_run(run);
         }
@@ -337,7 +351,10 @@ impl DataplaneFastIngressBatch {
     }
 
     fn into_runs(mut self) -> Vec<DataplaneFastIngressRun> {
-        for reservation in std::mem::take(&mut self.reservations) {
+        if let Some(reservation) = self.reservation.take() {
+            reservation.release();
+        }
+        for reservation in std::mem::take(&mut self.extra_reservations) {
             reservation.release();
         }
         self.packet_count = 0;
@@ -426,6 +443,15 @@ impl DataplaneFastIngressReservation {
         self.queue.release(released);
     }
 
+    fn try_merge(&mut self, other: &mut Self) -> bool {
+        if Arc::ptr_eq(&self.queue.queued_packets, &other.queue.queued_packets) {
+            self.count = self.count.saturating_add(std::mem::take(&mut other.count));
+            true
+        } else {
+            false
+        }
+    }
+
     fn release(mut self) {
         self.release_now();
     }
@@ -486,7 +512,7 @@ impl DataplaneEstablishedFastIngressSink {
             return Err(packet);
         };
 
-        let source_path = TransportPath::live(packet.transport_id, packet.remote_addr.clone());
+        let source_path = TransportPath::live(packet.transport_id, packet.remote_addr);
         let activity_tick = ActivityTick::new(packet.timestamp_ms);
         let class = header.visible_priority_class().unwrap_or(route.class);
         let mut socket_packet = SocketPacket::new(
@@ -510,36 +536,28 @@ impl DataplaneEstablishedFastIngressSink {
         direct_sources: &DataplaneDirectFspSources,
         fsp_routes: &HashMap<NodeAddr, DataplaneIngressRoute>,
         packet: ReceivedPacket,
-    ) -> DataplaneFastIngressDirectFspResult {
+    ) -> Result<SocketPacket, ReceivedPacket> {
         let Some(source) =
             lookup_direct_fsp_source(direct_sources, packet.transport_id, &packet.remote_addr)
         else {
-            return DataplaneFastIngressDirectFspResult::Miss(packet);
+            return Err(packet);
         };
-        Self::direct_fsp_socket_packet_from_whole(source, fsp_routes, packet)
-    }
-
-    fn direct_fsp_socket_packet_from_whole(
-        source: DataplaneDirectFspSource,
-        fsp_routes: &HashMap<NodeAddr, DataplaneIngressRoute>,
-        packet: ReceivedPacket,
-    ) -> DataplaneFastIngressDirectFspResult {
         let Ok(header) = FspWireHeader::parse_encrypted(packet.data.as_slice()) else {
-            return DataplaneFastIngressDirectFspResult::Miss(packet);
+            return Err(packet);
         };
         if header.flags() & crate::node::session_wire::FSP_FLAG_DIRECT_TRANSPORT == 0 {
-            return DataplaneFastIngressDirectFspResult::Miss(packet);
+            return Err(packet);
         }
         let Some(route) = DataplaneEstablishedFastIngressSnapshot::lookup_fsp_in(
             fsp_routes,
             source.source_addr,
         ) else {
-            return DataplaneFastIngressDirectFspResult::Miss(packet);
+            return Err(packet);
         };
 
-        let source_path = TransportPath::live(packet.transport_id, packet.remote_addr.clone());
+        let source_path = TransportPath::live(packet.transport_id, packet.remote_addr);
         let activity_tick = ActivityTick::new(packet.timestamp_ms);
-        let socket_packet = SocketPacket::new(
+        Ok(SocketPacket::new(
             route.owner,
             route.generation,
             header.counter(),
@@ -553,44 +571,7 @@ impl DataplaneEstablishedFastIngressSink {
         .with_path_mtu(source.path_mtu)
         .with_activity_tick(activity_tick)
         .with_receive_epoch(route.receive_epoch)
-        .with_wire_flags(header.flags());
-        DataplaneFastIngressDirectFspResult::Fast(socket_packet)
-    }
-
-    fn direct_fsp_socket_packet(
-        &self,
-        direct_sources: &DataplaneDirectFspSources,
-        fsp_routes: &HashMap<NodeAddr, DataplaneIngressRoute>,
-        packet: ReceivedPacket,
-    ) -> DataplaneFastIngressDirectFspResult {
-        if !dataplane_direct_fsp_transport_fragment_is_fragment(packet.data.as_slice()) {
-            return Self::direct_fsp_socket_packet_from_received(direct_sources, fsp_routes, packet);
-        }
-        let Some(source) =
-            lookup_direct_fsp_source(direct_sources, packet.transport_id, &packet.remote_addr)
-        else {
-            return DataplaneFastIngressDirectFspResult::Miss(packet);
-        };
-        if !fsp_routes.contains_key(&source.source_addr) {
-            return DataplaneFastIngressDirectFspResult::Miss(packet);
-        }
-        if packet.data.len() > source.path_mtu as usize {
-            return DataplaneFastIngressDirectFspResult::Consumed;
-        }
-
-        let mut reassembler = self
-            .direct_fsp_reassembler
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match reassembler.ingest_fragment(packet) {
-            DataplaneDirectFspReassemblyResult::Pending
-            | DataplaneDirectFspReassemblyResult::Dropped => {
-                DataplaneFastIngressDirectFspResult::Consumed
-            }
-            DataplaneDirectFspReassemblyResult::Complete(packet) => {
-                Self::direct_fsp_socket_packet_from_whole(source, fsp_routes, packet)
-            }
-        }
+        .with_wire_flags(header.flags()))
     }
 
     fn direct_fsp_fragment_packet(
@@ -630,12 +611,6 @@ impl DataplaneEstablishedFastIngressSink {
     }
 }
 
-enum DataplaneFastIngressDirectFspResult {
-    Fast(SocketPacket),
-    Consumed,
-    Miss(ReceivedPacket),
-}
-
 enum DataplaneFastIngressDirectFragmentResult {
     Consumed,
     Complete(ReceivedPacket),
@@ -649,12 +624,50 @@ impl PacketFastIngressSink for DataplaneEstablishedFastIngressSink {
         }
 
         let routes = self.routes.fmp_routes();
-        let fsp_routes = self.routes.fsp_routes();
         let direct_sources = self.routes.direct_fsp_sources();
+        if direct_sources.is_empty() {
+            let total = packets.len();
+            let Some(mut reservation) = self.queue.reserve_prefix(total) else {
+                return 0;
+            };
+            let Ok(permit) = self.tx.try_reserve() else {
+                reservation.release();
+                return 0;
+            };
+            let fast_limit = reservation.len();
+            let mut misses = Vec::new();
+            let mut fast_runs = Vec::new();
+            let mut accepted = 0usize;
+            for (index, packet) in packets.drain(..).enumerate() {
+                if accepted >= fast_limit {
+                    misses.push(packet);
+                    continue;
+                }
+                match Self::fmp_socket_packet_from_received(&routes, packet) {
+                    Ok(packet) => {
+                        let remaining_hint = (fast_limit - accepted).min(total - index);
+                        accepted += 1;
+                        push_fast_ingress_packet_run(&mut fast_runs, packet, remaining_hint);
+                    }
+                    Err(packet) => misses.push(packet),
+                }
+            }
+            if !misses.is_empty() {
+                packets.extend(misses);
+            }
+            reservation.truncate(accepted);
+            if accepted == 0 {
+                reservation.release();
+                return 0;
+            }
+            permit.send(DataplaneFastIngressBatch::new(fast_runs, reservation));
+            return accepted;
+        }
 
+        let fsp_routes = self.routes.fsp_routes();
         let mut consumed_inputs = 0usize;
         let mut candidates = Vec::with_capacity(packets.len());
-        for packet in std::mem::take(packets) {
+        for packet in packets.drain(..) {
             match self.direct_fsp_fragment_packet(&direct_sources, &fsp_routes, packet) {
                 DataplaneFastIngressDirectFragmentResult::Consumed => {
                     consumed_inputs = consumed_inputs.saturating_add(1);
@@ -689,48 +702,36 @@ impl PacketFastIngressSink for DataplaneEstablishedFastIngressSink {
                 return consumed_inputs;
             }
         };
-        let mut misses = Vec::with_capacity(candidate_count);
         let mut fast_runs = Vec::new();
         let mut accepted_inputs = 0usize;
         let mut accepted_fast_packets = 0usize;
         let fast_limit = reservation.len();
-        for (packet, input_count) in candidates {
+        for (index, (packet, input_count)) in candidates.into_iter().enumerate() {
             if accepted_fast_packets >= fast_limit {
-                misses.push(packet);
+                packets.push(packet);
                 continue;
             }
-            match self.direct_fsp_socket_packet(&direct_sources, &fsp_routes, packet) {
-                DataplaneFastIngressDirectFspResult::Fast(packet) => {
+            let routed =
+                Self::direct_fsp_socket_packet_from_received(&direct_sources, &fsp_routes, packet)
+                    .or_else(|packet| Self::fmp_socket_packet_from_received(&routes, packet));
+            match routed {
+                Ok(packet) => {
+                    let remaining_hint =
+                        (fast_limit - accepted_fast_packets).min(candidate_count - index);
                     accepted_inputs = accepted_inputs.saturating_add(input_count);
                     accepted_fast_packets = accepted_fast_packets.saturating_add(1);
-                    push_fast_ingress_packet_run(&mut fast_runs, packet);
+                    push_fast_ingress_packet_run(&mut fast_runs, packet, remaining_hint);
                 }
-                DataplaneFastIngressDirectFspResult::Consumed => {
-                    accepted_inputs = accepted_inputs.saturating_add(input_count);
-                }
-                DataplaneFastIngressDirectFspResult::Miss(packet) => {
-                    match Self::fmp_socket_packet_from_received(&routes, packet) {
-                        Ok(packet) => {
-                            accepted_inputs = accepted_inputs.saturating_add(input_count);
-                            accepted_fast_packets = accepted_fast_packets.saturating_add(1);
-                            push_fast_ingress_packet_run(&mut fast_runs, packet);
-                        }
-                        Err(packet) => misses.push(packet),
-                    }
-                }
+                Err(packet) => packets.push(packet),
             }
         }
-        *packets = misses;
 
         reservation.truncate(accepted_fast_packets);
         if accepted_fast_packets == 0 {
             reservation.release();
             return consumed_inputs.saturating_add(accepted_inputs);
         }
-        permit.send(DataplaneFastIngressBatch::new(
-            fast_runs,
-            reservation,
-        ));
+        permit.send(DataplaneFastIngressBatch::new(fast_runs, reservation));
         consumed_inputs.saturating_add(accepted_inputs)
     }
 }
@@ -738,14 +739,19 @@ impl PacketFastIngressSink for DataplaneEstablishedFastIngressSink {
 fn push_fast_ingress_packet_run(
     runs: &mut Vec<DataplaneFastIngressRun>,
     packet: SocketPacket,
+    remaining_hint: usize,
 ) {
-    if let Some(last) = runs.last_mut() {
-        if last.matches_packet(&packet) {
-            last.push(packet);
-        } else {
-            runs.push(DataplaneFastIngressRun::new(packet));
-        }
-    } else {
-        runs.push(DataplaneFastIngressRun::new(packet));
+    if let Some(last) = runs.last_mut()
+        && last.matches_packet(&packet)
+    {
+        last.push(packet);
+        return;
     }
+    let capacity = if runs.is_empty() {
+        runs.reserve_exact(1);
+        remaining_hint
+    } else {
+        remaining_hint.min(16)
+    };
+    runs.push(DataplaneFastIngressRun::with_capacity(packet, capacity));
 }

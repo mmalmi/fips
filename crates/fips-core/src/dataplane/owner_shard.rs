@@ -48,6 +48,8 @@ impl DataplaneOwnerShard {
         if orphaned.is_some() {
             self.admission.wake_owner(owner);
             self.outbound_admission.wake_owner(owner);
+            self.admission.remove_if_empty(owner);
+            self.outbound_admission.remove_if_empty(owner);
         }
         orphaned
     }
@@ -236,11 +238,10 @@ impl DataplaneOwnerShard {
         self.admission.admit_with_seq(packet, ingress_seq)
     }
 
-    fn submit_socket_packet_run_with_seq(
-        &mut self,
-        packets: Vec<SocketPacket>,
-        first_seq: u64,
-    ) -> bool {
+    fn submit_socket_packet_run_with_seq<I>(&mut self, packets: I, first_seq: u64) -> bool
+    where
+        I: IntoIterator<Item = SocketPacket>,
+    {
         self.admission.admit_run_with_seq(packets, first_seq)
     }
 
@@ -252,11 +253,10 @@ impl DataplaneOwnerShard {
         self.outbound_admission.admit_with_seq(packet, ingress_seq)
     }
 
-    fn submit_outbound_packet_run_with_seq(
-        &mut self,
-        packets: Vec<OutboundPacket>,
-        first_seq: u64,
-    ) -> bool {
+    fn submit_outbound_packet_run_with_seq<I>(&mut self, packets: I, first_seq: u64) -> bool
+    where
+        I: IntoIterator<Item = OutboundPacket>,
+    {
         self.outbound_admission
             .admit_run_with_seq(packets, first_seq)
     }
@@ -306,6 +306,7 @@ impl DataplaneOwnerShard {
                 }
                 self.admission_run.clear();
                 self.admission.continue_owner_lane(cursor);
+                self.admission.remove_if_empty(owner_id);
                 continue;
             };
 
@@ -450,6 +451,7 @@ impl DataplaneOwnerShard {
                 }
                 self.outbound_admission_run.clear();
                 self.outbound_admission.continue_owner_lane(cursor);
+                self.outbound_admission.remove_if_empty(owner_id);
                 continue;
             };
 

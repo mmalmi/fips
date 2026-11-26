@@ -404,9 +404,7 @@ impl DataplaneTurnDriver {
                 self.admit_socket_packet(packet, summary);
             }
             _ => {
-                let capacity = packets.capacity();
-                let batch = std::mem::replace(packets, Vec::with_capacity(capacity));
-                let (admitted, dropped) = self.mover.submit_socket_packet_batch(batch);
+                let (admitted, dropped) = self.mover.submit_socket_packet_drain(packets);
                 summary.inbound_admitted = summary.inbound_admitted.saturating_add(admitted);
                 summary.inbound_dropped = summary.inbound_dropped.saturating_add(dropped);
             }
@@ -422,7 +420,7 @@ impl DataplaneTurnDriver {
         for run in fast_ingress.into_runs() {
             let run_len = run.len();
             crate::perf_profile::record_dataplane_fast_ingress_owner_run(run_len);
-            let (owner, lane, packets) = run.into_parts();
+            let (owner, lane, mut packets) = run.into_parts();
             if owner.protocol() == PacketProtocol::Fsp
                 && deferred_session_ingress_pending(deferred_raw_ingress, owner.node_addr())
             {
@@ -434,8 +432,11 @@ impl DataplaneTurnDriver {
                 }));
                 continue;
             }
-            let (admitted, dropped) =
-                self.mover.submit_socket_packet_run(Some(owner), Some(lane), packets);
+            let (admitted, dropped) = self.mover.submit_socket_packet_run_drain(
+                Some(owner),
+                Some(lane),
+                &mut packets,
+            );
             summary.inbound_admitted = summary.inbound_admitted.saturating_add(admitted);
             summary.inbound_dropped = summary.inbound_dropped.saturating_add(dropped);
         }
@@ -458,8 +459,19 @@ impl DataplaneTurnDriver {
         mut packets: Vec<OutboundPacket>,
         summary: &mut DataplaneRuntimeSummary,
     ) {
-        for packet in &mut packets {
-            self.observe_originated_outbound(packet);
+        self.admit_outbound_packet_drain(&mut packets, summary);
+    }
+
+    fn admit_outbound_packet_drain(
+        &mut self,
+        packets: &mut Vec<OutboundPacket>,
+        summary: &mut DataplaneRuntimeSummary,
+    ) {
+        if self.originated_session_observer.is_some() {
+            let enqueued_at = tokio::time::Instant::now();
+            for packet in packets.iter_mut() {
+                self.observe_originated_outbound_at(packet, enqueued_at);
+            }
         }
         let packet_count = packets.len();
         crate::perf_profile::record_event(crate::perf_profile::Event::DataplaneOutboundBatchAdmit);
@@ -467,7 +479,7 @@ impl DataplaneTurnDriver {
             crate::perf_profile::Event::DataplaneOutboundBatchPackets,
             packet_count as u64,
         );
-        let (admitted, dropped) = self.mover.submit_outbound_packet_batch(packets);
+        let (admitted, dropped) = self.mover.submit_outbound_packet_drain(packets);
         summary.outbound_admitted = summary.outbound_admitted.saturating_add(admitted);
         summary.outbound_dropped = summary.outbound_dropped.saturating_add(dropped);
     }
@@ -483,20 +495,30 @@ impl DataplaneTurnDriver {
                 let packet = packets.pop().expect("checked one packet");
                 self.admit_outbound_packet(packet, summary);
             }
-            _ => {
-                let capacity = packets.capacity();
-                let batch = std::mem::replace(packets, Vec::with_capacity(capacity));
-                self.admit_outbound_packet_batch(batch, summary);
-            }
+            _ => self.admit_outbound_packet_drain(packets, summary),
         }
     }
 
     fn observe_originated_outbound(&self, packet: &mut OutboundPacket) {
+        if self.originated_session_observer.is_none() {
+            return;
+        }
+        self.observe_originated_outbound_at(packet, tokio::time::Instant::now());
+    }
+
+    fn observe_originated_outbound_at(
+        &self,
+        packet: &mut OutboundPacket,
+        enqueued_at: tokio::time::Instant,
+    ) {
         let Some(observer) = &self.originated_session_observer else {
             return;
         };
         if packet.owner.protocol() == PacketProtocol::Fsp {
-            packet.originated_preparation = Some(OriginatedSessionPreparation(observer.clone()));
+            packet.originated_preparation = Some(OriginatedSessionPreparation::new(
+                observer.clone(),
+                enqueued_at,
+            ));
             return;
         }
         // This marker is created only by local FSP sealing/wrapping. A received
