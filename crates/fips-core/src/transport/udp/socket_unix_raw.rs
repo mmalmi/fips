@@ -327,6 +327,10 @@
                     ));
                 }
                 cmsg_bufs[i].write([0u8; CMSG_BUF_SIZE]);
+                // recvmsg initializes only the returned sockaddr, not the rest
+                // of sockaddr_storage. Its whole value must be initialized
+                // before we create a reference with assume_init_ref below.
+                storages[i].write(unsafe { std::mem::zeroed() });
                 iovs[i].write(libc::iovec {
                     iov_base: spare.as_mut_ptr() as *mut libc::c_void,
                     iov_len: spare.len(),
@@ -427,6 +431,8 @@
                         "UDP receive buffer has no spare capacity",
                     ));
                 }
+                // recvmsg_x leaves bytes beyond the returned sockaddr untouched.
+                storages[i].write(unsafe { std::mem::zeroed() });
                 iovs[i].write([
                     libc::iovec {
                         iov_base: spare.as_mut_ptr() as *mut libc::c_void,
