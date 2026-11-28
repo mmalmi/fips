@@ -1,3 +1,17 @@
+    // CMSG_FIRSTHDR and CMSG_NXTHDR return typed cmsghdr pointers.
+    // Give each row its native ABI alignment, including rows after the first.
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    struct LinuxControlBuffer<const N: usize> {
+        _alignment: [libc::cmsghdr; 0],
+        bytes: [u8; N],
+    }
+
+    #[cfg(target_os = "linux")]
+    impl<const N: usize> LinuxControlBuffer<N> {
+        const ZEROED: Self = Self { _alignment: [], bytes: [0; N] };
+    }
+
     impl UdpRawSocket {
         pub fn protect_host_network(
             &self,
@@ -304,7 +318,7 @@
             // attached to individual datagrams, not guaranteed to the first
             // datagram in a recvmmsg batch.
             const CMSG_BUF_SIZE: usize = RECV_CMSG_BUF_SIZE;
-            let mut cmsg_bufs: [std::mem::MaybeUninit<[u8; CMSG_BUF_SIZE]>; RECV_BATCH_SIZE] =
+            let mut cmsg_bufs: [std::mem::MaybeUninit<LinuxControlBuffer<CMSG_BUF_SIZE>>; RECV_BATCH_SIZE] =
                 [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
 
             // Stack-allocated parallel arrays; only 0..n slots are initialized.
@@ -326,7 +340,6 @@
                         "UDP receive buffer has no spare capacity",
                     ));
                 }
-                cmsg_bufs[i].write([0u8; CMSG_BUF_SIZE]);
                 // recvmsg initializes only the returned sockaddr, not the rest
                 // of sockaddr_storage. Its whole value must be initialized
                 // before we create a reference with assume_init_ref below.
@@ -341,7 +354,8 @@
                     std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
                 msg.msg_hdr.msg_iov = iovs[i].as_mut_ptr();
                 msg.msg_hdr.msg_iovlen = 1;
-                msg.msg_hdr.msg_control = cmsg_bufs[i].as_mut_ptr() as *mut libc::c_void;
+                let control = cmsg_bufs[i].write(LinuxControlBuffer::ZEROED);
+                msg.msg_hdr.msg_control = control.bytes.as_mut_ptr().cast();
                 msg.msg_hdr.msg_controllen = CMSG_BUF_SIZE as _;
                 msgs[i].write(msg);
             }
@@ -749,15 +763,15 @@
 
             let cmsg_space =
                 unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
-            let mut cmsg_buf = [0u8; 64];
-            debug_assert!(cmsg_space <= cmsg_buf.len());
+            let mut control = LinuxControlBuffer::<64>::ZEROED;
+            debug_assert!(cmsg_space <= control.bytes.len());
 
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
             msg.msg_name = &mut storage as *mut _ as *mut libc::c_void;
             msg.msg_namelen = sa_len;
             msg.msg_iov = iovs.as_mut_ptr();
             msg.msg_iovlen = iov_count as _;
-            msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+            msg.msg_control = control.bytes.as_mut_ptr().cast();
             msg.msg_controllen = cmsg_space as _;
 
             unsafe {

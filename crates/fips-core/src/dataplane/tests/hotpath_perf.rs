@@ -795,6 +795,10 @@ fn priority_transport_groups_coalesce_without_splitting_batches() {
 #[tokio::test]
 async fn udp_transport_skips_interleaved_oversized_datagrams_without_dropping_or_stalling() {
     let (packet_tx, mut packet_rx) = crate::transport::packet_channel(64);
+    // The shared pool can return slots from a transport with a larger MTU.
+    for _ in 0..crate::transport::udp::UDP_RECV_BATCH_SIZE {
+        drop(packet_tx.packet_buffer(Vec::with_capacity(2048)));
+    }
     let mut transport = crate::transport::udp::UdpTransport::new(
         TransportId::new(730),
         None,
