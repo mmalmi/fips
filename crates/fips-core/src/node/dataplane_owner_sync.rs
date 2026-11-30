@@ -243,6 +243,7 @@ impl Node {
             seal,
             counter_authority,
             session_start_ms: session.session_start_ms(),
+            session_generation: session.session_generation(),
             current_k_bit,
             previous_draining_k_bit: session.is_draining().then_some(!current_k_bit),
             source_peer,
@@ -261,7 +262,7 @@ impl Node {
         if snapshot.current_k_bit {
             fsp_flags |= crate::node::session_wire::FSP_FLAG_K;
         }
-        let generation = snapshot.session_start_ms.max(1);
+        let generation = snapshot.session_generation.max(1);
         let inner_flags = crate::protocol::FspInnerFlags { spin_bit: false }.to_byte();
         let coords_prefix = self.dataplane_fsp_coords_prefix(node_addr, coords_warmup_remaining);
         // An asymmetric handshake ingress does not establish an outbound tree

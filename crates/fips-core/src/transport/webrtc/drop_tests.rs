@@ -186,7 +186,7 @@ async fn direct_drop_aborts_live_signal_and_dial_owners() {
     let seen_guard = seen_sessions.lock().await;
     transport
         .signal_tx
-        .send(super::signal_tests::incoming_offer(
+        .try_send(super::signal_tests::incoming_offer(
             &inbound,
             "blocked-inbound-offer",
         ))

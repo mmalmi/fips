@@ -598,13 +598,24 @@ impl NostrDiscovery {
             )));
         }
 
+        const MAX_ADVERT_CONTENT_BYTES: usize = 16 * 1024;
+        if event.content.len() > MAX_ADVERT_CONTENT_BYTES {
+            return Err(BootstrapError::InvalidAdvert(
+                "advert payload exceeds size limit".to_string(),
+            ));
+        }
+
         let advert: OverlayAdvert = serde_json::from_str(&event.content)?;
         Self::validate_overlay_advert(advert)
     }
 
-    pub(in crate::discovery::nostr) fn validate_overlay_advert(
+    pub(crate) fn validate_overlay_advert(
         mut advert: OverlayAdvert,
     ) -> Result<OverlayAdvert, BootstrapError> {
+        const MAX_ADVERT_ENDPOINTS: usize = 16;
+        const MAX_ADVERT_ADDR_LEN: usize = 256;
+        const MAX_ADVERT_STUN_SERVERS: usize = 8;
+
         if advert.identifier != ADVERT_IDENTIFIER {
             return Err(BootstrapError::InvalidAdvert(format!(
                 "unsupported identifier '{}'",
@@ -622,7 +633,12 @@ impl NostrDiscovery {
                 "missing required endpoints".to_string(),
             ));
         }
-        advert.endpoints.retain(endpoint_advert_is_publicly_usable);
+        if advert.endpoints.len() > MAX_ADVERT_ENDPOINTS {
+            advert.endpoints.truncate(MAX_ADVERT_ENDPOINTS);
+        }
+        advert
+            .endpoints
+            .retain(|ep| ep.addr.len() <= MAX_ADVERT_ADDR_LEN && endpoint_advert_is_publicly_usable(ep));
         if advert.endpoints.is_empty() {
             return Err(BootstrapError::InvalidAdvert(
                 "missing publicly routable endpoints".to_string(),
@@ -631,6 +647,10 @@ impl NostrDiscovery {
 
         let has_nat = advert.has_udp_nat_endpoint();
         if has_nat {
+            if let Some(servers) = advert.stun_servers.as_mut() {
+                servers.truncate(MAX_ADVERT_STUN_SERVERS);
+                servers.retain(|s| s.len() <= MAX_ADVERT_ADDR_LEN);
+            }
             if advert
                 .stun_servers
                 .as_ref()
@@ -675,7 +695,10 @@ impl NostrDiscovery {
     }
 
     fn advert_max_age_ms(&self) -> u64 {
-        self.config.advert_ttl_secs * 1000 * ADVERT_CACHE_STALE_GRACE_MULTIPLIER
+        // Bound missing/oversized NIP-40 expiration to the same advert_ttl_secs
+        // window honest peers publish so unexpiring adverts cannot outrank and
+        // eclipse honest peers during cache eviction.
+        self.config.advert_ttl_secs.saturating_mul(1000)
     }
 
     pub(super) fn event_valid_until_ms(&self, event: &Event) -> Option<u64> {

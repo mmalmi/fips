@@ -64,7 +64,21 @@ impl RecentPeersFileStore {
     /// A missing file produces a new empty cache for the expected identity and
     /// scope. Malformed or mismatched existing files are returned as errors.
     pub fn load(&self) -> Result<RecentPeers, RecentPeersFileError> {
-        let json = match fs::read_to_string(&self.path) {
+        const MAX_RECENT_PEERS_FILE_BYTES: u64 = 512 * 1024;
+        let json = match fs::File::open(&self.path).and_then(|file| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.take(MAX_RECENT_PEERS_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_RECENT_PEERS_FILE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "recent peers file exceeds 512 KiB limit",
+                ));
+            }
+            String::from_utf8(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8"))
+        }) {
             Ok(json) => json,
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
                 return RecentPeers::new(

@@ -70,6 +70,20 @@ pub fn show_peer_ratings(node: &Node, params: Option<&Value>) -> super::super::p
     }
 }
 
+fn validate_rating_scope(scope: &str) -> Result<(), String> {
+    if scope.is_empty() {
+        return Err("rating scope cannot be empty".to_string());
+    }
+    if scope.len() > 64
+        || !scope
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':'))
+    {
+        return Err("rating scope must be 1..=64 ASCII [A-Za-z0-9._:-] characters".to_string());
+    }
+    Ok(())
+}
+
 impl PeerRatingQuery {
     fn parse(params: Option<&Value>) -> Result<Self, String> {
         let scope = params
@@ -78,9 +92,7 @@ impl PeerRatingQuery {
             .unwrap_or(DEFAULT_RATING_SCOPE)
             .trim()
             .to_owned();
-        if scope.is_empty() {
-            return Err("rating scope cannot be empty".to_string());
-        }
+        validate_rating_scope(&scope)?;
 
         let format = PeerRatingExportFormat::parse(
             params
@@ -128,9 +140,7 @@ fn build_peer_rating_export(
 
 pub(crate) fn peer_rating_events(node: &Node, scope: &str) -> Result<Vec<Event>, String> {
     let scope = scope.trim();
-    if scope.is_empty() {
-        return Err("rating scope cannot be empty".to_string());
-    }
+    validate_rating_scope(scope)?;
     let rater = node.npub();
     let ratings = peer_rating_records(node, &rater, scope, now_unix_secs())?;
     rating_records_to_events(node, &ratings)
@@ -165,8 +175,12 @@ fn rating_records_to_events(
 }
 
 fn nostr_keys_for_node(node: &Node) -> Result<Keys, String> {
-    Keys::parse(&hex::encode(node.identity().keypair().secret_bytes()))
-        .map_err(|error| format!("failed to derive Nostr signing keys: {error}"))
+    let mut keypair = node.identity().keypair();
+    let secret_bytes = zeroize::Zeroizing::new(keypair.secret_bytes());
+    keypair.non_secure_erase();
+    let secret_key = nostr::SecretKey::from_slice(secret_bytes.as_slice())
+        .map_err(|error| format!("failed to derive Nostr signing keys: {error}"))?;
+    Ok(Keys::new(secret_key))
 }
 
 fn peer_rating_record(

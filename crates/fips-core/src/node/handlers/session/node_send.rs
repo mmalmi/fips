@@ -9,6 +9,14 @@ impl Node {
     /// Existing entries are always admitted so duplicate handshakes, live
     /// sessions, and rekeys continue to make progress at the limit.
     pub(in crate::node) fn admit_new_session(&mut self, addr: &NodeAddr) -> bool {
+        self.admit_new_session_inner(addr, true)
+    }
+
+    pub(in crate::node) fn admit_new_outbound_session(&mut self, addr: &NodeAddr) -> bool {
+        self.admit_new_session_inner(addr, false)
+    }
+
+    fn admit_new_session_inner(&mut self, addr: &NodeAddr, enforce_half_open_share: bool) -> bool {
         if self.config.node.peer_admission.denies_address(addr) {
             return false;
         }
@@ -28,22 +36,24 @@ impl Node {
             return false;
         }
 
-        let half_open_share = (max_sessions / HALF_OPEN_SHARE_DIVISOR).max(1);
-        if self.sessions.len() >= half_open_share {
-            let half_open = self
-                .sessions
-                .values()
-                .filter(|entry| entry.is_awaiting_msg3())
-                .count();
-            if half_open >= half_open_share {
-                debug!(
-                    peer = %self.peer_display_name(addr),
-                    half_open,
-                    half_open_share,
-                    "Half-open session share exhausted, refusing new session"
-                );
-                self.stats_mut().sessions.half_open_full += 1;
-                return false;
+        if enforce_half_open_share {
+            let half_open_share = (max_sessions / HALF_OPEN_SHARE_DIVISOR).max(1);
+            if self.sessions.len() >= half_open_share {
+                let half_open = self
+                    .sessions
+                    .values()
+                    .filter(|entry| entry.is_awaiting_msg3())
+                    .count();
+                if half_open >= half_open_share {
+                    debug!(
+                        peer = %self.peer_display_name(addr),
+                        half_open,
+                        half_open_share,
+                        "Half-open session share exhausted, refusing new session"
+                    );
+                    self.stats_mut().sessions.half_open_full += 1;
+                    return false;
+                }
             }
         }
 
@@ -68,7 +78,7 @@ impl Node {
         if self.sessions.should_skip_session_initiation(&dest_addr) {
             return Ok(());
         }
-        if !self.admit_new_session(&dest_addr) {
+        if !self.admit_new_outbound_session(&dest_addr) {
             return Err(NodeError::MaxSessionsExceeded {
                 max: self.config.node.limits.max_sessions,
             });

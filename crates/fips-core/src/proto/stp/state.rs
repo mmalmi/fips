@@ -335,6 +335,13 @@ impl TreeState {
             }
         }
 
+        if self
+            .flap_dampening_until
+            .is_some_and(|until| now >= until)
+        {
+            self.flap_dampening_until = None;
+        }
+
         // Check threshold
         if self.flap_count >= self.flap_threshold && self.flap_dampening_until.is_none() {
             self.flap_dampening_until = Some(now + self.flap_dampening_duration);

@@ -69,6 +69,7 @@ impl Node {
             config.node.routing.mode = RoutingMode::ReplyLearned;
         }
         let identity = config.create_identity()?;
+        config.node.identity.replace_nsec(None);
         let node_addr = *identity.node_addr();
         let is_leaf_only = config.is_leaf_only();
 
@@ -104,7 +105,7 @@ impl Node {
 
         let coord_cache = CoordCache::new(
             config.node.cache.coord_size,
-            config.node.cache.coord_ttl_secs * 1000,
+            config.node.cache.coord_ttl_secs.saturating_mul(1000),
         );
         let msg1_rate_limiter = Self::build_msg1_rate_limiter(&config);
         let setup_rate_limiter = Self::build_setup_rate_limiter(&config);
@@ -240,8 +241,12 @@ impl Node {
     ///
     /// This constructor validates cross-field config invariants before
     /// constructing the node, same as [`Node::new`].
-    pub fn with_identity(identity: Identity, config: Config) -> Result<Self, NodeError> {
+    pub fn with_identity(identity: Identity, mut config: Config) -> Result<Self, NodeError> {
         config.validate()?;
+        if config.node.strict_client_only {
+            config.node.routing.mode = RoutingMode::ReplyLearned;
+        }
+        config.node.identity.replace_nsec(None);
         let node_addr = *identity.node_addr();
         let is_leaf_only = config.is_leaf_only();
 
@@ -277,7 +282,7 @@ impl Node {
 
         let coord_cache = CoordCache::new(
             config.node.cache.coord_size,
-            config.node.cache.coord_ttl_secs * 1000,
+            config.node.cache.coord_ttl_secs.saturating_mul(1000),
         );
         let msg1_rate_limiter = Self::build_msg1_rate_limiter(&config);
         let setup_rate_limiter = Self::build_setup_rate_limiter(&config);

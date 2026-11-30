@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 const MIN_ROUTE_SCORE: f64 = 0.05;
 const MAX_ROUTE_SCORE: f64 = 64.0;
 const MAX_ROUTE_WEIGHT: f64 = 512.0;
+const MAX_LEARNED_DESTINATIONS: usize = 16_384;
+const EVICTION_SAMPLE_LIMIT: usize = 256;
 
 /// Locally learned reverse-path route table.
 #[derive(Debug, Default)]
@@ -86,6 +88,9 @@ impl LearnedRouteTable {
         }
 
         let expires_at_ms = now_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+        if !self.routes.contains_key(&destination) && self.routes.len() >= MAX_LEARNED_DESTINATIONS {
+            self.evict_oldest_route_destination(now_ms);
+        }
         let routes = self.routes.entry(destination).or_default();
 
         if let Some(route) = routes.iter_mut().find(|route| route.next_hop == next_hop) {
@@ -129,6 +134,9 @@ impl LearnedRouteTable {
             return;
         }
         let expires_at_ms = now_ms.saturating_add(ttl_secs.saturating_mul(1_000));
+        if !self.routes.contains_key(&destination) && self.routes.len() >= MAX_LEARNED_DESTINATIONS {
+            self.evict_oldest_route_destination(now_ms);
+        }
         let routes = self.routes.entry(destination).or_default();
         if let Some(route) = routes.iter_mut().find(|route| route.next_hop == next_hop) {
             route.failures = route.failures.saturating_add(1);
@@ -165,6 +173,11 @@ impl LearnedRouteTable {
         if destination != next_hop {
             self.learn(destination, next_hop, now_ms, ttl_secs, max_routes_per_dest);
         }
+        if !self.handshake_routes.contains_key(&destination)
+            && self.handshake_routes.len() >= MAX_LEARNED_DESTINATIONS
+        {
+            self.evict_oldest_handshake_route(now_ms);
+        }
         self.handshake_routes.insert(
             destination,
             HandshakeRoute {
@@ -172,6 +185,36 @@ impl LearnedRouteTable {
                 expires_at_ms: now_ms.saturating_add(ttl_secs.saturating_mul(1_000)),
             },
         );
+    }
+
+    fn evict_oldest_route_destination(&mut self, now_ms: u64) {
+        let victim = self
+            .routes
+            .iter()
+            .take(EVICTION_SAMPLE_LIMIT)
+            .min_by_key(|(_, routes)| {
+                let expired = routes.iter().all(|r| r.expires_at_ms <= now_ms);
+                let newest = routes.iter().map(|r| r.last_seen_ms).max().unwrap_or(0);
+                (!expired, newest)
+            })
+            .map(|(dest, _)| *dest);
+        if let Some(dest) = victim {
+            self.routes.remove(&dest);
+            self.fallback_exploration
+                .retain_destinations(|d| d != &dest);
+        }
+    }
+
+    fn evict_oldest_handshake_route(&mut self, now_ms: u64) {
+        let victim = self
+            .handshake_routes
+            .iter()
+            .take(EVICTION_SAMPLE_LIMIT)
+            .min_by_key(|(_, route)| (route.expires_at_ms > now_ms, route.expires_at_ms))
+            .map(|(dest, _)| *dest);
+        if let Some(dest) = victim {
+            self.handshake_routes.remove(&dest);
+        }
     }
 
     pub(crate) fn select_handshake_route<F>(
@@ -339,9 +382,9 @@ impl LearnedRouteTable {
         });
         self.handshake_routes
             .retain(|_, route| route.expires_at_ms > now_ms);
-        let live_destinations = self.routes.keys().copied().collect::<Vec<_>>();
+        let routes = &self.routes;
         self.fallback_exploration
-            .retain_destinations(|destination| live_destinations.contains(destination));
+            .retain_destinations(|destination| routes.contains_key(destination));
     }
 
     pub(crate) fn snapshot(&self, now_ms: u64) -> LearnedRouteTableSnapshot {

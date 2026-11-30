@@ -95,6 +95,8 @@ impl Node {
                     transport_id = %packet.transport_id,
                     "No pending outbound handshake for index"
                 );
+                self.close_unowned_handshake_carrier(packet.transport_id, &packet.remote_addr)
+                    .await;
                 return;
             }
         };
@@ -117,6 +119,19 @@ impl Node {
 
             if let Some(peer_node_addr) = peer_addr {
                 let display_name = self.peer_display_name(&peer_node_addr);
+                if let Some(peer_identity) = self.peers.get(&peer_node_addr).map(|p| *p.identity())
+                    && self
+                        .authorize_peer(
+                            &peer_identity,
+                            PeerAclContext::InboundHandshake,
+                            packet.transport_id,
+                            &packet.remote_addr,
+                        )
+                        .is_err()
+                {
+                    self.abandon_fmp_rekey_for_peer(&peer_node_addr, "peer ACL denied rekey");
+                    return;
+                }
 
                 let mut abandoned_rekey = None;
                 let completed_rekey = if let Some(peer) = self.peers.get_mut(&peer_node_addr) {

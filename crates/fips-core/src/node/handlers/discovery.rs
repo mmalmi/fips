@@ -227,6 +227,15 @@ impl Node {
 
         match reverse_path {
             RecentResponseForward::Forward { from_peer } => {
+                // Reject a peer answering its own LookupRequest (route/cache poisoning).
+                if from_peer == *from {
+                    debug!(
+                        request_id = response.request_id,
+                        from = %self.peer_display_name(from),
+                        "Ignoring self-answered LookupResponse from requesting peer"
+                    );
+                    return;
+                }
                 // Transit node: reverse-path forward
                 self.stats_mut().discovery.resp_forwarded += 1;
 
@@ -242,12 +251,20 @@ impl Node {
                     // path, but wait for compatible coordinates before using
                     // strict tree-distance routing.
                     if response.target_coords.root_id() == self.tree_state.my_coords().root_id() {
-                        self.coord_cache.insert_with_path_mtu(
-                            response.target,
-                            response.target_coords.clone(),
-                            now_ms,
-                            response.path_mtu,
-                        );
+                        if response.path_mtu >= crate::mmp::MIN_ACTIONABLE_PATH_MTU {
+                            self.coord_cache.insert_with_path_mtu(
+                                response.target,
+                                response.target_coords.clone(),
+                                now_ms,
+                                response.path_mtu,
+                            );
+                        } else {
+                            self.coord_cache.insert(
+                                response.target,
+                                response.target_coords.clone(),
+                                now_ms,
+                            );
+                        }
                     }
                     // A claimed reverse-path response is the route proof for
                     // the end-to-end handshake that immediately follows it.

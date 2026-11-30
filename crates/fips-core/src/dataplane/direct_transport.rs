@@ -191,7 +191,11 @@ impl DataplaneDirectFspReassembler {
             range: fragment_payload_range,
         };
         if !self.entries.contains_key(&key) {
-            self.reserve_capacity_for_new_record(packet.timestamp_ms);
+            self.reserve_capacity_for_new_record(
+                key.transport_id,
+                &key.remote_addr,
+                packet.timestamp_ms,
+            );
         }
         let entry = self.entries.entry(key.clone()).or_insert_with(|| {
             DataplaneDirectFspReassembly::new(
@@ -237,15 +241,48 @@ impl DataplaneDirectFspReassembler {
         self.schedule_next_prune(now_ms);
     }
 
-    fn reserve_capacity_for_new_record(&mut self, now_ms: u64) {
+    fn reserve_capacity_for_new_record(
+        &mut self,
+        _transport_id: TransportId,
+        _remote_addr: &TransportAddr,
+        now_ms: u64,
+    ) {
         if self.entries.len() < DIRECT_FSP_TRANSPORT_MAX_REASSEMBLY_RECORDS {
             return;
         }
         self.prune_expired(now_ms);
         self.schedule_next_prune(now_ms);
-        if self.entries.len() >= DIRECT_FSP_TRANSPORT_MAX_REASSEMBLY_RECORDS {
+        if self.entries.len() >= DIRECT_FSP_TRANSPORT_MAX_REASSEMBLY_RECORDS
+            && !self.remove_oldest_from_heaviest_peer()
+        {
             self.remove_oldest();
         }
+    }
+
+    fn remove_oldest_from_heaviest_peer(&mut self) -> bool {
+        let mut counts: HashMap<(TransportId, &TransportAddr), usize> = HashMap::new();
+        for key in self.entries.keys() {
+            *counts
+                .entry((key.transport_id, &key.remote_addr))
+                .or_insert(0) += 1;
+        }
+        let Some(((heaviest_tid, heaviest_addr), _)) =
+            counts.into_iter().max_by_key(|(_, count)| *count)
+        else {
+            return false;
+        };
+        let heaviest_addr = heaviest_addr.clone();
+        let Some(oldest) = self
+            .entries
+            .iter()
+            .filter(|(k, _)| k.transport_id == heaviest_tid && k.remote_addr == heaviest_addr)
+            .min_by_key(|(_, entry)| entry.created_at_ms)
+            .map(|(key, _)| key.clone())
+        else {
+            return false;
+        };
+        self.entries.remove(&oldest);
+        true
     }
 
     fn remove_expired_entry(&mut self, key: &DataplaneDirectFspFragmentKey, now_ms: u64) {

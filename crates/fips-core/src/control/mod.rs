@@ -16,12 +16,16 @@ pub mod queries;
 
 use crate::config::ControlConfig;
 use protocol::{Request, Response};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot};
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 /// Maximum request size in bytes (4 KB).
 const MAX_REQUEST_SIZE: usize = 4096;
+
+/// Maximum concurrent in-flight control socket connections.
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 /// I/O timeout for client connections.
 const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -83,7 +87,9 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut buf_reader = BufReader::new(reader);
+    // Bound raw bytes read before buffering so a client streaming without '\n'
+    // cannot exhaust heap memory within IO_TIMEOUT.
+    let mut buf_reader = BufReader::new(reader.take((MAX_REQUEST_SIZE + 1) as u64));
     let mut line = String::new();
 
     // Read one line with timeout and size limit
@@ -178,27 +184,25 @@ mod unix_impl {
             let socket_path = PathBuf::from(&config.socket_path);
 
             // Create parent directory if it doesn't exist
+            let mut created_parent = false;
             if let Some(parent) = socket_path.parent()
                 && !parent.exists()
             {
                 crate::utils::sockperm::make_parent(parent)?;
+                created_parent = true;
                 debug!(path = %parent.display(), "Created control socket directory");
             }
 
-            // Remove stale socket if it exists
-            if socket_path.exists() {
-                Self::remove_stale_socket(&socket_path)?;
-            }
+            // Remove stale socket if it exists (refusing non-socket files/symlinks)
+            crate::utils::sockperm::remove_stale_unix_socket(&socket_path, "control socket")?;
 
             let listener = crate::utils::sockperm::bind(&socket_path)?;
 
-            // Make the socket and its parent directory group-accessible so
-            // 'fips' group members can use fipsctl/fipstop without root.
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o770))?;
-            Self::chown_to_fips_group(&socket_path);
-            if let Some(parent) = socket_path.parent() {
-                Self::chown_to_fips_group(parent);
+            // Set group ownership to 'fips' without following symlinks.
+            // Never chown pre-existing shared directories like /tmp or /run.
+            crate::utils::sockperm::lchown_to_fips_group(&socket_path);
+            if created_parent && let Some(parent) = socket_path.parent() {
+                crate::utils::sockperm::lchown_to_fips_group(parent);
             }
 
             info!(path = %socket_path.display(), "Control socket listening");
@@ -207,60 +211,6 @@ mod unix_impl {
                 listener,
                 socket_path,
             })
-        }
-
-        /// Remove a stale socket file.
-        ///
-        /// If the file exists but no one is listening, remove it so we can
-        /// bind. This handles unclean daemon exits.
-        fn remove_stale_socket(path: &Path) -> Result<(), std::io::Error> {
-            // Try connecting to see if someone is listening
-            match std::os::unix::net::UnixStream::connect(path) {
-                Ok(_) => {
-                    // Someone is listening — don't remove it
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::AddrInUse,
-                        format!("control socket already in use: {}", path.display()),
-                    ))
-                }
-                Err(_) => {
-                    // No one listening — remove the stale socket
-                    debug!(path = %path.display(), "Removing stale control socket");
-                    std::fs::remove_file(path)?;
-                    Ok(())
-                }
-            }
-        }
-
-        /// Set group ownership of a path to the 'fips' group (best-effort).
-        fn chown_to_fips_group(path: &Path) {
-            use std::ffi::CString;
-            use std::os::unix::ffi::OsStrExt;
-
-            // Look up the 'fips' group
-            let group_name = CString::new("fips").unwrap();
-            let grp = unsafe { libc::getgrnam(group_name.as_ptr()) };
-            if grp.is_null() {
-                debug!(
-                    "'fips' group not found, skipping chown for {}",
-                    path.display()
-                );
-                return;
-            }
-            let gid = unsafe { (*grp).gr_gid };
-
-            let c_path = match CString::new(path.as_os_str().as_bytes()) {
-                Ok(p) => p,
-                Err(_) => return,
-            };
-            let ret = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, gid) };
-            if ret != 0 {
-                warn!(
-                    path = %path.display(),
-                    error = %std::io::Error::last_os_error(),
-                    "Failed to chown control socket to 'fips' group"
-                );
-            }
         }
 
         /// Run the accept loop, forwarding requests to the main event loop via mpsc.
@@ -277,17 +227,24 @@ mod unix_impl {
         }
 
         pub(crate) async fn accept_loop_split(self, control_senders: ControlSenders) {
+            let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
             loop {
                 let (stream, _addr) = match self.listener.accept().await {
                     Ok(conn) => conn,
                     Err(e) => {
                         warn!(error = %e, "Control socket accept failed");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         continue;
                     }
+                };
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    debug!("Control socket at concurrent connection limit, dropping connection");
+                    continue;
                 };
 
                 let senders = control_senders.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = handle_connection_generic(stream, senders).await {
                         debug!(error = %e, "Control connection error");
                     }
@@ -394,11 +351,13 @@ mod windows_impl {
         }
 
         pub(crate) async fn accept_loop_split(self, control_senders: ControlSenders) {
+            let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
             loop {
                 let (stream, addr) = match self.listener.accept().await {
                     Ok(conn) => conn,
                     Err(e) => {
                         warn!(error = %e, "Control socket accept failed");
+                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                         continue;
                     }
                 };
@@ -408,9 +367,14 @@ mod windows_impl {
                     warn!(addr = %addr, "Rejected non-localhost control connection");
                     continue;
                 }
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    debug!("Control socket at concurrent connection limit, dropping connection");
+                    continue;
+                };
 
                 let senders = control_senders.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = handle_connection_generic(stream, senders).await {
                         debug!(error = %e, "Control connection error");
                     }

@@ -449,7 +449,7 @@ impl VirtualIpPool {
         rate: u32,
     ) -> Result<Self, PoolError> {
         let (base, prefix_len) = parse_ipv6_cidr(cidr)?;
-        if prefix_len == 0 || prefix_len > 128 {
+        if prefix_len == 0 || prefix_len > 127 {
             return Err(PoolError::InvalidPrefix);
         }
 
@@ -463,10 +463,15 @@ impl VirtualIpPool {
             1u128 << host_bits
         };
 
-        let base_int = u128::from(base);
+        // Mask host bits so the pool stays strictly inside the configured CIDR
+        // and cannot overflow u128 on high prefixes.
+        let mask = u128::MAX.checked_shl(u32::from(host_bits)).unwrap_or(0);
+        let base_int = u128::from(base) & mask;
         // Skip address 0 (network equivalent)
         for i in 1..max_addrs {
-            available.push_back(Ipv6Addr::from(base_int + i));
+            if let Some(addr_int) = base_int.checked_add(i) {
+                available.push_back(Ipv6Addr::from(addr_int));
+            }
         }
 
         let total = available.len();

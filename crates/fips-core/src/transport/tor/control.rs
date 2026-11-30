@@ -4,13 +4,20 @@
 //! Implements AUTHENTICATE and GETINFO for monitoring the Tor daemon.
 
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Serialize;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tracing::debug;
+use zeroize::Zeroizing;
+
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+const MAX_CONTROL_RESPONSE_LINES: usize = 1024;
 
 // ============================================================================
 // Error Type
@@ -53,12 +60,21 @@ impl From<std::io::Error> for TorControlError {
 // ============================================================================
 
 /// Control port authentication method.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ControlAuth {
     /// Cookie authentication — reads 32-byte cookie from file, sends as hex.
     Cookie(PathBuf),
     /// Password authentication — sends AUTHENTICATE "password".
     Password(String),
+}
+
+impl fmt::Debug for ControlAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cookie(path) => f.debug_tuple("Cookie").field(path).finish(),
+            Self::Password(_) => f.debug_tuple("Password").field(&"[REDACTED]").finish(),
+        }
+    }
 }
 
 impl ControlAuth {
@@ -72,12 +88,17 @@ impl ControlAuth {
         } else if let Some(path) = auth_str.strip_prefix("cookie:") {
             Ok(Self::Cookie(PathBuf::from(path)))
         } else if let Some(password) = auth_str.strip_prefix("password:") {
+            if password.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+                return Err(TorControlError::AuthFailed(
+                    "control_auth password must not contain CR, LF, or NUL bytes".to_string(),
+                ));
+            }
             Ok(Self::Password(password.to_string()))
         } else {
-            Err(TorControlError::AuthFailed(format!(
-                "unknown control_auth format '{}': expected 'cookie', 'cookie:/path', or 'password:secret'",
-                auth_str
-            )))
+            Err(TorControlError::AuthFailed(
+                "unknown control_auth format: expected 'cookie', 'cookie:/path', or 'password:secret'"
+                    .to_string(),
+            ))
         }
     }
 }
@@ -156,14 +177,23 @@ impl TorControlClient {
         addr: &str,
         host_network: Option<&dyn crate::host_network::HostNetwork>,
     ) -> Result<Self, TorControlError> {
-        let stream = crate::host_network::connect_tcp_host(host_network, addr)
-            .await
-            .map_err(|e| {
-                TorControlError::ConnectionFailed(format!(
-                    "failed to connect to control port {}: {}",
-                    addr, e
-                ))
-            })?;
+        let stream = tokio::time::timeout(
+            CONTROL_IO_TIMEOUT,
+            crate::host_network::connect_tcp_host(host_network, addr),
+        )
+        .await
+        .map_err(|_| {
+            TorControlError::ConnectionFailed(format!(
+                "timed out connecting to control port {}",
+                addr
+            ))
+        })?
+        .map_err(|e| {
+            TorControlError::ConnectionFailed(format!(
+                "failed to connect to control port {}: {}",
+                addr, e
+            ))
+        })?;
 
         let (read_half, write_half) = stream.into_split();
 
@@ -200,12 +230,16 @@ impl TorControlClient {
         let command = match auth {
             ControlAuth::Cookie(path) => {
                 let cookie = read_cookie_file(path)?;
-                format!("AUTHENTICATE {}\r\n", hex::encode(cookie))
+                Zeroizing::new(format!("AUTHENTICATE {}\r\n", hex::encode(cookie)))
             }
             ControlAuth::Password(password) => {
-                // Escape quotes in password
-                let escaped = password.replace('\\', "\\\\").replace('"', "\\\"");
-                format!("AUTHENTICATE \"{}\"\r\n", escaped)
+                if password.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+                    return Err(TorControlError::AuthFailed(
+                        "control password must not contain CR, LF, or NUL bytes".to_string(),
+                    ));
+                }
+                let escaped = Zeroizing::new(password.replace('\\', "\\\\").replace('"', "\\\""));
+                Zeroizing::new(format!("AUTHENTICATE \"{}\"\r\n", &*escaped))
             }
         };
 
@@ -357,9 +391,31 @@ impl TorControlClient {
 
     /// Send a raw command string to the control port.
     async fn send_command(&mut self, command: &str) -> Result<(), TorControlError> {
-        self.writer.write_all(command.as_bytes()).await?;
-        self.writer.flush().await?;
+        tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
+            self.writer.write_all(command.as_bytes()).await?;
+            self.writer.flush().await
+        })
+        .await
+        .map_err(|_| TorControlError::ProtocolError("control port write timed out".into()))??;
         Ok(())
+    }
+
+    async fn read_bounded_line(&mut self, out: &mut String) -> Result<usize, TorControlError> {
+        out.clear();
+        let n = tokio::time::timeout(
+            CONTROL_IO_TIMEOUT,
+            (&mut self.reader)
+                .take((MAX_CONTROL_LINE_BYTES + 1) as u64)
+                .read_line(out),
+        )
+        .await
+        .map_err(|_| TorControlError::ProtocolError("control port read timed out".into()))??;
+        if n > MAX_CONTROL_LINE_BYTES {
+            return Err(TorControlError::ProtocolError(
+                "control port response line exceeded limit".into(),
+            ));
+        }
+        Ok(n)
     }
 
     /// Read a complete response from the control port.
@@ -375,8 +431,7 @@ impl TorControlClient {
         let mut line_buf = String::new();
 
         loop {
-            line_buf.clear();
-            let n = self.reader.read_line(&mut line_buf).await?;
+            let n = self.read_bounded_line(&mut line_buf).await?;
             if n == 0 {
                 return Err(TorControlError::ProtocolError(
                     "control port connection closed".into(),
@@ -385,9 +440,9 @@ impl TorControlClient {
 
             let line = line_buf.trim_end_matches(['\r', '\n']);
 
-            if line.len() < 4 {
+            if line.len() < 4 || !line.as_bytes()[..4].iter().all(u8::is_ascii) {
                 return Err(TorControlError::ProtocolError(format!(
-                    "response line too short: '{}'",
+                    "response line malformed: '{}'",
                     line
                 )));
             }
@@ -401,7 +456,11 @@ impl TorControlClient {
 
             match separator {
                 b'-' => {
-                    // Mid-reply data line
+                    if data_lines.len() >= MAX_CONTROL_RESPONSE_LINES {
+                        return Err(TorControlError::ProtocolError(
+                            "control port response exceeded line limit".into(),
+                        ));
+                    }
                     data_lines.push(content.to_string());
                 }
                 b' ' => {
@@ -413,11 +472,14 @@ impl TorControlClient {
                     });
                 }
                 b'+' => {
-                    // Multi-line data (dot-encoded). Read until lone "."
+                    if data_lines.len() >= MAX_CONTROL_RESPONSE_LINES {
+                        return Err(TorControlError::ProtocolError(
+                            "control port response exceeded line limit".into(),
+                        ));
+                    }
                     data_lines.push(content.to_string());
                     loop {
-                        line_buf.clear();
-                        let n = self.reader.read_line(&mut line_buf).await?;
+                        let n = self.read_bounded_line(&mut line_buf).await?;
                         if n == 0 {
                             return Err(TorControlError::ProtocolError(
                                 "connection closed during multi-line response".into(),
@@ -426,6 +488,11 @@ impl TorControlClient {
                         let dot_line = line_buf.trim_end_matches(['\r', '\n']);
                         if dot_line == "." {
                             break;
+                        }
+                        if data_lines.len() >= MAX_CONTROL_RESPONSE_LINES {
+                            return Err(TorControlError::ProtocolError(
+                                "control port multi-line response exceeded line limit".into(),
+                            ));
                         }
                         // Strip leading dot-escape
                         let unescaped = dot_line.strip_prefix('.').unwrap_or(dot_line);
@@ -459,7 +526,15 @@ struct ControlResponse {
 
 /// Read a Tor control cookie file (32 bytes of raw binary).
 fn read_cookie_file(path: &Path) -> Result<Vec<u8>, TorControlError> {
-    let data = std::fs::read(path).map_err(|e| {
+    let file = std::fs::File::open(path).map_err(|e| {
+        TorControlError::AuthFailed(format!(
+            "failed to read cookie file '{}': {}",
+            path.display(),
+            e
+        ))
+    })?;
+    let mut data = Vec::with_capacity(33);
+    file.take(33).read_to_end(&mut data).map_err(|e| {
         TorControlError::AuthFailed(format!(
             "failed to read cookie file '{}': {}",
             path.display(),

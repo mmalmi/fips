@@ -213,11 +213,12 @@ pub(super) fn estimate_clock_skew(
     answer: &TraversalAnswer,
     answer_received_at: u64,
 ) -> Option<i64> {
-    let t1 = offer.issued_at as i64;
-    let t2 = answer.offer_received_at? as i64;
-    let t3 = answer.issued_at as i64;
-    let t4 = answer_received_at as i64;
-    Some(((t2 - t1) + (t3 - t4)) / 2)
+    let t1 = i128::from(offer.issued_at);
+    let t2 = i128::from(answer.offer_received_at?);
+    let t3 = i128::from(answer.issued_at);
+    let t4 = i128::from(answer_received_at);
+    let skew = ((t2 - t1) + (t3 - t4)) / 2;
+    Some(skew.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
 }
 
 /// Returns Some(outcome) if the (issued_at, expires_at) pair is acceptable

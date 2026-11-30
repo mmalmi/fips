@@ -321,7 +321,10 @@ impl DataplaneTurnDriver {
                 deferred_session_ingress_pending(deferred_raw_ingress, source)
             })
         {
-            deferred_raw_ingress.push_back((packet.into(), crate::time::now_ms()));
+            let now_ms = crate::time::now_ms();
+            if !try_defer_raw_ingress(deferred_raw_ingress, packet.into(), now_ms, now_ms) {
+                summary.raw_ingress_dropped += 1;
+            }
             return None;
         }
         let Some(route) = router.route(&packet, header) else {
@@ -331,7 +334,14 @@ impl DataplaneTurnDriver {
                 if now_ms.saturating_sub(deferred_at_ms)
                     <= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS
                 {
-                    deferred_raw_ingress.push_back((packet.into(), deferred_at_ms));
+                    if !try_defer_raw_ingress(
+                        deferred_raw_ingress,
+                        packet.into(),
+                        deferred_at_ms,
+                        now_ms,
+                    ) {
+                        summary.raw_ingress_dropped += 1;
+                    }
                     return None;
                 }
             }
@@ -427,9 +437,16 @@ impl DataplaneTurnDriver {
                 // Keep the captured route generation and receive epoch intact.
                 // Only this blocked owner's run leaves the normal fast path.
                 let now_ms = crate::time::now_ms();
-                deferred_raw_ingress.extend(packets.into_iter().map(|packet| {
-                    (DataplaneDeferredIngress::Routed(packet), now_ms)
-                }));
+                for packet in packets {
+                    if !try_defer_raw_ingress(
+                        deferred_raw_ingress,
+                        DataplaneDeferredIngress::Routed(packet),
+                        now_ms,
+                        now_ms,
+                    ) {
+                        summary.inbound_dropped = summary.inbound_dropped.saturating_add(1);
+                    }
+                }
                 continue;
             }
             let (admitted, dropped) = self.mover.submit_socket_packet_run_drain(

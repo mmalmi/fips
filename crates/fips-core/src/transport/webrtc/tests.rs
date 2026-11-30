@@ -844,7 +844,7 @@ async fn outbound_post_attach_error_immediately_closes_its_pending_session() {
     );
     let reservation = transport.physical.reserve(&addr).expect("physical permit");
     let mut runtime = transport.runtime();
-    let (closed_tx, closed_rx) = mpsc::unbounded_channel();
+    let (closed_tx, closed_rx) = mpsc::channel(4);
     drop(closed_rx);
     runtime.signaling = FipsSignalSender::new(closed_tx);
 

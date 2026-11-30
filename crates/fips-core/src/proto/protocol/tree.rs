@@ -49,6 +49,25 @@ impl TreeAnnounce {
         let entries = self.ancestry.entries();
         let declared_node = *self.declaration.node_addr();
         let declared_parent = *self.declaration.parent_id();
+        const MAX_ANCESTRY_DEPTH: usize = 64;
+
+        if entries.len() > MAX_ANCESTRY_DEPTH {
+            return Err(TreeError::AncestryTooDeep {
+                depth: entries.len(),
+                max_depth: MAX_ANCESTRY_DEPTH,
+            });
+        }
+
+        for (idx, entry) in entries.iter().enumerate() {
+            if entries[..idx]
+                .iter()
+                .any(|prior| prior.node_addr == entry.node_addr)
+            {
+                return Err(TreeError::AncestryCycle {
+                    node: entry.node_addr,
+                });
+            }
+        }
 
         if entries[0].node_addr != declared_node {
             return Err(TreeError::AncestryNodeMismatch {
@@ -180,6 +199,13 @@ impl TreeAnnounce {
                 .map_err(|_| ProtocolError::Malformed("bad ancestry count".into()))?,
         ) as usize;
         pos += 2;
+
+        const MAX_ANCESTRY_DEPTH: usize = 64;
+        if ancestry_count > MAX_ANCESTRY_DEPTH {
+            return Err(ProtocolError::Malformed(format!(
+                "ancestry depth {ancestry_count} exceeds maximum {MAX_ANCESTRY_DEPTH}"
+            )));
+        }
 
         // Validate remaining length: entries + signature
         let expected_remaining = ancestry_count * CoordEntry::WIRE_SIZE + 64;

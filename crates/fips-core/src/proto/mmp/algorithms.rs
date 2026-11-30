@@ -202,7 +202,10 @@ impl OwdTrendDetector {
     /// `seq` is a monotonic sequence number (e.g., truncated frame counter).
     /// `owd_us` is the relative one-way delay in microseconds (R_i - S_i).
     pub fn push(&mut self, seq: u32, owd_us: i64) {
-        if self.samples.len() == self.capacity {
+        if self.capacity == 0 {
+            return;
+        }
+        while self.samples.len() >= self.capacity {
             self.samples.pop_front();
         }
         self.samples.push_back((seq, owd_us));

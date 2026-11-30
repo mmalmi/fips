@@ -613,14 +613,14 @@ async fn handler_capacity_backpressures_without_dropping_the_next_offer() {
     let seen_guard = seen_sessions.lock().await;
     transport
         .signal_tx
-        .send(incoming_offer(&remote_a, "first-offer"))
+        .try_send(incoming_offer(&remote_a, "first-offer"))
         .expect("queue first offer");
     // Give the dispatcher a turn to consume the first offer. Its handler then
     // blocks deterministically on the held seen-session lock.
     tokio::time::sleep(Duration::from_millis(25)).await;
     transport
         .signal_tx
-        .send(incoming_offer(&remote_b, "second-offer"))
+        .try_send(incoming_offer(&remote_b, "second-offer"))
         .expect("queue second offer");
     tokio::task::yield_now().await;
     drop(seen_guard);

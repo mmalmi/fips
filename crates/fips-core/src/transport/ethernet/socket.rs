@@ -208,7 +208,50 @@ mod async_impl {
                     let mut parse_buf = vec![0u8; bpf_buflen];
                     let mut parse_offset: usize = 0;
                     let mut parse_len: usize = 0;
-                    let nfds = bpf_fd.max(shutdown_fd) + 1;
+                    // Use kqueue instead of select() so fds >= FD_SETSIZE (1024) never overflow fd_set.
+                    let kq = unsafe { libc::kqueue() };
+                    if kq < 0 {
+                        return;
+                    }
+                    struct KqGuard(libc::c_int);
+                    impl Drop for KqGuard {
+                        fn drop(&mut self) {
+                            unsafe { libc::close(self.0) };
+                        }
+                    }
+                    let _kq = KqGuard(kq);
+                    let changes = [
+                        libc::kevent {
+                            ident: bpf_fd as usize,
+                            filter: libc::EVFILT_READ,
+                            flags: libc::EV_ADD | libc::EV_ENABLE,
+                            fflags: 0,
+                            data: 0,
+                            udata: std::ptr::null_mut(),
+                        },
+                        libc::kevent {
+                            ident: shutdown_fd as usize,
+                            filter: libc::EVFILT_READ,
+                            flags: libc::EV_ADD | libc::EV_ENABLE,
+                            fflags: 0,
+                            data: 0,
+                            udata: std::ptr::null_mut(),
+                        },
+                    ];
+                    if unsafe {
+                        libc::kevent(
+                            kq,
+                            changes.as_ptr(),
+                            changes.len() as libc::c_int,
+                            std::ptr::null_mut(),
+                            0,
+                            std::ptr::null(),
+                        )
+                    } < 0
+                    {
+                        return;
+                    }
+                    let mut events: [libc::kevent; 2] = unsafe { std::mem::zeroed() };
 
                     loop {
                         // Drain any buffered frames from the previous read
@@ -232,30 +275,29 @@ mod async_impl {
                             }
                         }
 
-                        // Wait for BPF data or shutdown signal via select()
-                        unsafe {
-                            let mut read_fds: libc::fd_set = std::mem::zeroed();
-                            libc::FD_ZERO(&mut read_fds);
-                            libc::FD_SET(bpf_fd, &mut read_fds);
-                            libc::FD_SET(shutdown_fd, &mut read_fds);
-
-                            let ret = libc::select(
-                                nfds,
-                                &mut read_fds,
-                                std::ptr::null_mut(),
-                                std::ptr::null_mut(),
-                                std::ptr::null_mut(),
-                            );
-                            if ret < 0 {
-                                let err = std::io::Error::last_os_error();
-                                if err.kind() == std::io::ErrorKind::Interrupted {
-                                    continue;
-                                }
-                                break;
+                        // Wait for BPF data or shutdown signal via kqueue
+                        let nev = unsafe {
+                            libc::kevent(
+                                kq,
+                                std::ptr::null(),
+                                0,
+                                events.as_mut_ptr(),
+                                events.len() as libc::c_int,
+                                std::ptr::null(),
+                            )
+                        };
+                        if nev < 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
                             }
-                            if libc::FD_ISSET(shutdown_fd, &read_fds) {
-                                break; // shutdown signal
-                            }
+                            break;
+                        }
+                        if events[..nev as usize]
+                            .iter()
+                            .any(|ev| ev.ident == shutdown_fd as usize)
+                        {
+                            break; // shutdown signal
                         }
 
                         // BPF fd is readable

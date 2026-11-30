@@ -2,7 +2,7 @@
 
 use super::error::ProtocolError;
 use super::link::LinkMessageType;
-use crate::proto::bloom::{BloomFilter, V1_SIZE_CLASS};
+use crate::proto::bloom::{BloomFilter, DEFAULT_HASH_COUNT, V1_SIZE_CLASS};
 
 /// Bloom filter announcement for reachability propagation.
 ///
@@ -62,9 +62,11 @@ impl FilterAnnounce {
             && self.filter.hash_count() == self.hash_count
     }
 
-    /// Check if this is a v1-compliant filter (size_class=1).
+    /// Check if this is a v1-compliant filter (size_class=1, hash_count=5).
     pub fn is_v1_compliant(&self) -> bool {
         self.size_class == V1_SIZE_CLASS
+            && self.hash_count == DEFAULT_HASH_COUNT
+            && self.filter.hash_count() == DEFAULT_HASH_COUNT
     }
 
     /// Minimum payload size after msg_type is stripped:

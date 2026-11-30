@@ -45,6 +45,12 @@ pub enum TreeError {
         ancestry: NodeAddr,
     },
 
+    #[error("invalid ancestry: depth {depth} exceeds maximum {max_depth}")]
+    AncestryTooDeep { depth: usize, max_depth: usize },
+
+    #[error("invalid ancestry: duplicate node {node} in ancestry path")]
+    AncestryCycle { node: NodeAddr },
+
     #[error(
         "invalid ancestry: advertised root {advertised} is not the minimum path entry {minimum}"
     )]

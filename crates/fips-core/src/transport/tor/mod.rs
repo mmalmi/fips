@@ -570,7 +570,7 @@ impl TorTransport {
             Some(_) => self.connect(addr).await?,
         };
 
-        match io.write_record(data, None).await {
+        match io.write_record(data, Some(tokio::time::Instant::now() + Duration::from_secs(5))).await {
             Ok(()) => {
                 self.stats.record_send(data.len());
                 trace!(

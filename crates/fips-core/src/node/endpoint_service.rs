@@ -173,11 +173,14 @@ impl EndpointServiceRuntime {
                     .push(message);
             }
         }
+        let mut any_failed = false;
         for (port, messages) in by_port {
-            if let Some(sender) = self.senders.get(&port) {
-                sender.send(messages)?;
+            if let Some(sender) = self.senders.get(&port)
+                && sender.send(messages).is_err()
+            {
+                any_failed = true;
             }
         }
-        Ok(())
+        if any_failed { Err(()) } else { Ok(()) }
     }
 }

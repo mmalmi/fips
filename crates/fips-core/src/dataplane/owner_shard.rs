@@ -217,7 +217,7 @@ impl DataplaneOwnerShard {
             .values()
             .filter_map(OwnerState::fsp_activity)
             .filter(|activity| activity.tracks_inbound_next_hop(next_hop))
-            .filter_map(|activity| activity.last_rx_age_ms(now_ms))
+            .filter_map(|activity| activity.authenticated_rx_age_ms(now_ms))
             .min()
     }
 

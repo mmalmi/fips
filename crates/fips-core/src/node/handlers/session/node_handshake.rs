@@ -292,7 +292,7 @@ impl Node {
         // Store session entry in AwaitingMsg3 state with ack payload for potential resend.
         // Use a dummy pubkey since we don't know the initiator's identity yet.
         // We use our own pubkey as placeholder; it will be replaced in handle_session_msg3.
-        let placeholder_pubkey = self.identity.keypair().public_key();
+        let placeholder_pubkey = self.identity.pubkey_full();
         let now_ms = Self::now_ms();
         let resend_interval = self.config.node.rate_limit.handshake_resend_interval_ms;
         self.sessions.install_awaiting_msg3_session(
@@ -638,10 +638,10 @@ impl Node {
                 }
             };
 
-            // Process XK msg3
+            // Process XK msg3 (transactional: rolls back handshake state on error)
             if let Err(e) = handshake.read_xk_message_3(&msg3.handshake_payload) {
                 debug!(error = %e, "Ignoring stale or invalid rekey XK msg3");
-                entry.abandon_handshake();
+                entry.set_rekey_state(handshake, false);
                 self.sessions.insert(*src_addr, entry);
                 return;
             }
@@ -730,10 +730,14 @@ impl Node {
             _ => unreachable!("checked is_awaiting_msg3 above"),
         };
 
-        // Process XK msg3: read_xk_message_3 (extracts initiator's static key and epoch)
+        // Process XK msg3: read_xk_message_3 is transactional and rolls back on
+        // error, so restore AwaitingMsg3 instead of letting a forged msg3 abort
+        // the real initiator's in-flight handshake.
         if let Err(e) = handshake.read_xk_message_3(&msg3.handshake_payload) {
             debug!(error = %e, "Failed to process Noise XK msg3");
-            return; // Entry was already removed
+            entry.set_state(EndToEndState::AwaitingMsg3(handshake));
+            self.sessions.insert(*src_addr, entry);
+            return;
         }
 
         // Extract the initiator's static public key (now available after msg3)

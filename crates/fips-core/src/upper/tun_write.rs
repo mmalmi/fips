@@ -3,6 +3,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 
 use crate::transport::PacketBuffer;
 
+const MAX_TUN_WRITE_QUEUE_PACKETS: usize = 4096;
+
 #[derive(Debug)]
 struct TunWriteQueue {
     state: Mutex<TunWriteState>,
@@ -110,6 +112,9 @@ impl TunTx {
             return Err(mpsc::SendError(packet));
         }
 
+        if state.priority.len() >= MAX_TUN_WRITE_QUEUE_PACKETS {
+            state.priority.pop_front();
+        }
         state.priority.push_back(TunWritePacket::Vec(packet));
         drop(state);
         self.queue.ready.notify_one();
@@ -117,7 +122,7 @@ impl TunTx {
     }
 
     /// Queue a batch of packets for TUN delivery. Returns the number of
-    /// packets dropped because the receiver is closed.
+    /// packets dropped because the receiver is closed or the queue is full.
     pub(crate) fn send_batch<I, P>(&self, packets: I) -> usize
     where
         I: IntoIterator<Item = P>,
@@ -130,7 +135,12 @@ impl TunTx {
         }
 
         let mut sent = 0;
+        let mut dropped = 0;
         for packet in packets {
+            if state.priority.len() >= MAX_TUN_WRITE_QUEUE_PACKETS {
+                dropped += 1;
+                continue;
+            }
             state.priority.push_back(packet.into());
             sent += 1;
         }
@@ -138,7 +148,7 @@ impl TunTx {
         if sent > 0 {
             self.queue.ready.notify_one();
         }
-        0
+        dropped
     }
 }
 

@@ -212,6 +212,14 @@ impl NostrDiscovery {
             local = answer.payload.local_addresses.len(),
             "traversal: answer received"
         );
+        let outcome = validate_traversal_answer_for_offer(
+            &offer,
+            &answer.payload,
+            answer_received_at,
+            self.config.signal_ttl_secs.saturating_mul(1000),
+            &answer.sender_npub,
+            &self.npub,
+        )?;
         if let Some(observed_skew_ms) =
             estimate_clock_skew(&offer, &answer.payload, answer_received_at)
         {
@@ -235,14 +243,6 @@ impl NostrDiscovery {
                 );
             }
         }
-        let outcome = validate_traversal_answer_for_offer(
-            &offer,
-            &answer.payload,
-            answer_received_at,
-            self.config.signal_ttl_secs * 1000,
-            &answer.sender_npub,
-            &self.npub,
-        )?;
         if outcome == FreshnessOutcome::FreshWithinSkewTolerance {
             debug!(
                 peer = %peer_short,

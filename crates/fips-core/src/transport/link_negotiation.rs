@@ -42,8 +42,12 @@ impl LinkNegotiationMessage {
         if self.version != LINK_NEGOTIATION_VERSION {
             return Err("unsupported link-negotiation version".into());
         }
-        if self.negotiation_id.is_empty() || self.link_type.is_empty() {
-            return Err("missing link-negotiation identity".into());
+        if self.negotiation_id.is_empty()
+            || self.negotiation_id.len() > 128
+            || self.link_type.is_empty()
+            || self.link_type.len() > 32
+        {
+            return Err("invalid link-negotiation identity".into());
         }
         if self.expires_at_ms < now_ms || self.created_at_ms > now_ms.saturating_add(60_000) {
             return Err("link negotiation is expired or future-dated".into());

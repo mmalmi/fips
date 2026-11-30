@@ -1,13 +1,13 @@
 use super::*;
 
 /// Builder for an embedded FIPS endpoint.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FipsEndpointBuilder {
     forwarding_policy: Option<Arc<dyn crate::node::ForwardingPolicy>>,
     originated_session_observer: Option<Arc<dyn crate::node::OriginatedSessionObserver>>,
     config: Config,
     host_network: Option<Arc<dyn crate::host_network::HostNetwork>>,
-    identity_nsec: Option<String>,
+    identity_nsec: Option<zeroize::Zeroizing<String>>,
     discovery_scope: Option<String>,
     local_rendezvous: bool,
     local_instance_roles: Vec<crate::discovery::local::LocalInstanceCapability>,
@@ -19,6 +19,19 @@ pub struct FipsEndpointBuilder {
     host_ble: Option<HostBleAttachment>,
     #[cfg(feature = "host-ble-transport")]
     host_ble_config: Option<crate::config::BleConfig>,
+}
+
+impl std::fmt::Debug for FipsEndpointBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FipsEndpointBuilder")
+            .field("config", &self.config)
+            .field("identity_nsec", &self.identity_nsec.as_ref().map(|_| "[REDACTED]"))
+            .field("discovery_scope", &self.discovery_scope)
+            .field("local_rendezvous", &self.local_rendezvous)
+            .field("disable_system_networking", &self.disable_system_networking)
+            .field("packet_channel_capacity", &self.packet_channel_capacity)
+            .finish_non_exhaustive()
+    }
 }
 
 #[cfg(test)]
@@ -98,7 +111,7 @@ impl FipsEndpointBuilder {
 
     /// Use an `nsec` or hex secret for the endpoint identity.
     pub fn identity_nsec(mut self, nsec: impl Into<String>) -> Self {
-        self.identity_nsec = Some(nsec.into());
+        self.identity_nsec = Some(zeroize::Zeroizing::new(nsec.into()));
         self
     }
 
@@ -169,7 +182,7 @@ impl FipsEndpointBuilder {
         let mut config = self.config.clone();
         if let Some(nsec) = &self.identity_nsec {
             config.node.identity = IdentityConfig {
-                nsec: Some(nsec.clone()),
+                nsec: Some(nsec.as_str().to_owned()),
                 persistent: false,
             };
         }

@@ -7,11 +7,12 @@
 
 use crate::control::protocol::{Request, Response};
 use crate::gateway::pool::{MappingInfo, MappingState, PoolStatus};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tracing::{debug, info, warn};
 
 /// Socket path for the gateway control socket.
@@ -19,6 +20,9 @@ pub const GATEWAY_SOCKET_PATH: &str = "/run/fips/gateway.sock";
 
 /// Maximum request size in bytes (4 KB).
 const MAX_REQUEST_SIZE: usize = 4096;
+
+/// Maximum concurrent in-flight gateway control connections.
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 /// I/O timeout for client connections.
 const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -54,26 +58,24 @@ impl GatewayControlSocket {
         let socket_path = PathBuf::from(GATEWAY_SOCKET_PATH);
 
         // Create parent directory if it doesn't exist
+        let mut created_parent = false;
         if let Some(parent) = socket_path.parent()
             && !parent.exists()
         {
             crate::utils::sockperm::make_parent(parent)?;
+            created_parent = true;
             debug!(path = %parent.display(), "Created gateway control socket directory");
         }
 
-        // Remove stale socket if it exists
-        if socket_path.exists() {
-            Self::remove_stale_socket(&socket_path)?;
-        }
+        // Remove stale socket if it exists (refusing non-socket files/symlinks)
+        crate::utils::sockperm::remove_stale_unix_socket(&socket_path, "gateway control socket")?;
 
         let listener = crate::utils::sockperm::bind(&socket_path)?;
 
-        // Set permissions to 0770 and chown to fips group
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o770))?;
-        Self::chown_to_fips_group(&socket_path);
-        if let Some(parent) = socket_path.parent() {
-            Self::chown_to_fips_group(parent);
+        // Set group ownership to 'fips' without following symlinks.
+        crate::utils::sockperm::lchown_to_fips_group(&socket_path);
+        if created_parent && let Some(parent) = socket_path.parent() {
+            crate::utils::sockperm::lchown_to_fips_group(parent);
         }
 
         info!(path = %socket_path.display(), "Gateway control socket listening");
@@ -84,64 +86,26 @@ impl GatewayControlSocket {
         })
     }
 
-    /// Remove a stale socket file from a previous unclean exit.
-    fn remove_stale_socket(path: &Path) -> Result<(), std::io::Error> {
-        match std::os::unix::net::UnixStream::connect(path) {
-            Ok(_) => Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                format!("gateway control socket already in use: {}", path.display()),
-            )),
-            Err(_) => {
-                debug!(path = %path.display(), "Removing stale gateway control socket");
-                std::fs::remove_file(path)?;
-                Ok(())
-            }
-        }
-    }
-
-    /// Set group ownership to the `fips` group (best-effort).
-    fn chown_to_fips_group(path: &Path) {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let group_name = CString::new("fips").unwrap();
-        let grp = unsafe { libc::getgrnam(group_name.as_ptr()) };
-        if grp.is_null() {
-            debug!(
-                "'fips' group not found, skipping chown for {}",
-                path.display()
-            );
-            return;
-        }
-        let gid = unsafe { (*grp).gr_gid };
-
-        let c_path = match CString::new(path.as_os_str().as_bytes()) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        let ret = unsafe { libc::chown(c_path.as_ptr(), u32::MAX, gid) };
-        if ret != 0 {
-            warn!(
-                path = %path.display(),
-                error = %std::io::Error::last_os_error(),
-                "Failed to chown gateway control socket to 'fips' group"
-            );
-        }
-    }
-
     /// Run the accept loop, reading the latest snapshot from the watch channel.
     pub async fn accept_loop(self, snapshot_rx: watch::Receiver<Option<GatewaySnapshot>>) {
+        let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
         loop {
             let (stream, _addr) = match self.listener.accept().await {
                 Ok(conn) => conn,
                 Err(e) => {
                     warn!(error = %e, "Gateway control socket accept failed");
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     continue;
                 }
+            };
+            let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                debug!("Gateway control socket at concurrent connection limit, dropping connection");
+                continue;
             };
 
             let rx = snapshot_rx.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = Self::handle_connection(stream, rx).await {
                     debug!(error = %e, "Gateway control connection error");
                 }
@@ -155,7 +119,7 @@ impl GatewayControlSocket {
         snapshot_rx: watch::Receiver<Option<GatewaySnapshot>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (reader, mut writer) = stream.into_split();
-        let mut buf_reader = BufReader::new(reader);
+        let mut buf_reader = BufReader::new(reader.take((MAX_REQUEST_SIZE + 1) as u64));
         let mut line = String::new();
 
         // Read one line with timeout and size limit

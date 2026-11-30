@@ -1,4 +1,7 @@
 const DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS: u64 = 5_000;
+const DATAPLANE_DEFERRED_RAW_INGRESS_MAX_PACKETS: usize = 256;
+const DATAPLANE_DEFERRED_RAW_INGRESS_MAX_BYTES: usize = 512 * 1024;
+const DATAPLANE_DEFERRED_RAW_INGRESS_MAX_PER_SOURCE: usize = 16;
 
 #[derive(Debug)]
 enum DataplaneDeferredIngress {
@@ -22,6 +25,13 @@ impl DataplaneDeferredIngress {
             _ => None,
         }
     }
+
+    fn payload_len(&self) -> usize {
+        match self {
+            Self::Raw(packet) => packet.payload.len(),
+            Self::Routed(packet) => packet.payload.len(),
+        }
+    }
 }
 
 type DataplaneDeferredRawIngress = (DataplaneDeferredIngress, u64);
@@ -30,7 +40,40 @@ fn deferred_session_ingress_pending(
     queue: &VecDeque<DataplaneDeferredRawIngress>,
     source: NodeAddr,
 ) -> bool {
-    queue.iter().any(|(packet, _)| packet.session_source() == Some(source))
+    !queue.is_empty()
+        && queue
+            .iter()
+            .any(|(packet, _)| packet.session_source() == Some(source))
+}
+
+fn try_defer_raw_ingress(
+    queue: &mut VecDeque<DataplaneDeferredRawIngress>,
+    packet: DataplaneDeferredIngress,
+    deferred_at_ms: u64,
+    now_ms: u64,
+) -> bool {
+    if queue.len() >= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_PACKETS {
+        queue.retain(|(_, ts)| now_ms.saturating_sub(*ts) <= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS);
+        if queue.len() >= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_PACKETS {
+            return false;
+        }
+    }
+    let incoming_bytes = packet.payload_len();
+    let total_bytes: usize = queue.iter().map(|(p, _)| p.payload_len()).sum();
+    if total_bytes.saturating_add(incoming_bytes) > DATAPLANE_DEFERRED_RAW_INGRESS_MAX_BYTES {
+        return false;
+    }
+    if let Some(source) = packet.session_source() {
+        let source_count = queue
+            .iter()
+            .filter(|(p, _)| p.session_source() == Some(source))
+            .count();
+        if source_count >= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_PER_SOURCE {
+            return false;
+        }
+    }
+    queue.push_back((packet, deferred_at_ms));
+    true
 }
 
 #[derive(Debug)]

@@ -55,6 +55,9 @@ pub enum BloomError {
 
     #[error("hash count must be positive")]
     ZeroHashCount,
+
+    #[error("mismatched hash count: expected {expected}, got {got}")]
+    HashCountMismatch { expected: u8, got: u8 },
 }
 
 #[cfg(test)]

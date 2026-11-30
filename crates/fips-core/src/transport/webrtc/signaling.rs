@@ -11,11 +11,11 @@ use tracing::debug;
 /// (including WebSocket) negotiate a better data path.
 #[derive(Clone)]
 pub(super) struct FipsSignalSender {
-    tx: mpsc::UnboundedSender<OutboundLinkNegotiation>,
+    tx: mpsc::Sender<OutboundLinkNegotiation>,
 }
 
 impl FipsSignalSender {
-    pub(super) fn new(tx: mpsc::UnboundedSender<OutboundLinkNegotiation>) -> Self {
+    pub(super) fn new(tx: mpsc::Sender<OutboundLinkNegotiation>) -> Self {
         Self { tx }
     }
 
@@ -30,8 +30,15 @@ impl FipsSignalSender {
         let payload = serde_json::to_vec(signal)
             .map_err(|error| TransportError::SendFailed(error.to_string()))?;
         self.tx
-            .send(OutboundLinkNegotiation { recipient, payload })
-            .map_err(|_| TransportError::SendFailed("FIPS WebRTC signaling queue closed".into()))?;
+            .try_send(OutboundLinkNegotiation { recipient, payload })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    TransportError::SendFailed("FIPS WebRTC signaling queue full".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    TransportError::SendFailed("FIPS WebRTC signaling queue closed".into())
+                }
+            })?;
         debug!(
             receiver = %receiver,
             kind = ?signal.kind,

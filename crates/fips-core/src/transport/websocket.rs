@@ -559,6 +559,7 @@ impl Transport for WebSocketTransport {
 async fn run_accept_loop(runtime: Runtime, listener: TcpListener) {
     while runtime.running.load(Ordering::Acquire) {
         let Ok((stream, peer_addr)) = listener.accept().await else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
             continue;
         };
         let Ok(inbound_permit) = runtime.inbound_slots.clone().try_acquire_owned() else {

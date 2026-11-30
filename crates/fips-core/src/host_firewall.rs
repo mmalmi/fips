@@ -163,6 +163,9 @@ impl HostFirewallGuard {
     /// Useful after crash/restart paths where the previous process may have
     /// died before its guard could drop.
     pub fn cleanup_disabled_artifacts(config: &HostFirewallConfig) {
+        if config.validate().is_err() {
+            return;
+        }
         #[cfg(target_os = "linux")]
         remove_nft_table(config.linux_table_name());
         #[cfg(target_os = "macos")]
@@ -288,7 +291,12 @@ fn validate_name(
 ) -> Result<(), HostFirewallError> {
     let slash_ok = allow_slash && !value.starts_with('/') && !value.ends_with('/');
     let slash_valid = !value.contains('/') || slash_ok;
-    if value.is_empty() || !slash_valid || !value.chars().all(valid_char) {
+    if value.is_empty()
+        || value.starts_with('-')
+        || value.contains("..")
+        || !slash_valid
+        || !value.chars().all(valid_char)
+    {
         return Err(HostFirewallError::InvalidName {
             field,
             value: value.to_string(),
@@ -390,12 +398,15 @@ fn install_linux_firewall(
         return Err(HostFirewallError::MissingCommand("nft"));
     }
 
+    let table_name = config.linux_table_name();
     let rules = render_nft_host_firewall_rules(
-        config.linux_table_name(),
+        table_name,
         config.interface(),
         config.inbound_tcp_ports(),
     );
-    remove_nft_table(config.linux_table_name());
+    // Atomically replace any prior managed table inside one nft transaction
+    // so there is no fail-open window if an existing table was present.
+    let atomic_script = format!("table inet {table_name}\ndelete table inet {table_name}\n{rules}");
     let mut child = Command::new("nft")
         .arg("-f")
         .arg("-")
@@ -419,7 +430,7 @@ fn install_linux_firewall(
             })?;
         use std::io::Write as _;
         stdin
-            .write_all(rules.as_bytes())
+            .write_all(atomic_script.as_bytes())
             .map_err(|source| HostFirewallError::CommandIo {
                 command: "nft",
                 source,

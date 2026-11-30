@@ -233,6 +233,12 @@ impl PacketSocket {
             if ret < 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            if ret == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "BPF device returned EOF",
+                ));
+            }
             state.len = ret as usize;
             state.offset = 0;
         }
@@ -249,49 +255,50 @@ pub fn parse_next_frame(
     out_buf: &mut [u8],
 ) -> Option<std::io::Result<(usize, [u8; 6])>> {
     const BPF_HDR_SIZE: usize = std::mem::size_of::<BpfHeader>();
+    let read_len = read_len.min(read_buf.len());
 
-    if *read_offset >= read_len {
-        return None;
+    loop {
+        if *read_offset >= read_len || read_len - *read_offset < BPF_HDR_SIZE {
+            *read_offset = read_len;
+            return None;
+        }
+
+        let hdr_ptr = read_buf[*read_offset..].as_ptr() as *const BpfHeader;
+        let hdr = unsafe { std::ptr::read_unaligned(hdr_ptr) };
+        let cap_len = hdr.bh_caplen as usize;
+        let data_offset = hdr.bh_hdrlen as usize;
+
+        let Some(raw_len) = data_offset.checked_add(cap_len) else {
+            *read_offset = read_len;
+            return None;
+        };
+        let total_len = bpf_wordalign(raw_len);
+        let Some(frame_start) = read_offset.checked_add(data_offset) else {
+            *read_offset = read_len;
+            return None;
+        };
+        let Some(frame_end) = frame_start.checked_add(cap_len) else {
+            *read_offset = read_len;
+            return None;
+        };
+        if data_offset < BPF_HDR_SIZE || total_len == 0 || frame_end > read_len {
+            *read_offset = read_len;
+            return None;
+        }
+        *read_offset = read_offset.saturating_add(total_len).min(read_len);
+
+        if cap_len < ETH_HDRLEN {
+            continue; // Runt frame, skip to next frame in buffer
+        }
+
+        let frame = &read_buf[frame_start..frame_end];
+        let mut src_mac = [0u8; 6];
+        src_mac.copy_from_slice(&frame[6..12]);
+        let payload = &frame[ETH_HDRLEN..];
+        let copy_len = payload.len().min(out_buf.len());
+        out_buf[..copy_len].copy_from_slice(&payload[..copy_len]);
+        return Some(Ok((copy_len, src_mac)));
     }
-
-    let remaining = read_len - *read_offset;
-    if remaining < BPF_HDR_SIZE {
-        *read_offset = read_len;
-        return None;
-    }
-
-    // Read the bpf_hdr
-    let hdr_ptr = read_buf[*read_offset..].as_ptr() as *const BpfHeader;
-    let hdr = unsafe { std::ptr::read_unaligned(hdr_ptr) };
-    let cap_len = hdr.bh_caplen as usize;
-    let data_offset = hdr.bh_hdrlen as usize;
-
-    // Advance past this frame (BPF_WORDALIGN)
-    let total_len = bpf_wordalign(data_offset + cap_len);
-    let frame_start = *read_offset + data_offset;
-    *read_offset += total_len;
-
-    // Validate we have enough captured data for an Ethernet header
-    if cap_len < ETH_HDRLEN {
-        return None; // Runt frame, skip
-    }
-
-    if frame_start + cap_len > read_len {
-        return None; // Truncated, skip
-    }
-
-    let frame = &read_buf[frame_start..frame_start + cap_len];
-
-    // Extract source MAC from Ethernet header bytes [6..12]
-    let mut src_mac = [0u8; 6];
-    src_mac.copy_from_slice(&frame[6..12]);
-
-    // Copy payload (after 14-byte Ethernet header) into caller's buffer
-    let payload = &frame[ETH_HDRLEN..];
-    let copy_len = payload.len().min(out_buf.len());
-    out_buf[..copy_len].copy_from_slice(&payload[..copy_len]);
-
-    Some(Ok((copy_len, src_mac)))
 }
 
 impl AsRawFd for PacketSocket {
@@ -522,22 +529,25 @@ fn get_mac_addr(interface: &str) -> Result<[u8; 6], TransportError> {
         let mut cur = addrs;
         while !cur.is_null() {
             let ifa = unsafe { &*cur };
-            let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
-                .to_str()
-                .unwrap_or("");
-
-            if name == interface && !ifa.ifa_addr.is_null() {
+            if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+                let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
+                    .to_str()
+                    .unwrap_or("");
                 let sa = unsafe { &*ifa.ifa_addr };
-                if sa.sa_family as i32 == libc::AF_LINK {
+                if name == interface && sa.sa_family as i32 == libc::AF_LINK {
                     let sdl = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_dl) };
                     let nlen = sdl.sdl_nlen as usize;
-                    // MAC address starts after the interface name in sdl_data
-                    let data_ptr = sdl.sdl_data.as_ptr();
-                    let mut mac = [0u8; 6];
-                    for (i, byte) in mac.iter_mut().enumerate() {
-                        *byte = unsafe { *data_ptr.add(nlen + i) } as u8;
+                    let data_off = std::mem::offset_of!(libc::sockaddr_dl, sdl_data);
+                    if sdl.sdl_alen == 6
+                        && data_off.saturating_add(nlen).saturating_add(6) <= sdl.sdl_len as usize
+                    {
+                        let data_ptr = sdl.sdl_data.as_ptr();
+                        let mut mac = [0u8; 6];
+                        for (i, byte) in mac.iter_mut().enumerate() {
+                            *byte = unsafe { *data_ptr.add(nlen + i) } as u8;
+                        }
+                        return Ok(mac);
                     }
-                    return Ok(mac);
                 }
             }
             cur = unsafe { (*cur).ifa_next };
@@ -588,7 +598,7 @@ fn get_if_mtu(if_index: i32) -> Result<u16, TransportError> {
         )));
     }
 
-    let mtu = unsafe { ifr.ifr_ifru.ifru_mtu } as u16;
+    let mtu = unsafe { ifr.ifr_ifru.ifru_mtu }.clamp(0, i32::from(u16::MAX)) as u16;
     Ok(mtu)
 }
 

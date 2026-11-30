@@ -179,6 +179,10 @@ impl TransportHandle {
             TransportHandle::Tcp(transport) => {
                 transport.send_async_with_timeout(addr, data, timeout).await
             }
+            #[cfg(any(target_os = "linux", feature = "host-ble-transport", test))]
+            TransportHandle::Ble(transport) => {
+                transport.send_async_with_timeout(addr, data, timeout).await
+            }
             _ => self.send(addr, data).await,
         }
     }

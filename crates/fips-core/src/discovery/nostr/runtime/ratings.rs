@@ -24,9 +24,21 @@ impl NostrDiscovery {
             return report;
         }
 
+        const MAX_RATING_FILE_BYTES: u64 = 4 * 1024 * 1024;
         for path in &self.config.open_discovery_rating_event_files {
             report.files += 1;
-            let bytes = match std::fs::read(path) {
+            let bytes = match std::fs::File::open(path).and_then(|file| {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                file.take(MAX_RATING_FILE_BYTES + 1).read_to_end(&mut buf)?;
+                if buf.len() as u64 > MAX_RATING_FILE_BYTES {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "rating fact event file exceeds 4 MiB limit",
+                    ));
+                }
+                Ok(buf)
+            }) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     warn!(
@@ -107,12 +119,14 @@ impl NostrDiscovery {
             return false;
         }
 
+        // Check author trust before Schnorr signature verification to prevent
+        // untrusted relay floods from burning verification CPU/cache entries.
+        if !self.rating_fact_author_is_trusted(&event.pubkey) {
+            return false;
+        }
         let Ok(verified_event) = self.verify_event(event) else {
             return false;
         };
-        if !self.rating_fact_author_is_trusted(verified_event.pubkey()) {
-            return false;
-        }
 
         let Some(record) = self.rating_record_from_event(verified_event.as_event()) else {
             return false;

@@ -152,37 +152,41 @@ pub(crate) fn run_tun_reader(runtime: TunReaderRuntime, shutdown_fd: std::os::un
         }
     }
 
-    let nfds = tun_fd.max(shutdown_fd) + 1;
+    let mut poll_fds = [
+        libc::pollfd {
+            fd: tun_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: shutdown_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
 
     loop {
-        // Wait for either TUN data or shutdown signal
-        unsafe {
-            let mut read_fds: libc::fd_set = std::mem::zeroed();
-            libc::FD_ZERO(&mut read_fds);
-            libc::FD_SET(tun_fd, &mut read_fds);
-            libc::FD_SET(shutdown_fd, &mut read_fds);
-
-            let ret = libc::select(
-                nfds,
-                &mut read_fds,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            );
-            if ret < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                error!(name = %name, error = %err, "TUN select error");
-                break;
+        // Wait for either TUN data or shutdown signal (poll avoids FD_SETSIZE limit)
+        poll_fds[0].revents = 0;
+        poll_fds[1].revents = 0;
+        let ret = unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as libc::nfds_t, -1) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
             }
+            error!(name = %name, error = %err, "TUN poll error");
+            break;
+        }
 
-            // Shutdown signal received
-            if libc::FD_ISSET(shutdown_fd, &read_fds) {
-                debug!(name = %name, "TUN reader received shutdown signal");
-                break;
-            }
+        // Shutdown signal received
+        if (poll_fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            debug!(name = %name, "TUN reader received shutdown signal");
+            break;
+        }
+        if (poll_fds[0].revents & libc::POLLNVAL) != 0 {
+            debug!(name = %name, "TUN fd closed");
+            break;
         }
 
         // TUN fd is readable — drain all available packets

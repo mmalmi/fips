@@ -327,7 +327,7 @@ fn get_mac_addr(fd: RawFd, if_index: i32) -> Result<[u8; 6], TransportError> {
     let ioctl_req = libc::SIOCGIFHWADDR as libc::c_int;
     #[cfg(not(target_env = "musl"))]
     let ioctl_req = libc::SIOCGIFHWADDR as libc::c_ulong;
-    let ret = unsafe { libc::ioctl(fd, ioctl_req, &ifr) };
+    let ret = unsafe { libc::ioctl(fd, ioctl_req, &mut ifr) };
     if ret < 0 {
         return Err(TransportError::StartFailed(format!(
             "ioctl(SIOCGIFHWADDR) failed: {}",
@@ -383,7 +383,7 @@ fn get_if_mtu(fd: RawFd, if_index: i32) -> Result<u16, TransportError> {
     let ioctl_req = libc::SIOCGIFMTU as libc::c_int;
     #[cfg(not(target_env = "musl"))]
     let ioctl_req = libc::SIOCGIFMTU as libc::c_ulong;
-    let ret = unsafe { libc::ioctl(fd, ioctl_req, &ifr) };
+    let ret = unsafe { libc::ioctl(fd, ioctl_req, &mut ifr) };
     if ret < 0 {
         return Err(TransportError::StartFailed(format!(
             "ioctl(SIOCGIFMTU) failed: {}",
@@ -391,6 +391,6 @@ fn get_if_mtu(fd: RawFd, if_index: i32) -> Result<u16, TransportError> {
         )));
     }
 
-    let mtu = unsafe { ifr.ifr_ifru.ifru_mtu } as u16;
+    let mtu = unsafe { ifr.ifr_ifru.ifru_mtu }.clamp(0, i32::from(u16::MAX)) as u16;
     Ok(mtu)
 }

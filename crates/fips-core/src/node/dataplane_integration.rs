@@ -58,6 +58,7 @@ struct DataplaneFspOwnerSessionSnapshot {
     seal: ring::aead::LessSafeKey,
     counter_authority: crate::noise::SendCounterAuthority,
     session_start_ms: u64,
+    session_generation: u64,
     current_k_bit: bool,
     previous_draining_k_bit: Option<bool>,
     source_peer: PeerIdentity,

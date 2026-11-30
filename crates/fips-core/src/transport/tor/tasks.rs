@@ -210,6 +210,7 @@ pub(super) async fn tor_accept_loop(
                     error = %e,
                     "Onion service accept error"
                 );
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             }
         };

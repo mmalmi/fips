@@ -15,6 +15,87 @@ pub fn make_parent(parent: &Path) -> Result<(), std::io::Error> {
         .create(parent)
 }
 
+/// Look up the `fips` group GID using thread-safe `getgrnam_r`.
+pub fn lookup_fips_gid() -> Option<libc::gid_t> {
+    let group_name = std::ffi::CString::new("fips").ok()?;
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    let mut buf = vec![0u8; 4096];
+    loop {
+        let rc = unsafe {
+            libc::getgrnam_r(
+                group_name.as_ptr(),
+                &mut grp,
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == 0 {
+            return (!result.is_null()).then_some(grp.gr_gid);
+        }
+        if rc == libc::ERANGE && buf.len() < 65_536 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Set group ownership of `path` to the `fips` group without following symlinks.
+pub fn lchown_to_fips_group(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(gid) = lookup_fips_gid() else {
+        tracing::debug!(
+            "'fips' group not found, skipping chown for {}",
+            path.display()
+        );
+        return false;
+    };
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let ret = unsafe { libc::lchown(c_path.as_ptr(), u32::MAX, gid) };
+    if ret != 0 {
+        tracing::warn!(
+            path = %path.display(),
+            error = %std::io::Error::last_os_error(),
+            "Failed to lchown control socket path to 'fips' group"
+        );
+        return false;
+    }
+    true
+}
+
+/// Refuse to unlink non-socket paths when cleaning up a stale Unix socket.
+pub fn remove_stale_unix_socket(path: &Path, label: &str) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{label} path exists and is not a Unix socket: {}", path.display()),
+        ));
+    }
+    match std::os::unix::net::UnixStream::connect(path) {
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("{label} already in use: {}", path.display()),
+        )),
+        Err(_) => {
+            tracing::debug!(path = %path.display(), "Removing stale {label}");
+            std::fs::remove_file(path)
+        }
+    }
+}
+
 /// Bind a Unix listener at `path` without changing file creation permissions
 /// for threads in the embedding application.
 #[cfg(any(target_os = "linux", target_os = "android"))]

@@ -144,6 +144,7 @@ pub fn decompress_ipv6(
     let residual = &shim_payload[1..1 + IPV6_SHIM_RESIDUAL_SIZE];
     let upper_payload = &shim_payload[1 + IPV6_SHIM_RESIDUAL_SIZE..];
     let upper_len = upper_payload.len();
+    let upper_len_u16 = u16::try_from(upper_len).ok()?;
 
     let mut ipv6 = Vec::with_capacity(IPV6_HEADER_SIZE + upper_len);
 
@@ -152,7 +153,7 @@ pub fn decompress_ipv6(
     ipv6.extend_from_slice(&residual[1..4]);
 
     // Bytes 4-5: payload length (big-endian)
-    ipv6.extend_from_slice(&(upper_len as u16).to_be_bytes());
+    ipv6.extend_from_slice(&upper_len_u16.to_be_bytes());
 
     // Byte 6: next header
     ipv6.push(residual[4]);

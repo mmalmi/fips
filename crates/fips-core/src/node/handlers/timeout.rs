@@ -527,18 +527,17 @@ impl Node {
                 }
             };
 
-            if sent
-                && let Some(count) = self.sessions.record_scheduled_session_handshake_resend(
-                    &candidate.dest_addr,
-                    now_ms,
-                    interval_ms,
-                    backoff,
-                )
-            {
+            if let Some(count) = self.sessions.record_scheduled_session_handshake_resend(
+                &candidate.dest_addr,
+                now_ms,
+                interval_ms,
+                backoff,
+            ) {
                 debug!(
                     dest = %self.peer_display_name(&candidate.dest_addr),
                     resend = count,
-                    "Resent session handshake"
+                    sent,
+                    "Recorded session handshake resend attempt"
                 );
             }
         }

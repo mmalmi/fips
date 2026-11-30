@@ -187,6 +187,7 @@ impl Dataplane {
         for shard in &mut self.shards {
             let queues = &mut shard.outbound_admission.queues;
             let mut shard_removed = LaneLens::default();
+            let mut shard_removed_ranked = 0usize;
             queues.owners.retain(|_, lanes| {
                 for lane in [Lane::Priority, Lane::Bulk, Lane::Background] {
                     lanes.lane_mut(lane).retain(|queued| {
@@ -195,6 +196,9 @@ impl Dataplane {
                         }
                         removed.increment(lane);
                         shard_removed.increment(lane);
+                        if queued.bid() > 0 {
+                            shard_removed_ranked += 1;
+                        }
                         self.drops.push(PacketDrop::from_queued_outbound(
                             queued,
                             PacketDropReason::SourcePolicy,
@@ -207,6 +211,7 @@ impl Dataplane {
             queues.priority_len -= shard_removed.priority;
             queues.bulk_len -= shard_removed.bulk;
             queues.background_len -= shard_removed.background;
+            queues.ranked_len = queues.ranked_len.saturating_sub(shard_removed_ranked);
         }
         self.outbound_admission_lens.saturating_sub_assign(removed);
         for seq in removals {

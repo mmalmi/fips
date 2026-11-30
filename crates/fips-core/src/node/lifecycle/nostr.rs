@@ -692,9 +692,11 @@ impl Node {
                 continue;
             }
 
-            self.peer_aliases
-                .entry(node_addr)
-                .or_insert_with(|| peer_identity.short_npub());
+            if !self.application_admits_peer(&peer_identity)
+                || !self.peer_acl.acl().check(&peer_identity).allowed()
+            {
+                continue;
+            }
             self.register_identity(node_addr, peer_identity.pubkey_full());
 
             let mut state = crate::node::retry::RetryState::new(PeerConfig {

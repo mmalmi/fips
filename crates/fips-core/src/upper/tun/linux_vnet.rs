@@ -20,17 +20,6 @@ const LINUX_IPV6_SRC_ADDR_OFFSET: usize = 8;
 const LINUX_VNET_FRAME_BUFFER_LEN: usize = LINUX_VIRTIO_NET_HDR_LEN + u16::MAX as usize;
 const LINUX_IOV_MAX: usize = 1024;
 
-#[repr(C)]
-union LinuxIfReqIfru {
-    ifru_flags: libc::c_short,
-}
-
-#[repr(C)]
-struct LinuxIfReq {
-    ifr_name: [libc::c_uchar; libc::IFNAMSIZ],
-    ifr_ifru: LinuxIfReqIfru,
-}
-
 pub(super) struct LinuxVnetTun {
     file: File,
     name: String,
@@ -142,16 +131,18 @@ impl AsRawFd for LinuxVnetTun {
 }
 
 fn configure_linux_vnet_fd(fd: RawFd, name: &str) -> io::Result<()> {
-    let mut ifr = LinuxIfReq {
-        ifr_name: [0; libc::IFNAMSIZ],
-        ifr_ifru: LinuxIfReqIfru {
-            ifru_flags: (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short,
-        },
-    };
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     let name_bytes = name.as_bytes();
-    ifr.ifr_name[..name_bytes.len()].copy_from_slice(name_bytes);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            name_bytes.as_ptr(),
+            ifr.ifr_name.as_mut_ptr().cast::<u8>(),
+            name_bytes.len(),
+        );
+    }
+    ifr.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
 
-    let rc = unsafe { libc::ioctl(fd, libc::TUNSETIFF as _, &ifr) };
+    let rc = unsafe { libc::ioctl(fd, libc::TUNSETIFF as _, &mut ifr) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }

@@ -383,12 +383,9 @@ impl Node {
             if datagram_ref.dest_addr != *self.node_addr()
                 && let Some(source) = session_ack_source(&datagram_ref)
             {
-                // A transit node cannot open msg2, so a structurally valid ACK is
-                // its proof of which adjacent hop completed this handshake leg.
-                // The destination pins only after Noise authenticates msg2; doing
-                // so here would let a duplicate on another branch replace that
-                // stronger endpoint route.
-                self.pin_handshake_reverse_route(source, previous_hop);
+                // Pin transit ACK reverse path without overwriting an existing
+                // live pin owned by a different hop.
+                self.pin_duplicate_handshake_reverse_route(source, previous_hop);
             }
         }
 

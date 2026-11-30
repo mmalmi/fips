@@ -73,6 +73,9 @@ pub(crate) struct SessionEntry {
     /// Used to compute session-relative timestamps for the FSP inner header.
     /// Set to 0 until the session is established.
     session_start_ms: u64,
+    /// Monotonic generation incremented on every initial establish and rekey
+    /// promotion so dataplane owners never collide within the same millisecond.
+    session_generation: u64,
     /// Whether this node initiated the Noise handshake.
     is_initiator: bool,
     /// Whether the remote endpoint positively advertised direct FSP support.
@@ -140,6 +143,7 @@ impl SessionEntry {
             state: Some(state),
             created_at: now_ms,
             session_start_ms: 0,
+            session_generation: 1,
             is_initiator,
             remote_supports_direct_fsp_transport: false,
             handshake_payload: None,
@@ -224,6 +228,11 @@ impl SessionEntry {
     /// session-relative timestamps in the FSP inner header.
     pub(crate) fn mark_established(&mut self, now_ms: u64) {
         self.session_start_ms = now_ms;
+        self.session_generation = self.session_generation.wrapping_add(1).max(1);
+    }
+
+    pub(crate) fn session_generation(&self) -> u64 {
+        self.session_generation.max(1)
     }
 
     /// Install a fresh initial FSP epoch. Rekey promotion uses
@@ -530,6 +539,7 @@ impl SessionEntry {
         self.state = Some(EndToEndState::Established(new_session));
         self.current_k_bit = !self.current_k_bit;
         self.session_start_ms = now_ms;
+        self.session_generation = self.session_generation.wrapping_add(1).max(1);
         self.pending_rekey_initiator = false;
         // A newer handshake may already have an accepted msg2 at the peer.
         // Older authenticated traffic must preserve its state and retries.

@@ -16,9 +16,9 @@ pub(crate) struct OutgoingBloomFilters<'a> {
 
 impl OutgoingBloomFilters<'_> {
     fn excluded(&self, peer: &NodeAddr) -> Option<&BloomFilter> {
-        self.peers?
-            .get(peer)
-            .filter(|filter| filter.num_bytes() == self.combined.len())
+        self.peers?.get(peer).filter(|filter| {
+            filter.num_bytes() == self.combined.len() && filter.hash_count() == self.hash_count
+        })
     }
 
     pub(crate) fn for_peer(&self, peer: &NodeAddr) -> BloomFilter {
@@ -331,10 +331,11 @@ impl BloomState {
         let base = self.base_filter();
         let mut combined = base.as_bytes().to_vec();
         let mut shared = vec![0; combined.len()];
-        for filter in peer_filters
-            .values()
-            .filter(|filter| !self.is_leaf_only && filter.num_bits() == base.num_bits())
-        {
+        for filter in peer_filters.values().filter(|filter| {
+            !self.is_leaf_only
+                && filter.num_bits() == base.num_bits()
+                && filter.hash_count() == base.hash_count()
+        }) {
             for ((all, shared), incoming) in
                 combined.iter_mut().zip(&mut shared).zip(filter.as_bytes())
             {

@@ -125,6 +125,9 @@ pub(crate) fn encode_coords(coords: &TreeCoordinate, buf: &mut Vec<u8>) {
     }
 }
 
+/// Maximum tree coordinate depth accepted on the wire to bound memory amplification.
+pub(crate) const MAX_WIRE_COORD_DEPTH: usize = 64;
+
 /// Decode a TreeCoordinate from address-only wire format.
 ///
 /// Returns the decoded coordinate and the number of bytes consumed.
@@ -136,6 +139,11 @@ pub(crate) fn decode_coords(data: &[u8]) -> Result<(TreeCoordinate, usize), Prot
         });
     }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
+    if count > MAX_WIRE_COORD_DEPTH {
+        return Err(ProtocolError::Malformed(format!(
+            "coordinate depth {count} exceeds maximum {MAX_WIRE_COORD_DEPTH}"
+        )));
+    }
     let needed = 2 + count * 16;
     if data.len() < needed {
         return Err(ProtocolError::MessageTooShort {
@@ -173,6 +181,11 @@ pub(crate) fn decode_optional_coords(
         });
     }
     let count = u16::from_le_bytes([data[0], data[1]]) as usize;
+    if count > MAX_WIRE_COORD_DEPTH {
+        return Err(ProtocolError::Malformed(format!(
+            "coordinate depth {count} exceeds maximum {MAX_WIRE_COORD_DEPTH}"
+        )));
+    }
     let needed = 2 + count * 16;
     if data.len() < needed {
         return Err(ProtocolError::MessageTooShort {

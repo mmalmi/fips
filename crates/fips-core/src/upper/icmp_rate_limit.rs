@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::net::Ipv6Addr;
 use std::time::{Duration, Instant};
 
+const MAX_ICMP_RATE_LIMIT_ENTRIES: usize = 4096;
+
 /// Rate limiter for ICMP Packet Too Big messages.
 ///
 /// Tracks the last time an ICMP PTB was sent to each source address
@@ -18,6 +20,8 @@ pub struct IcmpRateLimiter {
     min_interval: Duration,
     /// Maximum age of entries before cleanup (prevents unbounded growth).
     max_age: Duration,
+    /// Last time a full cleanup sweep ran.
+    last_cleanup: Instant,
 }
 
 impl IcmpRateLimiter {
@@ -25,11 +29,7 @@ impl IcmpRateLimiter {
     ///
     /// Default: max 10 ICMP/sec per source (100ms interval).
     pub fn new() -> Self {
-        Self {
-            last_sent: HashMap::new(),
-            min_interval: Duration::from_millis(100),
-            max_age: Duration::from_secs(10),
-        }
+        Self::with_interval(Duration::from_millis(100))
     }
 
     /// Create a rate limiter with custom interval.
@@ -38,6 +38,7 @@ impl IcmpRateLimiter {
             last_sent: HashMap::new(),
             min_interval,
             max_age: Duration::from_secs(10),
+            last_cleanup: Instant::now(),
         }
     }
 
@@ -57,11 +58,22 @@ impl IcmpRateLimiter {
             return false; // Too soon, rate limit
         }
 
+        if now.duration_since(self.last_cleanup) >= self.max_age
+            || (!self.last_sent.contains_key(&src_addr)
+                && self.last_sent.len() >= MAX_ICMP_RATE_LIMIT_ENTRIES)
+        {
+            self.cleanup(now);
+            self.last_cleanup = now;
+        }
+
+        if !self.last_sent.contains_key(&src_addr)
+            && self.last_sent.len() >= MAX_ICMP_RATE_LIMIT_ENTRIES
+        {
+            return false; // Fail closed when table is saturated
+        }
+
         // Update last sent time
         self.last_sent.insert(src_addr, now);
-
-        // Cleanup old entries to prevent unbounded growth
-        self.cleanup(now);
 
         true
     }

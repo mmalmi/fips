@@ -232,21 +232,6 @@ async fn udp_receive_loop(
                             reset_recv_buffer(&mut backing[i]);
                             continue;
                         };
-                        stats.record_recv(len);
-
-                        // Peek before swap: punch probes / acks are
-                        // discarded without consuming a buffer move.
-                        if is_punch_packet(&backing[i][..len]) {
-                            trace!(
-                                transport_id = %transport_id,
-                                remote_addr = %remote_addr,
-                                bytes = len,
-                                "Dropping stray punch probe/ack on UDP transport"
-                            );
-                            reset_recv_buffer(&mut backing[i]);
-                            continue;
-                        }
-
                         if gro_segment_size == 0 && len > packet_buf_size {
                             stats.record_recv_error();
                             debug!(
@@ -268,6 +253,20 @@ async fn udp_receive_loop(
                                 gro_segment_size = gro_segment_size,
                                 packet_buf_size = packet_buf_size,
                                 "Dropping UDP GRO receive with oversized segment"
+                            );
+                            reset_recv_buffer(&mut backing[i]);
+                            continue;
+                        }
+                        stats.record_recv(len);
+
+                        // Peek before swap: punch probes / acks are
+                        // discarded without consuming a buffer move.
+                        if is_punch_packet(&backing[i][..len]) {
+                            trace!(
+                                transport_id = %transport_id,
+                                remote_addr = %remote_addr,
+                                bytes = len,
+                                "Dropping stray punch probe/ack on UDP transport"
                             );
                             reset_recv_buffer(&mut backing[i]);
                             continue;

@@ -155,15 +155,18 @@ pub(super) async fn pubkey_exchange<S: BleStream>(
     stream: &S,
     local_pubkey: &[u8; 32],
 ) -> Result<XOnlyPublicKey, TransportError> {
-    // Send our pubkey
+    // Send our pubkey (with timeout to prevent indefinite blocking)
+    let timeout = std::time::Duration::from_secs(PUBKEY_EXCHANGE_TIMEOUT_SECS);
     let mut msg = [0u8; PUBKEY_EXCHANGE_SIZE];
     msg[0] = PUBKEY_EXCHANGE_PREFIX;
     msg[1..].copy_from_slice(local_pubkey);
-    stream.send(&msg).await?;
+    match tokio::time::timeout(timeout, stream.send(&msg)).await {
+        Ok(result) => result?,
+        Err(_) => return Err(TransportError::Timeout),
+    }
 
     // Receive peer's pubkey (with timeout to prevent indefinite blocking)
     let mut buf = [0u8; PUBKEY_EXCHANGE_SIZE];
-    let timeout = std::time::Duration::from_secs(PUBKEY_EXCHANGE_TIMEOUT_SECS);
     let n = match tokio::time::timeout(timeout, stream.recv(&mut buf)).await {
         Ok(result) => result?,
         Err(_) => return Err(TransportError::Timeout),

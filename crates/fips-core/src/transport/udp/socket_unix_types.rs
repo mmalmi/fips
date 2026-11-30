@@ -116,17 +116,51 @@
         }
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union CmsgBuf<const N: usize> {
+        bytes: [u8; N],
+        _align: libc::cmsghdr,
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
+    impl<const N: usize> CmsgBuf<N> {
+        fn zeroed() -> Self {
+            Self { bytes: [0u8; N] }
+        }
+
+        fn as_mut_ptr(&mut self) -> *mut u8 {
+            unsafe { self.bytes.as_mut_ptr() }
+        }
+
+        #[allow(dead_code)]
+        const fn len(&self) -> usize {
+            N
+        }
+    }
+
     #[cfg(target_os = "linux")]
     unsafe fn parse_linux_recv_cmsgs(msg: &libc::msghdr) -> LinuxRecvCmsgs {
         let mut parsed = LinuxRecvCmsgs::default();
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            return parsed;
+        }
         let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(msg) };
         while !cmsg.is_null() {
             let level = unsafe { (*cmsg).cmsg_level };
             let cmsg_type = unsafe { (*cmsg).cmsg_type };
-            if level == libc::SOL_SOCKET && cmsg_type == libc::SO_RXQ_OVFL {
+            let cmsg_len = unsafe { (*cmsg).cmsg_len as usize };
+            if level == libc::SOL_SOCKET
+                && cmsg_type == libc::SO_RXQ_OVFL
+                && cmsg_len >= unsafe { libc::CMSG_LEN(std::mem::size_of::<u32>() as u32) as usize }
+            {
                 let data = unsafe { libc::CMSG_DATA(cmsg) };
                 parsed.drops = Some(unsafe { std::ptr::read_unaligned(data as *const u32) });
-            } else if level == libc::IPPROTO_UDP && cmsg_type == libc::UDP_GRO {
+            } else if level == libc::IPPROTO_UDP
+                && cmsg_type == libc::UDP_GRO
+                && cmsg_len >= unsafe { libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as usize }
+            {
                 let data = unsafe { libc::CMSG_DATA(cmsg) };
                 let segment_size = unsafe { std::ptr::read_unaligned(data as *const u16) };
                 if segment_size > 0 {

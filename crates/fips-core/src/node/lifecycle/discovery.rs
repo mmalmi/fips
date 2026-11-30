@@ -667,6 +667,16 @@ impl Node {
         msg_type: u8,
         payload: Vec<u8>,
     ) {
+        const MAX_PENDING_MESH_SIGNAL_PEERS: usize = 256;
+        let now = Instant::now();
+        if !self.pending_mesh_signals.contains_key(&peer_addr)
+            && self.pending_mesh_signals.len() >= MAX_PENDING_MESH_SIGNAL_PEERS
+        {
+            self.prune_expired_pending_mesh_signals(now);
+            if self.pending_mesh_signals.len() >= MAX_PENDING_MESH_SIGNAL_PEERS {
+                return;
+            }
+        }
         let signals = self.pending_mesh_signals.entry(peer_addr).or_default();
         if signals.len() >= Self::MAX_PENDING_MESH_SIGNALS_PER_PEER {
             let excess = signals.len() + 1 - Self::MAX_PENDING_MESH_SIGNALS_PER_PEER;
@@ -675,7 +685,7 @@ impl Node {
         signals.push(super::PendingMeshSignal {
             msg_type,
             payload,
-            queued_at: Instant::now(),
+            queued_at: now,
         });
     }
 

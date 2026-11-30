@@ -13,9 +13,9 @@
 use crate::upper::hosts::{HostMap, HostMapReloader};
 use crate::{NodeAddr, PeerIdentity};
 #[cfg(test)]
-use simple_dns::Packet;
+use simple_dns::{Name, Packet};
 use simple_dns::rdata::{AAAA, RData};
-use simple_dns::{CLASS, Name, PacketFlag, QTYPE, RCODE, ResourceRecord, TYPE};
+use simple_dns::{CLASS, PacketFlag, QTYPE, RCODE, ResourceRecord, TYPE};
 use std::net::Ipv6Addr;
 use tracing::{debug, trace, warn};
 
@@ -108,15 +108,25 @@ pub fn handle_dns_packet(
     let query = crate::dns_query::parse_query(query_bytes)?;
     let question = query.questions.first()?;
 
+    let has_embedded_dot = question
+        .qname
+        .get_labels()
+        .iter()
+        .any(|label| label.to_string().contains('.'));
     let qname = question.qname.to_string();
     let is_aaaa = matches!(question.qtype, QTYPE::TYPE(TYPE::AAAA));
 
     let mut response = crate::dns_query::reply(&query);
     response.set_flags(PacketFlag::AUTHORITATIVE_ANSWER);
 
-    if is_aaaa && let Some((ipv6, node_addr, pubkey)) = resolve_fips_query_with_hosts(&qname, hosts)
-    {
-        let name = Name::new_unchecked(&qname).into_owned();
+    let resolved = if has_embedded_dot {
+        None
+    } else {
+        resolve_fips_query_with_hosts(&qname, hosts)
+    };
+
+    if is_aaaa && let Some((ipv6, node_addr, pubkey)) = resolved {
+        let name = question.qname.clone().into_owned();
         let record = ResourceRecord::new(
             name,
             CLASS::IN,
@@ -133,7 +143,7 @@ pub fn handle_dns_packet(
     // Non-AAAA query (e.g. A) for a resolvable .fips name: return NOERROR
     // with empty answers.  NXDOMAIN would tell the client the name doesn't
     // exist, causing resolvers like nslookup to give up without trying AAAA.
-    if !is_aaaa && resolve_fips_query_with_hosts(&qname, hosts).is_some() {
+    if !is_aaaa && resolved.is_some() {
         let bytes = response.build_bytes_vec_compressed().ok()?;
         return Some((bytes, None));
     }
@@ -186,16 +196,18 @@ pub async fn run_dns_responder(
     let mut buf = [0u8; crate::dns_query::MAX_DATAGRAM];
 
     loop {
-        let (len, src, arrival_ifindex) = match recv_with_pktinfo(&socket, &mut buf).await {
-            Ok(result) => result,
-            Err(e) => {
-                warn!(error = %e, "DNS socket recv error");
-                continue;
-            }
-        };
+        let (len, src, arrival_ifindex, cmsg_truncated) =
+            match recv_with_pktinfo(&socket, &mut buf).await {
+                Ok(result) => result,
+                Err(e) => {
+                    warn!(error = %e, "DNS socket recv error");
+                    continue;
+                }
+            };
 
         if !crate::dns_query::accepts_source_port(src.port())
             || len == buf.len()
+            || (cmsg_truncated && mesh_ifindex.is_some())
             || is_mesh_interface_query(arrival_ifindex, mesh_ifindex)
         {
             trace!(
@@ -243,7 +255,7 @@ pub async fn run_dns_responder(
 async fn recv_with_pktinfo(
     socket: &tokio::net::UdpSocket,
     buf: &mut [u8],
-) -> std::io::Result<(usize, std::net::SocketAddr, Option<u32>)> {
+) -> std::io::Result<(usize, std::net::SocketAddr, Option<u32>, bool)> {
     use std::os::fd::AsRawFd;
     loop {
         socket.readable().await?;
@@ -262,9 +274,16 @@ async fn recv_with_pktinfo(
 async fn recv_with_pktinfo(
     socket: &tokio::net::UdpSocket,
     buf: &mut [u8],
-) -> std::io::Result<(usize, std::net::SocketAddr, Option<u32>)> {
+) -> std::io::Result<(usize, std::net::SocketAddr, Option<u32>, bool)> {
     let (len, src) = socket.recv_from(buf).await?;
-    Ok((len, src, None))
+    Ok((len, src, None, false))
+}
+
+#[cfg(unix)]
+#[repr(C)]
+union DnsCmsgBuf {
+    bytes: [u8; 128],
+    _align: libc::cmsghdr,
 }
 
 /// Blocking `recvmsg` wrapper that extracts `IPV6_PKTINFO` ifindex.
@@ -275,7 +294,7 @@ async fn recv_with_pktinfo(
 fn recvmsg_with_pktinfo(
     fd: std::os::fd::RawFd,
     buf: &mut [u8],
-) -> std::io::Result<(usize, std::net::SocketAddr, Option<u32>)> {
+) -> std::io::Result<(usize, std::net::SocketAddr, Option<u32>, bool)> {
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr() as *mut _,
         iov_len: buf.len(),
@@ -283,15 +302,15 @@ fn recvmsg_with_pktinfo(
 
     let mut src_store: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     // 128 bytes is ample: IPV6_PKTINFO cmsg is ~36 bytes aligned.
-    let mut cmsg_buf = [0u8; 128];
+    let mut cmsg_buf = DnsCmsgBuf { bytes: [0u8; 128] };
 
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = &mut src_store as *mut _ as *mut _;
     msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as u32;
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cmsg_buf.as_mut_ptr() as *mut _;
-    msg.msg_controllen = cmsg_buf.len() as _;
+    msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() } as *mut _;
+    msg.msg_controllen = 128 as _;
 
     let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
     if n < 0 {
@@ -300,18 +319,27 @@ fn recvmsg_with_pktinfo(
     let n = n as usize;
 
     let src = sockaddr_storage_to_socket_addr(&src_store, msg.msg_namelen)?;
-    let ifindex = extract_pktinfo_ifindex(&msg);
+    let cmsg_truncated = (msg.msg_flags & libc::MSG_CTRUNC) != 0;
+    let ifindex = if cmsg_truncated {
+        None
+    } else {
+        extract_pktinfo_ifindex(&msg)
+    };
 
-    Ok((n, src, ifindex))
+    Ok((n, src, ifindex, cmsg_truncated))
 }
 
 /// Walk the cmsg chain and return the `IPV6_PKTINFO` ifindex, if present.
 #[cfg(unix)]
 fn extract_pktinfo_ifindex(msg: &libc::msghdr) -> Option<u32> {
+    let min_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as usize };
     let mut cmsg_ptr = unsafe { libc::CMSG_FIRSTHDR(msg) };
     while !cmsg_ptr.is_null() {
         let cmsg = unsafe { &*cmsg_ptr };
-        if cmsg.cmsg_level == libc::IPPROTO_IPV6 && cmsg.cmsg_type == libc::IPV6_PKTINFO {
+        if cmsg.cmsg_level == libc::IPPROTO_IPV6
+            && cmsg.cmsg_type == libc::IPV6_PKTINFO
+            && (cmsg.cmsg_len as usize) >= min_len
+        {
             let data_ptr = unsafe { libc::CMSG_DATA(cmsg_ptr) } as *const libc::in6_pktinfo;
             let pktinfo: libc::in6_pktinfo = unsafe { std::ptr::read_unaligned(data_ptr) };
             return Some(pktinfo.ipi6_ifindex as u32);
@@ -873,7 +901,7 @@ mod tests {
         client.send_to(b"hello", server_addr).await.unwrap();
 
         let mut buf = [0u8; 32];
-        let (len, src, ifindex) = tokio::time::timeout(
+        let (len, src, ifindex, _cmsg_truncated) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             recv_with_pktinfo(&server, &mut buf),
         )

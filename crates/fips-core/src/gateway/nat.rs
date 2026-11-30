@@ -380,19 +380,29 @@ impl NatManager {
                 NatOp::PreChain => batch.add(&self.pre_chain, MsgType::Add),
                 NatOp::PostChain => batch.add(&self.post_chain, MsgType::Add),
                 NatOp::FipsMasquerade => {
-                    // Rewrite the source address of traffic leaving fips0.
-                    // Without this, LAN clients' source addresses (e.g.
-                    // fd02::20) are not routable on the mesh, so return
-                    // traffic would be black-holed.
+                    // Rewrite the source address of LAN-originated IPv6 traffic
+                    // leaving fips0. Scoping to iifname == lan_interface keeps a
+                    // multi-homed router from masquerading WAN/other-VLAN traffic
+                    // under the gateway's authenticated FIPS identity.
+                    let mut lan_iface = self.lan_interface.clone().into_bytes();
+                    lan_iface.push(0);
                     let rule = Rule::new(&self.post_chain)?
+                        .with_expr(Meta::new(MetaType::IifName))
+                        .with_expr(Cmp::new(CmpOp::Eq, lan_iface))
                         .with_expr(Meta::new(MetaType::OifName))
                         .with_expr(Cmp::new(CmpOp::Eq, b"fips0\0".to_vec()))
+                        .with_expr(Meta::new(MetaType::NfProto))
+                        .with_expr(Cmp::new(CmpOp::Eq, [libc::NFPROTO_IPV6 as u8]))
                         .with_expr(Masquerade::default());
                     batch.add(&rule, MsgType::Add);
                 }
                 NatOp::Dnat(virtual_ip) => {
                     let mapping = self.mapping(virtual_ip)?;
+                    let mut lan_iface = self.lan_interface.clone().into_bytes();
+                    lan_iface.push(0);
                     let rule = Rule::new(&self.pre_chain)?
+                        .with_expr(Meta::new(MetaType::IifName))
+                        .with_expr(Cmp::new(CmpOp::Eq, lan_iface))
                         .with_expr(Meta::new(MetaType::NfProto))
                         .with_expr(Cmp::new(CmpOp::Eq, [libc::NFPROTO_IPV6 as u8]))
                         .with_expr(

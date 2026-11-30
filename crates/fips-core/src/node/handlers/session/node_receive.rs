@@ -777,6 +777,12 @@ impl Node {
                 let source = self
                     .pubkey_for_node_addr(src_addr)
                     .ok_or_else(|| "missing authenticated peer identity".to_string())?;
+                let peer_identity = PeerIdentity::from_pubkey_full(source);
+                if !self.application_admits_peer(&peer_identity)
+                    || !self.peer_acl.acl().check(&peer_identity).allowed()
+                {
+                    return Err("link negotiation rejected by peer admission or ACL".into());
+                }
                 self.transports
                     .values()
                     .find(|transport| matches!(transport, TransportHandle::WebRtc(_)))

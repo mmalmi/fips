@@ -319,20 +319,31 @@ impl<I: BleIo> BleTransport<I> {
         addr: &TransportAddr,
         data: &[u8],
     ) -> Result<usize, TransportError> {
-        let pool = self.pool.lock().await;
-        let conn = match pool.get(addr) {
-            Some(c) => c,
-            None => {
-                // Drop pool lock before triggering background connect
-                drop(pool);
-                // Fire-and-forget: connect_async spawns a background task
-                let _ = self.connect_async(addr).await;
-                return Err(TransportError::SendFailed("not connected".into()));
-            }
+        self.send_async_with_timeout(addr, data, std::time::Duration::from_secs(5))
+            .await
+    }
+
+    pub(crate) async fn send_async_with_timeout(
+        &self,
+        addr: &TransportAddr,
+        data: &[u8],
+        timeout: std::time::Duration,
+    ) -> Result<usize, TransportError> {
+        let (stream, mtu) = {
+            let pool = self.pool.lock().await;
+            let conn = match pool.get(addr) {
+                Some(c) => c,
+                None => {
+                    drop(pool);
+                    // Fire-and-forget: connect_async spawns a background task
+                    let _ = self.connect_async(addr).await;
+                    return Err(TransportError::SendFailed("not connected".into()));
+                }
+            };
+            (Arc::clone(&conn.stream), conn.effective_mtu() as usize)
         };
 
         // MTU check
-        let mtu = conn.effective_mtu() as usize;
         if data.len() > mtu {
             self.stats.record_mtu_exceeded();
             return Err(TransportError::MtuExceeded {
@@ -341,17 +352,25 @@ impl<I: BleIo> BleTransport<I> {
             });
         }
 
-        match conn.stream.send(data).await {
+        let result = match tokio::time::timeout(timeout, stream.send(data)).await {
+            Ok(res) => res,
+            Err(_) => Err(TransportError::Timeout),
+        };
+
+        match result {
             Ok(()) => {
                 self.stats.record_send(data.len());
                 Ok(data.len())
             }
             Err(e) => {
                 self.stats.record_send_error();
-                // Drop pool lock before removing to avoid deadlock
-                drop(pool);
                 let mut pool = self.pool.lock().await;
-                pool.remove(addr);
+                if pool
+                    .get(addr)
+                    .is_some_and(|c| Arc::ptr_eq(&c.stream, &stream))
+                {
+                    pool.remove(addr);
+                }
                 warn!(addr = %addr, error = %e, "BLE send failed, connection removed");
                 Err(e)
             }

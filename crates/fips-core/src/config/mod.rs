@@ -167,13 +167,45 @@ pub fn default_gateway_path() -> PathBuf {
     }
 }
 
-/// Read a bare bech32 nsec from a key file.
-pub fn read_key_file(path: &Path) -> Result<String, ConfigError> {
-    let contents = std::fs::read_to_string(path).map_err(|e| ConfigError::ReadFile {
+const MAX_KEY_FILE_BYTES: u64 = 4 * 1024;
+const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_bounded_to_string(path: &Path, max_bytes: u64) -> Result<String, ConfigError> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| ConfigError::ReadFile {
         path: path.to_path_buf(),
         source: e,
     })?;
-    let contents = Zeroizing::new(contents);
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ConfigError::ReadFile {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+    if bytes.len() as u64 > max_bytes {
+        bytes.zeroize();
+        return Err(ConfigError::ReadFile {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("file exceeds {max_bytes}-byte limit"),
+            ),
+        });
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        let mut raw = e.into_bytes();
+        raw.zeroize();
+        ConfigError::ReadFile {
+            path: path.to_path_buf(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, "file is not valid UTF-8"),
+        }
+    })
+}
+
+/// Read a bare bech32 nsec from a key file.
+pub fn read_key_file(path: &Path) -> Result<String, ConfigError> {
+    let contents = Zeroizing::new(read_bounded_to_string(path, MAX_KEY_FILE_BYTES)?);
     let nsec = contents.trim().to_string();
     if nsec.is_empty() {
         return Err(ConfigError::EmptyKeyFile {
@@ -336,7 +368,7 @@ pub enum ConfigError {
 }
 
 /// Identity configuration (`node.identity.*`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct IdentityConfig {
     /// Secret key in nsec (bech32) or hex format (`node.identity.nsec`).
     /// If not specified, a new keypair will be generated.
@@ -348,6 +380,15 @@ pub struct IdentityConfig {
     /// When true, the key file is reused across restarts.
     #[serde(default)]
     pub persistent: bool,
+}
+
+impl std::fmt::Debug for IdentityConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IdentityConfig")
+            .field("nsec", &self.nsec.as_ref().map(|_| "[REDACTED]"))
+            .field("persistent", &self.persistent)
+            .finish()
+    }
 }
 
 impl IdentityConfig {
@@ -436,12 +477,7 @@ impl Config {
 
         for path in paths {
             if path.exists() {
-                let contents = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
-                    ConfigError::ReadFile {
-                        path: path.to_path_buf(),
-                        source: e,
-                    }
-                })?);
+                let contents = Zeroizing::new(read_bounded_to_string(path, MAX_CONFIG_FILE_BYTES)?);
                 let mut file_config: serde_yaml::Value =
                     serde_yaml::from_str(&contents).map_err(|e| ConfigError::ParseYaml {
                         path: path.to_path_buf(),
@@ -470,13 +506,7 @@ impl Config {
 
     /// Load configuration from a single file.
     pub fn load_file(path: &Path) -> Result<Self, ConfigError> {
-        let contents =
-            Zeroizing::new(
-                std::fs::read_to_string(path).map_err(|e| ConfigError::ReadFile {
-                    path: path.to_path_buf(),
-                    source: e,
-                })?,
-            );
+        let contents = Zeroizing::new(read_bounded_to_string(path, MAX_CONFIG_FILE_BYTES)?);
 
         serde_yaml::from_str(&contents).map_err(|e| ConfigError::ParseYaml {
             path: path.to_path_buf(),
@@ -729,6 +759,17 @@ impl Config {
         }
 
         let rate_limit = &self.node.rate_limit;
+        if rate_limit.handshake_burst == 0 {
+            return Err(ConfigError::Validation(
+                "`node.rate_limit.handshake_burst` must be positive".to_string(),
+            ));
+        }
+        if !(rate_limit.handshake_rate.is_finite() && rate_limit.handshake_rate >= 0.0) {
+            return Err(ConfigError::Validation(format!(
+                "`node.rate_limit.handshake_rate` is {}, but must be a finite non-negative value",
+                rate_limit.handshake_rate
+            )));
+        }
         if rate_limit.established_handshake_burst == Some(0) {
             return Err(ConfigError::Validation(
                 "`node.rate_limit.established_handshake_burst` must be positive; zero would refuse every rekey and restart msg1 from an established peer"
@@ -780,6 +821,55 @@ impl Config {
                 nostr.max_concurrent_offers_per_npub,
                 tokio::sync::Semaphore::MAX_PERMITS
             )));
+        }
+        if nostr.max_concurrent_incoming_offers == 0
+            || nostr.max_concurrent_incoming_offers > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(ConfigError::Validation(format!(
+                "`node.discovery.nostr.max_concurrent_incoming_offers` must be in 1..={}",
+                tokio::sync::Semaphore::MAX_PERMITS
+            )));
+        }
+        let max_fpr = self.node.bloom.max_inbound_fpr;
+        if !(max_fpr.is_finite() && max_fpr > 0.0 && max_fpr < 1.0) {
+            return Err(ConfigError::Validation(format!(
+                "`node.bloom.max_inbound_fpr` is {max_fpr}, but must be finite in (0.0, 1.0)"
+            )));
+        }
+        if self.node.tick_interval_secs == 0 {
+            return Err(ConfigError::Validation(
+                "`node.tick_interval_secs` must be positive".to_string(),
+            ));
+        }
+        if self.node.mmp.owd_window_size == 0 {
+            return Err(ConfigError::Validation(
+                "`node.mmp.owd_window_size` must be positive".to_string(),
+            ));
+        }
+        for (field, cap) in [
+            ("node.buffers.packet_channel", self.node.buffers.packet_channel),
+            ("node.buffers.tun_channel", self.node.buffers.tun_channel),
+            ("node.buffers.dns_channel", self.node.buffers.dns_channel),
+        ] {
+            if cap == 0 || cap > tokio::sync::Semaphore::MAX_PERMITS {
+                return Err(ConfigError::Validation(format!(
+                    "`{field}` must be in 1..={}",
+                    tokio::sync::Semaphore::MAX_PERMITS
+                )));
+            }
+        }
+        const MAX_DURATION_SECS: u64 = u64::MAX / 2_000;
+        for (field, secs) in [
+            ("node.discovery.nostr.replay_window_secs", nostr.replay_window_secs),
+            ("node.discovery.nostr.signal_ttl_secs", nostr.signal_ttl_secs),
+            ("node.discovery.nostr.advert_ttl_secs", nostr.advert_ttl_secs),
+            ("node.cache.coord_ttl_secs", self.node.cache.coord_ttl_secs),
+        ] {
+            if secs > MAX_DURATION_SECS {
+                return Err(ConfigError::Validation(format!(
+                    "`{field}` exceeds safe millisecond conversion bound ({MAX_DURATION_SECS})"
+                )));
+            }
         }
 
         Ok(())

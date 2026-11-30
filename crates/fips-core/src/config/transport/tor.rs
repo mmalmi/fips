@@ -40,7 +40,7 @@ const DEFAULT_TOR_ADVERTISED_PORT: u16 = 443;
 /// - `directory`: Full bidirectional support — outbound via SOCKS5,
 ///   inbound via a Tor-managed `HiddenServiceDir` onion service. No
 ///   control port needed. Enables Tor `Sandbox 1` mode.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TorConfig {
     /// Tor access mode: "socks5", "control_port", or "directory".
@@ -102,6 +102,31 @@ pub struct TorConfig {
     /// will use to reach this onion. Default: 443.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertised_port: Option<u16>,
+}
+
+impl std::fmt::Debug for TorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let control_auth = self.control_auth.as_deref().map(|auth| {
+            if auth.starts_with("password:") {
+                "password:[REDACTED]"
+            } else {
+                auth
+            }
+        });
+        f.debug_struct("TorConfig")
+            .field("mode", &self.mode)
+            .field("socks5_addr", &self.socks5_addr)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field("mtu", &self.mtu)
+            .field("control_addr", &self.control_addr)
+            .field("control_auth", &control_auth)
+            .field("cookie_path", &self.cookie_path)
+            .field("max_inbound_connections", &self.max_inbound_connections)
+            .field("directory_service", &self.directory_service)
+            .field("advertise_on_nostr", &self.advertise_on_nostr)
+            .field("advertised_port", &self.advertised_port)
+            .finish()
+    }
 }
 
 /// Directory-mode onion service configuration.

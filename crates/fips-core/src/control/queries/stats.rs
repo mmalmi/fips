@@ -115,16 +115,21 @@ fn parse_duration(s: &str) -> Result<Duration, String> {
     if s.is_empty() {
         return Err("empty duration".to_string());
     }
-    let (num_part, unit) = s.split_at(s.len() - 1);
+    let (num_part, multiplier) = if let Some(n) = s.strip_suffix('s') {
+        (n, 1u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3600u64)
+    } else {
+        return Err(format!("unknown duration unit in '{s}' (expected s, m, h)"));
+    };
     let n: u64 = num_part
         .parse()
         .map_err(|_| format!("invalid duration: {s}"))?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        _ => return Err(format!("unknown duration unit: {unit} (expected s, m, h)")),
-    };
+    let secs = n
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("duration overflow: {s}"))?;
     Ok(Duration::from_secs(secs))
 }
 

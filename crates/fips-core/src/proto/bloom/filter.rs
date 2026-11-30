@@ -119,6 +119,12 @@ impl BloomFilter {
                 got: other.num_bits,
             });
         }
+        if self.hash_count != other.hash_count {
+            return Err(BloomError::HashCountMismatch {
+                expected: self.hash_count,
+                got: other.hash_count,
+            });
+        }
 
         for (a, b) in self.bits.iter_mut().zip(other.bits.iter()) {
             *a |= b;

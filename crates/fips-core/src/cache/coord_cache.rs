@@ -387,9 +387,11 @@ impl CoordCache {
     }
 
     fn evict_expired(&mut self, current_time_ms: u64) -> bool {
+        const EVICT_SCAN_LIMIT: usize = 256;
         let expired_key = self
             .entries
             .iter()
+            .take(EVICT_SCAN_LIMIT)
             .find(|(_, e)| e.is_expired(current_time_ms))
             .map(|(k, _)| *k);
 
@@ -402,6 +404,7 @@ impl CoordCache {
 
     /// Make room for a hint without evicting a live verified entry.
     fn evict_hint_victim(&mut self, current_time_ms: u64) {
+        const EVICT_SCAN_LIMIT: usize = 256;
         if self.evict_expired(current_time_ms) {
             return;
         }
@@ -409,6 +412,7 @@ impl CoordCache {
         let lru_key = self
             .entries
             .iter()
+            .take(EVICT_SCAN_LIMIT)
             .filter(|(_, entry)| !entry.is_verified(current_time_ms))
             .max_by_key(|(_, e)| e.idle_time(current_time_ms))
             .map(|(k, _)| *k);
@@ -421,12 +425,14 @@ impl CoordCache {
     /// A verified insertion may replace the least-recent verified entry when
     /// necessary; unlike hints, it cannot be used to grow past the hard cap.
     fn evict_verified_victim(&mut self, current_time_ms: u64) {
+        const EVICT_SCAN_LIMIT: usize = 256;
         if self.evict_expired(current_time_ms) {
             return;
         }
         let lru_key = self
             .entries
             .iter()
+            .take(EVICT_SCAN_LIMIT)
             .max_by_key(|(_, entry)| entry.idle_time(current_time_ms))
             .map(|(key, _)| *key);
         if let Some(key) = lru_key {

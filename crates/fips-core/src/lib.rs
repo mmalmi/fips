@@ -34,6 +34,8 @@ pub mod utils;
 pub mod version;
 
 #[cfg(test)]
+mod security_regression_tests;
+#[cfg(test)]
 mod test_allocations;
 
 // Re-export identity types

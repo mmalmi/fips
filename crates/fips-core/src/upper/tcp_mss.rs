@@ -71,6 +71,13 @@ pub fn clamp_tcp_mss(ipv6_packet: &mut [u8], max_mss: u16) -> bool {
         return false;
     }
 
+    // Validate IPv6 payload length against both TCP header and slice length
+    // before mutating MSS bytes or slicing in recalculate_tcp_checksum.
+    let payload_len = u16::from_be_bytes([ipv6_packet[4], ipv6_packet[5]]) as usize;
+    if payload_len < tcp_header_len || tcp_start + payload_len > ipv6_packet.len() {
+        return false;
+    }
+
     // Parse TCP options
     let options_start = tcp_start + TCP_HEADER_MIN_LEN;
     let options_end = tcp_start + tcp_header_len;

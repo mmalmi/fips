@@ -454,6 +454,18 @@ impl Node {
             }
         }
 
+        if self
+            .authorize_peer(
+                &peer_identity,
+                PeerAclContext::InboundHandshake,
+                packet.transport_id,
+                &packet.remote_addr,
+            )
+            .is_err()
+        {
+            return;
+        }
+
         // Epoch-based restart detection and duplicate msg1 handling.
         //
         // If we fell through from the address-index check above with
@@ -806,18 +818,6 @@ impl Node {
         }
         // If possible_restart was true but peer is no longer in self.peers
         // (removed by another path), fall through to process as new connection.
-
-        if self
-            .authorize_peer(
-                &peer_identity,
-                PeerAclContext::InboundHandshake,
-                packet.transport_id,
-                &packet.remote_addr,
-            )
-            .is_err()
-        {
-            return;
-        }
 
         // Check admission before retiring a pending owner. Rejected restarts
         // must leave its receiver index, Msg2 and original deadline usable.

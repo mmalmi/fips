@@ -213,6 +213,18 @@ impl Node {
             warmup.apply_to(self.coord_cache_mut(), &current_root, now_ms);
             processed += 1;
         }
+        for ingress in turn.take_fsp_local_session_ingress() {
+            if self.process_dataplane_local_session_ingress(ingress).await {
+                processed += 1;
+            }
+            self.drain_endpoint_snapshots().await;
+        }
+        processed = processed.saturating_add(
+            self.process_dataplane_authenticated_ingress(turn.take_fsp_authenticated_ingress())
+                .await,
+        );
+        // Authenticated FSP ingress in this turn refreshes liveness before failed
+        // ciphertext can trigger recovery or eviction of a healthy session.
         let fsp_crypto_failures: Vec<_> = turn
             .drops()
             .iter()
@@ -226,16 +238,6 @@ impl Node {
                 processed += 1;
             }
         }
-        for ingress in turn.take_fsp_local_session_ingress() {
-            if self.process_dataplane_local_session_ingress(ingress).await {
-                processed += 1;
-            }
-            self.drain_endpoint_snapshots().await;
-        }
-        processed = processed.saturating_add(
-            self.process_dataplane_authenticated_ingress(turn.take_fsp_authenticated_ingress())
-                .await,
-        );
         for control in turn.take_fmp_control_ingress() {
             if self.process_dataplane_fmp_control_ingress(control).await {
                 processed += 1;

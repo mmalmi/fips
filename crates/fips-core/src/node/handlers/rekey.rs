@@ -584,6 +584,7 @@ impl Node {
     /// link (same transport, same remote address), and stores the handshake
     /// state on the ActivePeer. No new Link or PeerConnection is created.
     pub(in crate::node) async fn initiate_rekey(&mut self, node_addr: &NodeAddr) -> bool {
+        if self.peers.get(node_addr).is_some_and(|p| !self.application_admits_peer(p.identity()) || !self.peer_acl.acl().check(p.identity()).allowed()) { return false; }
         let initiation = match self.peers.prepare_fmp_rekey_initiation(node_addr) {
             Ok(initiation) => initiation,
             Err(FmpRekeyInitiationSkip::Peer) => return false,

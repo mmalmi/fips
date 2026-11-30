@@ -228,7 +228,7 @@
             const CMSG_BUF_SIZE: usize = RECV_CMSG_BUF_SIZE;
             #[cfg(not(target_os = "linux"))]
             const CMSG_BUF_SIZE: usize = 64;
-            let mut cmsg_buf = [0u8; CMSG_BUF_SIZE];
+            let mut cmsg_buf = CmsgBuf::<CMSG_BUF_SIZE>::zeroed();
 
             let mut src_addr: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -304,7 +304,7 @@
             // attached to individual datagrams, not guaranteed to the first
             // datagram in a recvmmsg batch.
             const CMSG_BUF_SIZE: usize = RECV_CMSG_BUF_SIZE;
-            let mut cmsg_bufs: [std::mem::MaybeUninit<[u8; CMSG_BUF_SIZE]>; RECV_BATCH_SIZE] =
+            let mut cmsg_bufs: [std::mem::MaybeUninit<CmsgBuf<CMSG_BUF_SIZE>>; RECV_BATCH_SIZE] =
                 [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
 
             // Stack-allocated parallel arrays; only 0..n slots are initialized.
@@ -326,7 +326,7 @@
                         "UDP receive buffer has no spare capacity",
                     ));
                 }
-                cmsg_bufs[i].write([0u8; CMSG_BUF_SIZE]);
+                cmsg_bufs[i].write(CmsgBuf::<CMSG_BUF_SIZE>::zeroed());
                 // recvmsg initializes only the returned sockaddr, not the rest
                 // of sockaddr_storage. Its whole value must be initialized
                 // before we create a reference with assume_init_ref below.
@@ -749,7 +749,7 @@
 
             let cmsg_space =
                 unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) as usize };
-            let mut cmsg_buf = [0u8; 64];
+            let mut cmsg_buf = CmsgBuf::<64>::zeroed();
             debug_assert!(cmsg_space <= cmsg_buf.len());
 
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
@@ -769,7 +769,7 @@
                 (*cmsg).cmsg_type = libc::UDP_SEGMENT as _;
                 (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<u16>() as u32) as _;
                 let data = libc::CMSG_DATA(cmsg) as *mut u16;
-                *data = segment_size as u16;
+                std::ptr::write_unaligned(data, segment_size as u16);
             }
 
             let result = unsafe { libc::sendmsg(fd, &msg, 0) };

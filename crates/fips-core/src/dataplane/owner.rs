@@ -591,8 +591,14 @@ impl DataplaneFspOwnerActivity {
         self.max_sent_wire_len
     }
 
+    #[cfg(test)]
     pub(crate) fn last_rx_age_ms(self, now_ms: u64) -> Option<u64> {
         self.last_rx_activity.map(|tick| tick.age_ms(now_ms))
+    }
+
+    pub(crate) fn authenticated_rx_age_ms(self, now_ms: u64) -> Option<u64> {
+        self.last_authenticated_rx_activity
+            .map(|tick| tick.age_ms(now_ms))
     }
 
     pub(crate) fn authenticated_inbound_or_session_age_ms(self, now_ms: u64) -> Option<u64> {
@@ -683,7 +689,7 @@ impl DataplaneFspOwnerActivity {
 
     pub(crate) fn has_stale_outbound_only_activity(self, now_ms: u64, timeout_ms: u64) -> bool {
         let last_inbound_ms = self
-            .last_rx_activity
+            .last_authenticated_rx_activity
             .map(ActivityTick::get)
             .or(self.fsp_session_start_ms);
         self.data_packets_sent > 0

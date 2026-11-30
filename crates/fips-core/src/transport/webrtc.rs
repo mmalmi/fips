@@ -200,9 +200,9 @@ pub struct WebRtcTransport {
     ready: ReadyPool,
     seen_sessions: SeenSessionPool,
     physical: PhysicalResources,
-    signal_tx: mpsc::UnboundedSender<IncomingSignal>,
-    signal_rx: Option<mpsc::UnboundedReceiver<IncomingSignal>>,
-    outgoing_signal_rx: mpsc::UnboundedReceiver<OutboundLinkNegotiation>,
+    signal_tx: mpsc::Sender<IncomingSignal>,
+    signal_rx: Option<mpsc::Receiver<IncomingSignal>>,
+    outgoing_signal_rx: mpsc::Receiver<OutboundLinkNegotiation>,
     signal_task: Option<JoinHandle<()>>,
     dial_tasks: StdMutex<Vec<JoinHandle<Result<(), TransportError>>>>,
     negotiation: Arc<WebRtcNegotiationCounters>,
@@ -248,8 +248,9 @@ impl WebRtcTransport {
         let stun_servers = config.stun_servers(&nostr_config.stun_servers);
         validate_webrtc_candidate_socket_budget(config.max_connections(), &stun_servers)
             .map_err(TransportError::StartFailed)?;
-        let (signal_tx, signal_rx) = mpsc::unbounded_channel();
-        let (outgoing_signal_tx, outgoing_signal_rx) = mpsc::unbounded_channel();
+        let signal_queue_cap = config.max_connections().saturating_mul(8).clamp(32, 256);
+        let (signal_tx, signal_rx) = mpsc::channel(signal_queue_cap);
+        let (outgoing_signal_tx, outgoing_signal_rx) = mpsc::channel(signal_queue_cap);
         let signaling = FipsSignalSender::new(outgoing_signal_tx);
         let physical = PhysicalResources::new(config.max_connections());
 
@@ -522,12 +523,17 @@ impl WebRtcTransport {
             .map_err(|error| TransportError::InvalidAddress(error.to_string()))?;
         let sender_full_hex = canonical_webrtc_pubkey_hex(source);
         self.signal_tx
-            .send(IncomingSignal {
+            .try_send(IncomingSignal {
                 signal,
                 sender,
                 sender_full_hex,
             })
-            .map_err(|_| TransportError::NotStarted)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => {
+                    TransportError::SendFailed("WebRTC inbound signaling queue full".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => TransportError::NotStarted,
+            })
     }
 
     /// Close a WebRTC connection.

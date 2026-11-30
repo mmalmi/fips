@@ -50,8 +50,6 @@ mod tests;
 pub(in crate::discovery::nostr) use ratings::RATING_FACT_KIND;
 pub(in crate::discovery::nostr) use verified_event::VerifiedEvent;
 
-const ADVERT_CACHE_STALE_GRACE_MULTIPLIER: u64 = 2;
-
 fn bind_traversal_udp_socket(
     bind_interface: Option<&str>,
     network: Option<&dyn crate::host_network::HostNetwork>,
@@ -198,11 +196,32 @@ fn endpoint_advert_is_publicly_usable(endpoint: &OverlayEndpointAdvert) -> bool 
             };
             socket_addr.port() != 0 && !is_unroutable_direct_advert_ip(socket_addr.ip())
         }
-        super::types::OverlayTransportKind::Tor => true,
+        super::types::OverlayTransportKind::Tor => {
+            addr.len() <= 256
+                && addr.rsplit_once(':').is_some_and(|(host, port)| {
+                    !host.is_empty()
+                        && host.ends_with(".onion")
+                        && port.parse::<u16>().ok().is_some_and(|p| p != 0)
+                })
+        }
         super::types::OverlayTransportKind::WebRtc => is_compressed_pubkey_hex(addr),
-        super::types::OverlayTransportKind::WebSocket => addr
-            .parse::<tokio_tungstenite::tungstenite::http::Uri>()
-            .is_ok_and(|uri| uri.scheme_str() == Some("wss") && uri.host().is_some()),
+        super::types::OverlayTransportKind::WebSocket => {
+            addr.len() <= 256
+                && addr
+                    .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+                    .is_ok_and(|uri| {
+                        uri.scheme_str() == Some("wss")
+                            && uri.host().is_some_and(|host| {
+                                let host = host.trim_start_matches('[').trim_end_matches(']');
+                                !host.is_empty()
+                                    && !host.eq_ignore_ascii_case("localhost")
+                                    && host
+                                        .parse::<std::net::IpAddr>()
+                                        .ok()
+                                        .is_none_or(|ip| !is_unroutable_direct_advert_ip(ip))
+                            })
+                    })
+        }
     }
 }
 
@@ -377,8 +396,12 @@ impl NostrDiscovery {
             return Err(BootstrapError::Disabled);
         }
 
-        let keys = nostr::Keys::parse(&hex::encode(identity.keypair().secret_bytes()))
+        let mut keypair = identity.keypair();
+        let secret_bytes = zeroize::Zeroizing::new(keypair.secret_bytes());
+        keypair.non_secure_erase();
+        let secret_key = nostr::SecretKey::from_slice(secret_bytes.as_slice())
             .map_err(|e| BootstrapError::Nostr(e.to_string()))?;
+        let keys = nostr::Keys::new(secret_key);
         let mut client = Client::builder()
             .signer(keys.clone())
             .opts(ClientOptions::new().autoconnect(false));
@@ -497,9 +520,18 @@ impl NostrDiscovery {
             score: score.clamp(-100, 100),
             updated_at_secs,
         };
-        self.peer_trust_scores
-            .write()
-            .await
+        let max_scores = self.config.advert_cache_max_entries.max(256);
+        let mut scores = self.peer_trust_scores.write().await;
+        if !scores.contains_key(&key) && scores.len() >= max_scores {
+            if let Some(oldest_key) = scores
+                .iter()
+                .min_by_key(|(_, entry)| entry.updated_at_secs)
+                .map(|(k, _)| *k)
+            {
+                scores.remove(&oldest_key);
+            }
+        }
+        scores
             .entry(key)
             .and_modify(|existing| {
                 if incoming.updated_at_secs >= existing.updated_at_secs {
