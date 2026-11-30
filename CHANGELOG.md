@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.125] - 2026-11-30
+
+- Eliminate redundant dataplane forwarding/allocation overhead on hot paths and keep `crates/fips-core/build.rs` from triggering full crate rebuilds in crates.io source archives without `.git/HEAD`.
+- Security hardening without wire-protocol changes: enforce coordinate depth and filter size caps, bound control/DNS/mmp/advert/transport resource maps and timeouts, validate Unix socket and wallet permissions, enforce peer ACL checks on rekey, tighten Tor/UDP/TUN safety, and zeroize sensitive key material.
+- Speed up unit/integration test execution (~6.6x faster on Linux) and streamline split Linux/publisher library release scripts around pinned `hashtree` `0.4.5` and Rust `1.93.1`.
+
 ## [0.4.124] - 2026-11-18
 
 - Outbound TCP connections to dual-stack hosts try the other address family after 250 ms when the preferred family stalls. This lets WebSocket clients reach a seed through its working address family within the existing connection deadline.
