@@ -24,10 +24,24 @@ plan = json.loads(Path(sys.argv[1]).read_text())
 output = Path(plan['output'])
 if not output.is_dir():
     raise RuntimeError('Private output directory must already exist')
-floor, margin, growth = 12 * 1024**3, 128 * 1024**2, 16 * 1024**2
+floor, margin, output_growth, global_growth = 12 * 1024**3, 128 * 1024**2, 16 * 1024**2, 64 * 1024**2
 initial = shutil.disk_usage(output).free
 if initial < floor + margin:
     raise RuntimeError('Admitted real filesystem entry reserve unavailable')
+
+
+def dir_bytes(root: Path) -> int:
+    total = 0
+    for entry in root.iterdir():
+        try:
+            if entry.is_file() and not entry.is_symlink():
+                total += entry.stat().st_size
+        except FileNotFoundError:
+            pass
+    return total
+
+
+initial_output_bytes = dir_bytes(output)
 receipt_path = output / (plan['operation'] + '-guard.json')
 log_path = output / (plan['operation'] + '-guard.log')
 if receipt_path.exists() or log_path.exists():
@@ -80,7 +94,7 @@ try:
             known_members.update(pid for pid, _ in members if pid != os.getpid())
             memory = sum(rss for _, rss in members)
             peak = max(peak, memory)
-            if free < floor or initial - free > growth:
+            if free < floor or initial - free > global_growth or dir_bytes(output) - initial_output_bytes > output_growth:
                 raise RuntimeError('Filesystem reserve or growth bound')
             if memory > 256 * 1024**2:
                 raise RuntimeError('Aggregate resident memory bound')
