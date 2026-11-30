@@ -337,7 +337,10 @@ mod routing_signal_validation_tests {
         let body = &encoded[5..];
         assert!(decode(body).is_ok());
         for len in 0..body.len() {
-            assert!(decode(&body[..len]).is_err(), "accepted truncated body {len}");
+            assert!(
+                decode(&body[..len]).is_err(),
+                "accepted truncated body {len}"
+            );
         }
         for bit in 0..8 {
             let mut invalid = body.to_vec();
@@ -346,19 +349,30 @@ mod routing_signal_validation_tests {
         }
         let mut invalid = body.to_vec();
         invalid.push(0);
-        assert!(matches!(decode(&invalid), Err(ProtocolError::MessageTooLong { .. })));
+        assert!(matches!(
+            decode(&invalid),
+            Err(ProtocolError::MessageTooLong { .. })
+        ));
     }
 
     #[test]
     fn routing_signals_reject_reserved_flags_truncation_and_trailing_bytes() {
         let dest = NodeAddr::from_bytes([1; 16]);
         let reporter = NodeAddr::from_bytes([2; 16]);
-        assert_strict_body(CoordsRequired::new(dest, reporter).encode(), CoordsRequired::decode);
-        assert_strict_body(MtuExceeded::new(dest, reporter, 1280).encode(), MtuExceeded::decode);
+        assert_strict_body(
+            CoordsRequired::new(dest, reporter).encode(),
+            CoordsRequired::decode,
+        );
+        assert_strict_body(
+            MtuExceeded::new(dest, reporter, 1280).encode(),
+            MtuExceeded::decode,
+        );
         assert_strict_body(PathBroken::new(dest, reporter).encode(), PathBroken::decode);
         let coords = TreeCoordinate::from_addrs(vec![dest, reporter]).unwrap();
         assert_strict_body(
-            PathBroken::new(dest, reporter).with_last_coords(coords).encode(),
+            PathBroken::new(dest, reporter)
+                .with_last_coords(coords)
+                .encode(),
             PathBroken::decode,
         );
     }

@@ -18,9 +18,7 @@ pub(super) fn incoming_offer(identity: &crate::Identity, session_id: &str) -> In
                 // that disable mDNS resolution then strip this route and fail
                 // immediately after the seen-session boundary, before a peer
                 // connection is allocated.
-                sdp: Some(
-                    "v=0\r\na=candidate:1 1 UDP 1 fixture.local 5000 typ host\r\n".into(),
-                ),
+                sdp: Some("v=0\r\na=candidate:1 1 UDP 1 fixture.local 5000 typ host\r\n".into()),
                 candidates: None,
             },
         },
@@ -91,10 +89,7 @@ async fn answer_without_a_pending_or_pooled_session_is_explicitly_rejected() {
             .is_err(),
         "a late or unknown answer must not be silently accepted"
     );
-    assert_eq!(
-        transport.negotiation.snapshot().answers_without_session,
-        1
-    );
+    assert_eq!(transport.negotiation.snapshot().answers_without_session, 1);
 }
 
 #[tokio::test]
@@ -134,7 +129,10 @@ async fn odd_advertised_addr_matches_even_authenticated_answer_sender() {
     transport
         .use_canonical_loopback_candidate_profile()
         .expect("real UDP4 loopback candidate profile");
-    transport.start_async().await.expect("start WebRTC transport");
+    transport
+        .start_async()
+        .await
+        .expect("start WebRTC transport");
     transport
         .connect_async(&odd_addr)
         .await
@@ -176,7 +174,10 @@ async fn odd_advertised_addr_matches_even_authenticated_answer_sender() {
             candidates: None,
         },
     };
-    let _ = transport.runtime().handle_answer(answer, &remote_even).await;
+    let _ = transport
+        .runtime()
+        .handle_answer(answer, &remote_even)
+        .await;
     assert_eq!(
         transport.negotiation.snapshot().answers_without_session,
         0,
@@ -483,13 +484,7 @@ async fn cleanup_winning_during_gather_prevents_a_stale_signal_queue() {
     assert!(
         transport
             .runtime()
-            .queue_signal_for_pending(
-                &remote_addr,
-                "stale-session",
-                &pc,
-                recipient,
-                &stale,
-            )
+            .queue_signal_for_pending(&remote_addr, "stale-session", &pc, recipient, &stale,)
             .await
             .is_err()
     );

@@ -163,11 +163,8 @@ impl Node {
             .await;
         self.flush_dataplane_tun_session_batch(&mut tun_packets, &mut tun_commit)
             .await;
-        self.flush_dataplane_service_session_batch(
-            &mut service_deliveries,
-            &mut service_commit,
-        )
-        .await;
+        self.flush_dataplane_service_session_batch(&mut service_deliveries, &mut service_commit)
+            .await;
         processed
     }
 
@@ -188,7 +185,7 @@ impl Node {
                 crate::dataplane::DataplaneFspAuthenticatedIngressRun::EndpointDataBatch => {
                     processed = processed.saturating_add(
                         self.process_dataplane_authenticated_sessions(&mut session_ingress)
-                        .await,
+                            .await,
                     );
                     let endpoint_batch = endpoint_data_batches
                         .next()
@@ -351,10 +348,7 @@ impl Node {
             "Dispatching dataplane authenticated session"
         );
 
-        if self.promote_dataplane_authenticated_pending_fsp_epoch(
-            &source_addr,
-            received_k_bit,
-        ) {
+        if self.promote_dataplane_authenticated_pending_fsp_epoch(&source_addr, received_k_bit) {
             debug!(
                 src = %self.peer_display_name(&source_addr),
                 received_k_bit,
@@ -560,13 +554,8 @@ impl Node {
         counter: u64,
         received_k_bit: bool,
     ) -> bool {
-        self.handle_reported_fsp_decrypt_failure(
-            source_addr,
-            counter,
-            received_k_bit,
-            "dataplane",
-        )
-        .await
+        self.handle_reported_fsp_decrypt_failure(source_addr, counter, received_k_bit, "dataplane")
+            .await
     }
 
     async fn handle_reported_fsp_decrypt_failure(
@@ -623,8 +612,11 @@ impl Node {
             self.pending_lookups.remove(&src_addr);
             return true;
         }
-        let recover_session =
-            should_start_decrypt_failure_rekey(entry_can_recover, consecutive, authenticated_inbound_age_ms);
+        let recover_session = should_start_decrypt_failure_rekey(
+            entry_can_recover,
+            consecutive,
+            authenticated_inbound_age_ms,
+        );
         debug!(
             src = %self.peer_display_name(&src_addr),
             counter,
@@ -798,5 +790,4 @@ impl Node {
             );
         }
     }
-
 }

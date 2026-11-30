@@ -169,18 +169,21 @@ async fn process_dataplane_turn(
     };
     let mut active_turns = 0usize;
     let had_activity = turn.has_activity();
-    let mut dispatched = turn.summary().dispatched();
+    let dispatched = turn.summary().dispatched();
     let processed = finish_synthetic_dataplane_turn(node, &mut turn).await;
     if had_activity || processed > 0 {
         active_turns = active_turns.saturating_add(1);
     }
 
-    for _ in 0..4 {
-        if !wait_for_readiness || dispatched == 0 {
+    let mut pending = dispatched > 0;
+    for _ in 0..8 {
+        if !wait_for_readiness || (!pending && !node.dataplane.has_in_flight_crypto()) {
             break;
         }
         let notify = node.dataplane.readiness_notify();
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), notify.notified()).await;
+        let timed_out = tokio::time::timeout(std::time::Duration::from_secs(1), notify.notified())
+            .await
+            .is_err();
 
         let mut completion_turn = {
             let mut dataplane_io = crate::node::handlers::rx_loop_dataplane_io(
@@ -198,12 +201,12 @@ async fn process_dataplane_turn(
             .await
         };
         let completion_had_activity = completion_turn.has_activity();
-        dispatched = completion_turn.summary().dispatched();
+        pending = completion_turn.summary().dispatched() > 0;
         let completion_processed =
             finish_synthetic_dataplane_turn(node, &mut completion_turn).await;
         if completion_had_activity || completion_processed > 0 {
             active_turns = active_turns.saturating_add(1);
-        } else {
+        } else if timed_out || !node.dataplane.has_in_flight_crypto() {
             break;
         }
     }
@@ -243,7 +246,7 @@ pub(in crate::node::tests) async fn drain_all_packets(
     // This handles handshakes (msg1/msg2) and the first wave of TreeAnnounce.
     let mut idle_rounds = 0;
     for _round in 0..200 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
         run_synthetic_node_work(nodes).await;
 
         let count = process_available_packets(nodes).await;
@@ -265,29 +268,41 @@ pub(in crate::node::tests) async fn drain_all_packets(
         );
     }
 
-    // Phase 2: Rate-limit flush cycles. Each cycle waits for rate limits
-    // to expire, flushes pending announces, processes resulting packets,
-    // and repeats. Each cycle propagates the tree one hop further through
-    // rate-limited paths. For a chain of depth D, we need D cycles.
+    // Phase 2: Rate-limit flush cycles sized to the nodes' configured announce
+    // and debounce intervals rather than sleeping a hardcoded 550ms when tests
+    // configure shorter synthetic convergence intervals.
+    let max_interval_ms = nodes
+        .iter()
+        .map(|tn| {
+            tn.node
+                .config
+                .node
+                .tree
+                .announce_min_interval_ms
+                .max(tn.node.bloom_state.update_debounce_ms())
+        })
+        .max()
+        .unwrap_or(500);
+    let flush_wait_ms = max_interval_ms.saturating_add(15).clamp(25, 550);
+
     for flush in 0..20 {
-        // Wait for rate limit window (500ms) to fully expire
-        tokio::time::sleep(Duration::from_millis(550)).await;
+        if flush > 0 && !has_synthetic_pending_work(nodes) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(flush_wait_ms)).await;
 
         // Flush pending rate-limited handshakes, tree announces, and filter announces.
         run_synthetic_node_work(nodes).await;
 
         // Allow flushed packets to arrive
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
 
-        // Process the resulting packets. Processing may trigger new
-        // parent switches → new announces, but those to the same peer
-        // will be rate-limited again and caught by the next flush cycle.
         let mut flush_total = process_available_packets(nodes).await;
 
         // Do a few more quick rounds in case packet processing above
         // triggered non-rate-limited sends (to different peers)
         for _sub in 0..20 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(3)).await;
             run_synthetic_node_work(nodes).await;
             let count = process_available_packets(nodes).await;
             flush_total += count;
@@ -317,7 +332,7 @@ pub(in crate::node::tests) async fn drain_initial_handshake_burst(nodes: &mut [T
     let mut idle_rounds = 0;
 
     for _ in 0..80 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
         run_synthetic_node_work(nodes).await;
 
         let count = process_available_packets(nodes).await;

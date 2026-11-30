@@ -12,10 +12,10 @@
 
 use crate::upper::hosts::{HostMap, HostMapReloader};
 use crate::{NodeAddr, PeerIdentity};
-#[cfg(test)]
-use simple_dns::{Name, Packet};
 use simple_dns::rdata::{AAAA, RData};
 use simple_dns::{CLASS, PacketFlag, QTYPE, RCODE, ResourceRecord, TYPE};
+#[cfg(test)]
+use simple_dns::{Name, Packet};
 use std::net::Ipv6Addr;
 use tracing::{debug, trace, warn};
 
@@ -332,7 +332,8 @@ fn recvmsg_with_pktinfo(
 /// Walk the cmsg chain and return the `IPV6_PKTINFO` ifindex, if present.
 #[cfg(unix)]
 fn extract_pktinfo_ifindex(msg: &libc::msghdr) -> Option<u32> {
-    let min_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as usize };
+    let min_len =
+        unsafe { libc::CMSG_LEN(std::mem::size_of::<libc::in6_pktinfo>() as u32) as usize };
     let mut cmsg_ptr = unsafe { libc::CMSG_FIRSTHDR(msg) };
     while !cmsg_ptr.is_null() {
         let cmsg = unsafe { &*cmsg_ptr };

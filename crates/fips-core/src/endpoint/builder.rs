@@ -25,7 +25,10 @@ impl std::fmt::Debug for FipsEndpointBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FipsEndpointBuilder")
             .field("config", &self.config)
-            .field("identity_nsec", &self.identity_nsec.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "identity_nsec",
+                &self.identity_nsec.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("discovery_scope", &self.discovery_scope)
             .field("local_rendezvous", &self.local_rendezvous)
             .field("disable_system_networking", &self.disable_system_networking)

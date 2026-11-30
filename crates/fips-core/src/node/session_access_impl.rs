@@ -4,13 +4,6 @@ impl Node {
     // === End-to-End Sessions ===
 
     /// Get a session by remote NodeAddr.
-    /// Disable the discovery forward rate limiter (for tests).
-    #[cfg(test)]
-    pub(crate) fn disable_discovery_forward_rate_limit(&mut self) {
-        self.discovery_forward_limiter
-            .set_interval(std::time::Duration::ZERO);
-    }
-
     #[cfg(test)]
     pub(crate) fn get_session(&self, remote: &NodeAddr) -> Option<&SessionEntry> {
         self.sessions.get(remote)

@@ -24,8 +24,11 @@ impl DataplaneTurnDriver {
             let (packet, deferred_at_ms) = &deferred_raw_ingress[cursor];
             if let DataplaneDeferredIngress::Raw(packet) = packet
                 && packet.protocol == PacketProtocol::Fsp
-                && packet.fsp_source.is_some_and(|source| !routes.fsp.contains_key(&source))
-                && now_ms.saturating_sub(*deferred_at_ms) <= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS
+                && packet
+                    .fsp_source
+                    .is_some_and(|source| !routes.fsp.contains_key(&source))
+                && now_ms.saturating_sub(*deferred_at_ms)
+                    <= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS
             {
                 cursor += 1;
                 continue;
@@ -93,10 +96,7 @@ impl DataplaneTurnDriver {
         if let Some(packet) = outbound_firsts.initial_outbound.take() {
             self.admit_outbound_packet(packet, &mut summary);
         }
-        self.admit_outbound_packets(
-            &mut outbound_firsts.initial_outbound_batch,
-            &mut summary,
-        );
+        self.admit_outbound_packets(&mut outbound_firsts.initial_outbound_batch, &mut summary);
 
         let routed_outbound_limit = endpoint_limit.saturating_add(tun_limit);
         let reserved_outbound_limit =
@@ -145,16 +145,14 @@ impl DataplaneTurnDriver {
         {
             let raw_ingress_drops = &mut self.raw_ingress_drops;
             raw_ingress.drain_raw_ingress(raw_ingress_limit, |packet| {
-                if let Some(socket_packet) =
-                    Self::raw_ingress_socket_packet(
-                        packet,
-                        routes,
-                        &mut summary,
-                        raw_ingress_drops,
-                        deferred_raw_ingress,
-                        None,
-                    )
-                {
+                if let Some(socket_packet) = Self::raw_ingress_socket_packet(
+                    packet,
+                    routes,
+                    &mut summary,
+                    raw_ingress_drops,
+                    deferred_raw_ingress,
+                    None,
+                ) {
                     raw_socket_packets.push(socket_packet);
                 }
             });
@@ -164,9 +162,7 @@ impl DataplaneTurnDriver {
         if trace_enabled {
             crate::perf_profile::record_event_count(
                 crate::perf_profile::Event::DataplaneLiveRawAdmitted,
-                summary
-                    .inbound_admitted
-                    .saturating_sub(raw_admitted_before) as u64,
+                summary.inbound_admitted.saturating_sub(raw_admitted_before) as u64,
             );
         }
 
@@ -290,28 +286,32 @@ impl DataplaneTurnDriver {
         R: DataplaneIngressRouter,
     {
         let header = match packet.protocol {
-            PacketProtocol::Fmp => match FmpWireHeader::parse_encrypted(packet.payload.as_slice()) {
-                Ok(header) => DataplaneIngressHeader::Fmp(header),
-                Err(error) => {
-                    summary.raw_ingress_dropped += 1;
-                    raw_ingress_drops.push(DataplaneRawIngressDrop::from_packet(
-                        packet,
-                        DataplaneRawIngressDropReason::Wire(error),
-                    ));
-                    return None;
+            PacketProtocol::Fmp => {
+                match FmpWireHeader::parse_encrypted(packet.payload.as_slice()) {
+                    Ok(header) => DataplaneIngressHeader::Fmp(header),
+                    Err(error) => {
+                        summary.raw_ingress_dropped += 1;
+                        raw_ingress_drops.push(DataplaneRawIngressDrop::from_packet(
+                            packet,
+                            DataplaneRawIngressDropReason::Wire(error),
+                        ));
+                        return None;
+                    }
                 }
-            },
-            PacketProtocol::Fsp => match FspWireHeader::parse_encrypted(packet.payload.as_slice()) {
-                Ok(header) => DataplaneIngressHeader::Fsp(header),
-                Err(error) => {
-                    summary.raw_ingress_dropped += 1;
-                    raw_ingress_drops.push(DataplaneRawIngressDrop::from_packet(
-                        packet,
-                        DataplaneRawIngressDropReason::Wire(error),
-                    ));
-                    return None;
+            }
+            PacketProtocol::Fsp => {
+                match FspWireHeader::parse_encrypted(packet.payload.as_slice()) {
+                    Ok(header) => DataplaneIngressHeader::Fsp(header),
+                    Err(error) => {
+                        summary.raw_ingress_dropped += 1;
+                        raw_ingress_drops.push(DataplaneRawIngressDrop::from_packet(
+                            packet,
+                            DataplaneRawIngressDropReason::Wire(error),
+                        ));
+                        return None;
+                    }
                 }
-            },
+            }
         };
 
         let (counter, ciphertext_offset, wire_flags) = header.open_metadata();
@@ -391,11 +391,7 @@ impl DataplaneTurnDriver {
         Some(socket_packet)
     }
 
-    fn admit_socket_packet(
-        &mut self,
-        packet: SocketPacket,
-        summary: &mut DataplaneRuntimeSummary,
-    ) {
+    fn admit_socket_packet(&mut self, packet: SocketPacket, summary: &mut DataplaneRuntimeSummary) {
         match self.mover.submit_socket_packet(packet) {
             Ok(_) => summary.inbound_admitted += 1,
             Err(_) => summary.inbound_dropped += 1,
@@ -449,11 +445,9 @@ impl DataplaneTurnDriver {
                 }
                 continue;
             }
-            let (admitted, dropped) = self.mover.submit_socket_packet_run_drain(
-                Some(owner),
-                Some(lane),
-                &mut packets,
-            );
+            let (admitted, dropped) =
+                self.mover
+                    .submit_socket_packet_run_drain(Some(owner), Some(lane), &mut packets);
             summary.inbound_admitted = summary.inbound_admitted.saturating_add(admitted);
             summary.inbound_dropped = summary.inbound_dropped.saturating_add(dropped);
         }
@@ -540,7 +534,8 @@ impl DataplaneTurnDriver {
         }
         // This marker is created only by local FSP sealing/wrapping. A received
         // packet claiming our source address cannot manufacture this provenance.
-        if packet.originated_prepared || packet.originated_observation.is_some()
+        if packet.originated_prepared
+            || packet.originated_observation.is_some()
             || !packet.has_fsp_send_receipt()
             || packet.owner.protocol() != PacketProtocol::Fmp
         {
@@ -579,9 +574,8 @@ impl DataplaneTurnDriver {
             0
         } else {
             crate::perf_profile::record_dataplane_live_output_batch(self.outputs.len());
-            let _output_sink_timer = crate::perf_profile::Timer::start(
-                crate::perf_profile::Stage::DataplaneOutputSink,
-            );
+            let _output_sink_timer =
+                crate::perf_profile::Timer::start(crate::perf_profile::Stage::DataplaneOutputSink);
             sink.send_batch(self.outputs.drain(..), &mut self.output_drops)
         };
         summary.outputs_sent += sent;
@@ -666,8 +660,7 @@ impl DataplaneTurnDriver {
                 }
                 OutputTarget::SessionPayload { .. } => {
                     let mut output = output;
-                    if let Some(ingress) =
-                        DataplaneFspSessionIngress::take_from_output(&mut output)
+                    if let Some(ingress) = DataplaneFspSessionIngress::take_from_output(&mut output)
                     {
                         self.record_fsp_session_ingress_activity(&ingress);
                         self.fsp_authenticated_ingress.push_session(ingress);
@@ -691,22 +684,16 @@ impl DataplaneTurnDriver {
         summary.inbound_admitted.saturating_sub(admitted_before)
     }
 
-    fn retire_ready_aead_outputs(
-        &mut self,
-        limit: usize,
-        compact_endpoint_data: bool,
-    ) -> usize {
-        let retired_completions = self
-            .mover
-            .retire_ready_slots_into(
-                limit,
-                &mut DataplaneRetiredOutputSink::new(
-                    &mut self.outputs,
-                    &mut self.retired_outbound_packets,
-                    &mut self.fsp_authenticated_ingress,
-                ),
-                compact_endpoint_data,
-            );
+    fn retire_ready_aead_outputs(&mut self, limit: usize, compact_endpoint_data: bool) -> usize {
+        let retired_completions = self.mover.retire_ready_slots_into(
+            limit,
+            &mut DataplaneRetiredOutputSink::new(
+                &mut self.outputs,
+                &mut self.retired_outbound_packets,
+                &mut self.fsp_authenticated_ingress,
+            ),
+            compact_endpoint_data,
+        );
         crate::perf_profile::record_dataplane_live_completions_retired(retired_completions);
         let mut mover_drops = self.mover.drain_drops();
         self.drops.append(&mut mover_drops);
@@ -729,12 +716,8 @@ impl DataplaneTurnDriver {
         self.process_live_internal_outputs(router, &mut summary, deferred_raw_ingress);
         loop {
             let dispatched_before = summary.dispatched;
-            summary = self.collect_aead_outputs(
-                summary,
-                remaining,
-                crypto_worker,
-                compact_endpoint_data,
-            );
+            summary =
+                self.collect_aead_outputs(summary, remaining, crypto_worker, compact_endpoint_data);
             let dispatched = summary.dispatched.saturating_sub(dispatched_before);
             remaining = remaining.saturating_sub(dispatched);
             if remaining == 0 {
@@ -845,7 +828,10 @@ impl DataplaneTurnDriver {
                 continue;
             }
             let packet_batch = bulk.take_direct_packet_batch();
-            if direct_sink.deliver_direct_packet_batch(packet_batch).is_err() {
+            if direct_sink
+                .deliver_direct_packet_batch(packet_batch)
+                .is_err()
+            {
                 dropped = dropped.saturating_add(count);
                 sink_failed = true;
             }

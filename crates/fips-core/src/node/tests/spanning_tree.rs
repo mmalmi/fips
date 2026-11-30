@@ -10,11 +10,34 @@ use crate::protocol::TreeAnnounce;
 use crate::transport::ReceivedPacket;
 use crate::tree::{CoordEntry, ParentDeclaration, TreeCoordinate};
 
-static LARGE_NETWORK_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+static LARGE_NETWORK_TEST_LOCK: std::sync::LazyLock<tokio::sync::RwLock<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::RwLock::new(()));
+static SMALL_NETWORK_TEST_PERMITS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(6));
 
-pub(super) async fn lock_large_network_test() -> tokio::sync::MutexGuard<'static, ()> {
-    LARGE_NETWORK_TEST_LOCK.lock().await
+pub(super) struct NetworkTestGuard {
+    _read: tokio::sync::RwLockReadGuard<'static, ()>,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+}
+
+/// Shared concurrency guard for small multi-node localhost UDP tests.
+/// Allows up to 6 small UDP topologies concurrently while staying mutually
+/// exclusive with heavy 100-node tests (`lock_exclusive_network_test`).
+pub(super) async fn lock_large_network_test() -> NetworkTestGuard {
+    let read = LARGE_NETWORK_TEST_LOCK.read().await;
+    let permit = SMALL_NETWORK_TEST_PERMITS
+        .acquire()
+        .await
+        .expect("network test semaphore open");
+    NetworkTestGuard {
+        _read: read,
+        _permit: permit,
+    }
+}
+
+/// Exclusive guard for heavy 100-node mesh tests.
+pub(super) async fn lock_exclusive_network_test() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+    LARGE_NETWORK_TEST_LOCK.write().await
 }
 
 mod bootstrap_loss;

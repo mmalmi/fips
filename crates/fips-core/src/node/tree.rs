@@ -264,8 +264,7 @@ impl Node {
             // Commit the successful tree send before awaiting capability. A
             // canceled reply stays pending but cannot replay that tree early.
             self.mark_tree_announce_pending(peer_addr);
-            if let Err(error) = self.send_client_support(peer_addr, false).await
-            {
+            if let Err(error) = self.send_client_support(peer_addr, false).await {
                 self.stats_mut().tree.send_failed += 1;
                 return Err(error);
             }

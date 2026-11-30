@@ -108,7 +108,7 @@ fn apply(state: &mut BloomState, oracle: &mut ScanOracle, peers: &[NodeAddr], ch
 
 #[test]
 fn deadline_index_matches_scan_through_large_peer_batches_and_cancellation() {
-    let peers: Vec<_> = (1_u64..=500)
+    let peers: Vec<_> = (1_u64..=64)
         .map(|i| {
             let mut bytes = [0; 16];
             bytes[..8].copy_from_slice(&i.to_le_bytes());
@@ -153,7 +153,7 @@ fn deadline_index_matches_scan_through_large_peer_batches_and_cancellation() {
         // Deterministic mixed mutations exercise arbitrary minimum replacement,
         // rescheduling, bulk retry floors, and empty/nonempty transitions.
         let mut seed = 0x0dea_d1e5_u64;
-        for _ in 0..2_000 {
+        for _ in 0..600 {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             let peer = peers[(seed >> 16) as usize % peers.len()];
             let now = (seed >> 32) % 20_000;

@@ -563,14 +563,11 @@ impl TorTransport {
 
         let io = match io {
             Some(io) if !io.is_closed() => io,
-            None => {
-                // Connect-on-send
-                self.connect(addr).await?
-            }
-            Some(_) => self.connect(addr).await?,
+            _ => self.connect(addr).await?,
         };
 
-        match io.write_record(data, Some(tokio::time::Instant::now() + Duration::from_secs(5))).await {
+        let deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+        match io.write_record(data, deadline).await {
             Ok(()) => {
                 self.stats.record_send(data.len());
                 trace!(

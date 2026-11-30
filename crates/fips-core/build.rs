@@ -42,14 +42,19 @@ fn main() {
 
     // Rebuild when the checked-out commit changes. Do not watch the whole refs
     // tree: routine `git fetch` updates unrelated refs and should not invalidate
-    // Cargo's cache for dependents.
-    if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"]) {
+    // Cargo's cache for dependents. Also never emit `rerun-if-changed` on a
+    // missing `.git/HEAD` (e.g. crates.io source archives or exported trees),
+    // which Cargo treats as perpetually dirty on every build.
+    println!("cargo:rerun-if-changed=build.rs");
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(head_path) = git_output(&["rev-parse", "--git-path", "HEAD"])
+        && manifest_dir.join(&head_path).exists()
+    {
         println!("cargo:rerun-if-changed={head_path}");
-    } else {
-        println!("cargo:rerun-if-changed=.git/HEAD");
     }
     if let Some(head_ref) = git_output(&["symbolic-ref", "--quiet", "HEAD"])
         && let Some(head_ref_path) = git_output(&["rev-parse", "--git-path", &head_ref])
+        && manifest_dir.join(&head_ref_path).exists()
     {
         println!("cargo:rerun-if-changed={head_ref_path}");
     }

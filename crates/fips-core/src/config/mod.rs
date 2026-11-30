@@ -847,7 +847,10 @@ impl Config {
             ));
         }
         for (field, cap) in [
-            ("node.buffers.packet_channel", self.node.buffers.packet_channel),
+            (
+                "node.buffers.packet_channel",
+                self.node.buffers.packet_channel,
+            ),
             ("node.buffers.tun_channel", self.node.buffers.tun_channel),
             ("node.buffers.dns_channel", self.node.buffers.dns_channel),
         ] {
@@ -860,9 +863,18 @@ impl Config {
         }
         const MAX_DURATION_SECS: u64 = u64::MAX / 2_000;
         for (field, secs) in [
-            ("node.discovery.nostr.replay_window_secs", nostr.replay_window_secs),
-            ("node.discovery.nostr.signal_ttl_secs", nostr.signal_ttl_secs),
-            ("node.discovery.nostr.advert_ttl_secs", nostr.advert_ttl_secs),
+            (
+                "node.discovery.nostr.replay_window_secs",
+                nostr.replay_window_secs,
+            ),
+            (
+                "node.discovery.nostr.signal_ttl_secs",
+                nostr.signal_ttl_secs,
+            ),
+            (
+                "node.discovery.nostr.advert_ttl_secs",
+                nostr.advert_ttl_secs,
+            ),
             ("node.cache.coord_ttl_secs", self.node.cache.coord_ttl_secs),
         ] {
             if secs > MAX_DURATION_SECS {

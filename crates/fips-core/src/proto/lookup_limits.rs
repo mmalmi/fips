@@ -402,12 +402,6 @@ impl DiscoveryForwardRateLimiter {
         self.ingress_buckets.get_mut(from)
     }
 
-    /// Replace the minimum interval (e.g., set to zero to disable).
-    #[cfg(test)]
-    pub fn set_interval(&mut self, interval: Duration) {
-        self.min_interval = interval;
-    }
-
     fn maybe_cleanup(&mut self, now: Instant) {
         if now.saturating_duration_since(self.last_cleanup) < self.cleanup_interval {
             return;

@@ -2,49 +2,34 @@
 junit = { path = "junit.xml" }
 
 [test-groups]
-node-synthetic = { max-threads = 1 }
+# Small 2-6 node localhost UDP topologies isolate their own ephemeral ports;
+# bounding concurrency avoids FD/scheduler saturation on small CI runners while
+# avoiding single-threaded serialization across the entire suite.
+node-synthetic = { max-threads = 6 }
 
-# nextest runs each test in a separate process, so the in-process Tokio mutex in
-# `lock_large_network_test()` cannot serialize these synthetic topology tests
-# on CI. They intentionally create live localhost UDP topologies with one-shot
-# handshakes rather than production reconnect timers. Keep that harness
-# mutually exclusive while normal node unit tests still run in parallel.
+# Large 100-node synthetic topologies open hundreds of sockets and run
+# exclusively so they never starve concurrent timing-sensitive tests.
+[[profile.default.overrides]]
+filter = 'test(100_nodes)'
+threads-required = 'num-test-threads'
+
 [[profile.default.overrides]]
 filter = '''
-test(node::tests::bloom::test_bloom_filter_)
-| test(node::tests::disconnect::test_disconnect_)
-| test(node::tests::discovery::test_discovery_100_nodes)
-| test(node::tests::discovery::test_reply_learned_)
-| test(node::tests::discovery::test_request_dedup_convergent_paths)
-| test(node::tests::discovery::test_request_forwarding_two_node)
-| test(node::tests::discovery::test_request_target_found_generates_response)
-| test(node::tests::discovery::test_request_three_node_chain)
-| test(node::tests::discovery::test_response_path_mtu_)
-| test(node::tests::discovery::convergent_paths_large::)
-| test(node::tests::forwarding::test_ce_relay_through_forwarding)
-| test(node::tests::forwarding::test_forwarding_)
-| test(node::tests::handshake::candidates::rotation::rendezvous::)
-| test(node::tests::discovery::forwarding_contention::)
-| test(node::tests::discovery::admission_churn::)
-| test(node::tests::discovery::foreign_root_controls::)
-| test(node::tests::discovery::foreign_root_origin::)
-| test(node::tests::handshake::candidates::rotation::rotation_lan_acl::)
-| test(node::tests::handshake::candidates::rotation::rotation_retry::)
-| test(node::tests::sim_discovery::discovery_acl::)
-| test(node::tests::sim_discovery::rotation::carrier_demand::)
-| test(node::tests::sim_discovery::rotation::demand::)
-| test(node::tests::sim_discovery::rotation::reconnection::)
-| test(node::tests::sim_discovery::rotation::topology::)
-| test(node::tests::spanning_tree::reachability_wakeup::)
-| test(node::tests::spanning_tree::unchanged_refresh::)
-| test(node::tests::routing::test_routing_)
-| test(node::tests::routing::large_reachability::)
-| test(node::tests::routing::partition_and_source_coords::)
-| test(node::tests::session::)
-| test(node::tests::spanning_tree::test_rejects_tree_announce_)
-| test(node::tests::spanning_tree::test_spanning_tree_)
-| test(node::tests::spanning_tree::cases::)
-| test(node::tests::unit::mesh_signal_warms_session_instead_of_dropping_without_established_session)
+(
+  test(node::tests::bloom::test_bloom_filter_)
+  | test(node::tests::disconnect::test_disconnect_)
+  | test(node::tests::discovery::)
+  | test(node::tests::forwarding::test_ce_relay_through_forwarding)
+  | test(node::tests::forwarding::test_forwarding_)
+  | test(node::tests::handshake::candidates::rotation::rendezvous::)
+  | test(node::tests::handshake::candidates::rotation::rotation_lan_acl::)
+  | test(node::tests::handshake::candidates::rotation::rotation_retry::)
+  | test(node::tests::sim_discovery::)
+  | test(node::tests::spanning_tree::)
+  | test(node::tests::routing::)
+  | test(node::tests::session::)
+  | test(node::tests::unit::mesh_signal_warms_session_instead_of_dropping_without_established_session)
+) & !test(100_nodes)
 '''
 test-group = 'node-synthetic'
 
@@ -52,42 +37,3 @@ test-group = 'node-synthetic'
 [[profile.ci.overrides]]
 filter = 'test(=node::tests::spanning_tree::first_rtt::cold_contact::live_udp_authenticated_cold_contact_learns_current_declarations_in_400ms)'
 threads-required = 'num-test-threads'
-
-[[profile.ci.overrides]]
-filter = '''
-test(node::tests::bloom::test_bloom_filter_)
-| test(node::tests::disconnect::test_disconnect_)
-| test(node::tests::discovery::test_discovery_100_nodes)
-| test(node::tests::discovery::test_reply_learned_)
-| test(node::tests::discovery::test_request_dedup_convergent_paths)
-| test(node::tests::discovery::test_request_forwarding_two_node)
-| test(node::tests::discovery::test_request_target_found_generates_response)
-| test(node::tests::discovery::test_request_three_node_chain)
-| test(node::tests::discovery::test_response_path_mtu_)
-| test(node::tests::discovery::convergent_paths_large::)
-| test(node::tests::forwarding::test_ce_relay_through_forwarding)
-| test(node::tests::forwarding::test_forwarding_)
-| test(node::tests::handshake::candidates::rotation::rendezvous::)
-| test(node::tests::discovery::forwarding_contention::)
-| test(node::tests::discovery::admission_churn::)
-| test(node::tests::discovery::foreign_root_controls::)
-| test(node::tests::discovery::foreign_root_origin::)
-| test(node::tests::handshake::candidates::rotation::rotation_lan_acl::)
-| test(node::tests::handshake::candidates::rotation::rotation_retry::)
-| test(node::tests::sim_discovery::discovery_acl::)
-| test(node::tests::sim_discovery::rotation::carrier_demand::)
-| test(node::tests::sim_discovery::rotation::demand::)
-| test(node::tests::sim_discovery::rotation::reconnection::)
-| test(node::tests::sim_discovery::rotation::topology::)
-| test(node::tests::spanning_tree::reachability_wakeup::)
-| test(node::tests::spanning_tree::unchanged_refresh::)
-| test(node::tests::routing::test_routing_)
-| test(node::tests::routing::large_reachability::)
-| test(node::tests::routing::partition_and_source_coords::)
-| test(node::tests::session::)
-| test(node::tests::spanning_tree::test_rejects_tree_announce_)
-| test(node::tests::spanning_tree::test_spanning_tree_)
-| test(node::tests::spanning_tree::cases::)
-| test(node::tests::unit::mesh_signal_warms_session_instead_of_dropping_without_established_session)
-'''
-test-group = 'node-synthetic'

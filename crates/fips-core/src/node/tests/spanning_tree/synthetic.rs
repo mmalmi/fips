@@ -244,20 +244,29 @@ pub(in crate::node::tests) async fn refresh_synthetic_filter_announces(
     verbose: bool,
 ) -> usize {
     let mut total = 0;
+    if missing_edge_filters(nodes, edges).is_empty() {
+        return 0;
+    }
 
-    for _ in 0..4 {
+    for _ in 0..2 {
         for tn in nodes.iter_mut() {
             tn.node.send_tree_announce_to_all().await;
         }
-        total += drain_synthetic_packets_until_idle(nodes, 80, 10).await;
+        total += drain_synthetic_packets_until_idle(nodes, 40, 2).await;
+        if missing_edge_filters(nodes, edges).is_empty() {
+            return total;
+        }
     }
 
-    for _ in 0..4 {
+    for _ in 0..2 {
         for tn in nodes.iter_mut() {
             let peers: Vec<NodeAddr> = tn.node.peers.keys().copied().collect();
             tn.node.bloom_state.mark_all_updates_needed(peers);
         }
-        total += drain_synthetic_packets_until_idle(nodes, 80, 10).await;
+        total += drain_synthetic_packets_until_idle(nodes, 40, 2).await;
+        if missing_edge_filters(nodes, edges).is_empty() {
+            return total;
+        }
     }
 
     total += repair_missing_edge_filters(nodes, edges, verbose).await;

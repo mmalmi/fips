@@ -80,11 +80,11 @@ pub use endpoint_event::{
     FipsEndpointDirectReceiver, FipsEndpointDirectSink,
 };
 pub(in crate::node) use endpoint_service::EndpointServiceRuntime;
+#[cfg(test)]
+pub(crate) use endpoint_service::NodeEndpointServiceEvent;
 pub(crate) use endpoint_service::{
     EndpointServiceDatagramDelivery, EndpointServiceEventReceiver, EndpointServiceEventSender,
 };
-#[cfg(test)]
-pub(crate) use endpoint_service::NodeEndpointServiceEvent;
 pub(crate) use endpoint_traffic::{PendingEndpointData, PendingSessionTrafficQueues};
 pub(in crate::node) use identity_cache::IdentityCache;
 pub(in crate::node) use link_registry::{LinkRegistry, PendingConnect, TransportDropTracker};

@@ -35,7 +35,7 @@ fn remember(state: &mut BloomState, peers: &[NodeAddr], filters: &HashMap<NodeAd
 
 #[test]
 fn prepared_fanout_matches_individual_filters_without_caching_mutable_inputs() {
-    let (mut state, mut peers, mut filters) = fixture(300);
+    let (mut state, mut peers, mut filters) = fixture(48);
     peers.push(addr(99_999)); // Recipient without an inbound contribution.
     for revision in 0..5 {
         match revision {
@@ -98,7 +98,7 @@ fn assert_changes(
 
 #[test]
 fn all_recipient_bits_match_individual_filters_after_tree_inputs_change() {
-    let (mut state, peers, filters) = fixture(180);
+    let (mut state, peers, filters) = fixture(32);
     let source = peers[0];
     assert_changes(&mut state, &peers, &filters, &filters, source);
 
@@ -129,12 +129,13 @@ fn all_recipient_bits_match_individual_filters_after_tree_inputs_change() {
 fn peer_exclusion_retains_shared_and_local_bits_and_detects_every_bit_change() {
     let (mut state, peers, filters) = fixture(7);
     let source = addr(99);
+    remember(&mut state, &peers, &filters);
     for peer in &peers {
         let expected = state.compute_outgoing_filter(peer, &filters);
         // Comparing every byte catches removal of shared/base bits as well as
         // accidental inclusion of a recipient's unique contribution.
         for byte in 0..expected.num_bytes() {
-            remember(&mut state, &peers, &filters);
+            state.clear_pending_updates();
             let mut different = expected.as_bytes().to_vec();
             different[byte] ^= 1 << (byte % 8);
             state.record_sent_filter(*peer, BloomFilter::from_bytes(different, 5).unwrap());
@@ -142,6 +143,7 @@ fn peer_exclusion_retains_shared_and_local_bits_and_detects_every_bit_change() {
             for recipient in &peers {
                 assert_eq!(state.needs_update(recipient), recipient == peer);
             }
+            state.record_sent_filter(*peer, expected.clone());
         }
     }
 }

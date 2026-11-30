@@ -24,8 +24,8 @@ mod tests;
 
 use budget::*;
 use drain::*;
-use wake::*;
 use endpoint_control::{RxLoopEndpointLifetime, next_endpoint_control};
+use wake::*;
 
 pub(in crate::node) struct RxLoopDataplaneIo<'a> {
     packet_rx: &'a mut PacketRx,

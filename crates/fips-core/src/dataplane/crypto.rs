@@ -522,6 +522,11 @@ impl DataplaneAeadWorkerPool {
         Arc::clone(&self.readiness_notify)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_in_flight_work(&self) -> bool {
+        self.counters.in_flight.load(Relaxed) > 0
+    }
+
     pub(crate) fn record_perf_depths(&self) {
         if !crate::perf_profile::enabled() {
             return;

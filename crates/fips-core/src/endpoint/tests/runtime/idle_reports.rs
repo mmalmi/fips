@@ -89,12 +89,12 @@ async fn idle_link(strict_client_only: bool) {
 
     // Finish the initial handshake and measurement exchange, then observe an
     // otherwise idle authenticated link before its next liveness heartbeat.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     let before = (
         peer(&first, second.npub()).await,
         peer(&second, first.npub()).await,
     );
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     let after = (
         peer(&first, second.npub()).await,
         peer(&second, first.npub()).await,

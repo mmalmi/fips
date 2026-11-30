@@ -195,6 +195,11 @@ impl DataplaneLiveNode {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_in_flight_crypto(&self) -> bool {
+        self.crypto_worker.has_in_flight_work()
+    }
+
+    #[cfg(test)]
     pub(crate) fn hold_crypto_submissions(&mut self) {
         self.crypto_worker.hold_submissions();
     }

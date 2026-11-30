@@ -335,10 +335,7 @@ impl TreeState {
             }
         }
 
-        if self
-            .flap_dampening_until
-            .is_some_and(|until| now >= until)
-        {
+        if self.flap_dampening_until.is_some_and(|until| now >= until) {
             self.flap_dampening_until = None;
         }
 

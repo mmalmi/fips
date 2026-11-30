@@ -25,7 +25,9 @@ impl<'a> LinkExtension<'a> {
                 response: kind == 2,
                 capabilities: u16::from_le_bytes(payload.try_into().ok()?),
             }),
-            3 => Some(Self::ClientOnly(u64::from_le_bytes(payload.try_into().ok()?))),
+            3 => Some(Self::ClientOnly(u64::from_le_bytes(
+                payload.try_into().ok()?,
+            ))),
             4 => Some(Self::LocalUdpListeners(payload)),
             _ => None,
         }
@@ -38,7 +40,10 @@ impl<'a> LinkExtension<'a> {
         message.extend_from_slice(MAGIC);
         message.push(VERSION);
         match self {
-            Self::ClientSupport { response, capabilities } => {
+            Self::ClientSupport {
+                response,
+                capabilities,
+            } => {
                 message.push(if response { 2 } else { 1 });
                 message.extend_from_slice(&capabilities.to_le_bytes());
             }
@@ -64,9 +69,16 @@ mod tests {
         let message = LinkExtension::ClientSupport {
             response: false,
             capabilities: LINK_EXTENSION_CLIENT_SUPPORT,
-        }.encode();
+        }
+        .encode();
         assert_eq!(message, b"\xe0FIPS-EXT\x01\x01\x02\x00");
-        assert!(matches!(LinkExtension::decode(&message[1..]), Some(LinkExtension::ClientSupport { response: false, capabilities: 2 })));
+        assert!(matches!(
+            LinkExtension::decode(&message[1..]),
+            Some(LinkExtension::ClientSupport {
+                response: false,
+                capabilities: 2
+            })
+        ));
         for len in 0..message.len() - 1 {
             assert!(LinkExtension::decode(&message[1..=len]).is_none());
         }

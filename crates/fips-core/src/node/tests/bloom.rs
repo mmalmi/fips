@@ -10,7 +10,7 @@ use super::*;
 ///
 /// For each non-root node, finds the parent relationship and returns
 /// the corresponding edge as (child_index, parent_index).
-fn get_tree_edges(nodes: &[TestNode]) -> Vec<(usize, usize)> {
+pub(super) fn get_tree_edges(nodes: &[TestNode]) -> Vec<(usize, usize)> {
     let mut edges = Vec::new();
     for (i, tn) in nodes.iter().enumerate() {
         let ts = tn.node.tree_state();
@@ -27,7 +27,7 @@ fn get_tree_edges(nodes: &[TestNode]) -> Vec<(usize, usize)> {
 /// Verify that all peer pairs on the given edges have exchanged bloom
 /// filters and each peer's inbound filter contains the peer's own
 /// node_addr.
-fn verify_filter_exchange(nodes: &[TestNode], edges: &[(usize, usize)]) {
+pub(super) fn verify_filter_exchange(nodes: &[TestNode], edges: &[(usize, usize)]) {
     for &(i, j) in edges {
         let j_addr = *nodes[j].node.node_addr();
         let i_addr = *nodes[i].node.node_addr();
@@ -79,7 +79,7 @@ fn verify_filter_exchange(nodes: &[TestNode], edges: &[(usize, usize)]) {
 /// Verify propagation along tree edges: each node's filter from a tree
 /// peer should contain addresses of the peer's tree neighbors (which
 /// were merged into the peer's outgoing filter via tree-only propagation).
-fn verify_tree_propagation(nodes: &[TestNode], tree_edges: &[(usize, usize)]) {
+pub(super) fn verify_tree_propagation(nodes: &[TestNode], tree_edges: &[(usize, usize)]) {
     let n = nodes.len();
     let mut tree_adj = vec![vec![]; n];
     for &(i, j) in tree_edges {
@@ -597,23 +597,4 @@ fn compute_mesh_size_unions_overlapping_filters() {
         estimate,
         naive_sum
     );
-}
-
-/// 100-node random graph: bloom filter exchange at scale.
-#[tokio::test]
-async fn test_bloom_filter_convergence_100_nodes() {
-    let _guard = lock_large_network_test().await;
-
-    const NUM_NODES: usize = 100;
-    const TARGET_EDGES: usize = 250;
-    const SEED: u64 = 42;
-
-    let edges = generate_random_edges(NUM_NODES, TARGET_EDGES, SEED);
-    let mut nodes = run_tree_test(NUM_NODES, &edges, false).await;
-    verify_tree_convergence(&nodes);
-    verify_filter_exchange(&nodes, &edges);
-    let tree_edges = get_tree_edges(&nodes);
-    verify_tree_propagation(&nodes, &tree_edges);
-    print_filter_cardinality(&nodes);
-    cleanup_nodes(&mut nodes).await;
 }

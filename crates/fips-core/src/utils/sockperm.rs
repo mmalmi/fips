@@ -81,7 +81,10 @@ pub fn remove_stale_unix_socket(path: &Path, label: &str) -> Result<(), std::io:
     if !meta.file_type().is_socket() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            format!("{label} path exists and is not a Unix socket: {}", path.display()),
+            format!(
+                "{label} path exists and is not a Unix socket: {}",
+                path.display()
+            ),
         ));
     }
     match std::os::unix::net::UnixStream::connect(path) {

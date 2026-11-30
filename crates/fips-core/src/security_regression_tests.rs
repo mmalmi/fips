@@ -3,7 +3,9 @@ use crate::config::{Config, IdentityConfig, RoutingMode, TorConfig};
 use crate::control::queries::show_stats_all_history;
 use crate::discovery::nostr::{OverlayAdvert, OverlayEndpointAdvert, OverlayTransportKind};
 use crate::mmp::OwdTrendDetector;
-use crate::proto::protocol::session::{MAX_WIRE_COORD_DEPTH, decode_coords, decode_optional_coords};
+use crate::proto::protocol::session::{
+    MAX_WIRE_COORD_DEPTH, decode_coords, decode_optional_coords,
+};
 use crate::protocol::{FilterAnnounce, TreeAnnounce};
 use crate::transport::tor::control::ControlAuth;
 use crate::tree::{CoordEntry, ParentDeclaration, TreeCoordinate, TreeError, TreeState};
@@ -213,9 +215,7 @@ fn nostr_advert_blocks_wss_ssrf_and_invalid_tor_endpoints() {
         ],
         stun_servers: None,
     };
-    assert!(
-        crate::discovery::nostr::NostrDiscovery::validate_overlay_advert(advert).is_err()
-    );
+    assert!(crate::discovery::nostr::NostrDiscovery::validate_overlay_advert(advert).is_err());
 }
 
 #[test]
@@ -256,8 +256,8 @@ fn remove_stale_unix_socket_refuses_to_unlink_regular_files() {
     let dir = tempfile::tempdir().unwrap();
     let victim = dir.path().join("important.txt");
     std::fs::write(&victim, b"do not delete").unwrap();
-    let err = crate::utils::sockperm::remove_stale_unix_socket(&victim, "control socket")
-        .unwrap_err();
+    let err =
+        crate::utils::sockperm::remove_stale_unix_socket(&victim, "control socket").unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
     assert!(victim.exists());
 }

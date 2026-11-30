@@ -157,7 +157,10 @@ struct DataplaneDirectFspFragmentHeader {
 }
 
 impl DataplaneDirectFspReassembler {
-    fn ingest_fragment(&mut self, mut packet: ReceivedPacket) -> DataplaneDirectFspReassemblyResult {
+    fn ingest_fragment(
+        &mut self,
+        mut packet: ReceivedPacket,
+    ) -> DataplaneDirectFspReassemblyResult {
         debug_assert!(dataplane_direct_fsp_transport_fragment_is_fragment(
             packet.data.as_slice()
         ));
@@ -324,16 +327,14 @@ impl DataplaneDirectFspReassembler {
 
 fn dataplane_direct_fsp_transport_fragment_is_fragment(data: &[u8]) -> bool {
     data.len() >= DIRECT_FSP_TRANSPORT_FRAGMENT_MAGIC.len()
-        && data[..DIRECT_FSP_TRANSPORT_FRAGMENT_MAGIC.len()]
-            == DIRECT_FSP_TRANSPORT_FRAGMENT_MAGIC
+        && data[..DIRECT_FSP_TRANSPORT_FRAGMENT_MAGIC.len()] == DIRECT_FSP_TRANSPORT_FRAGMENT_MAGIC
 }
 
 #[cfg(test)]
 fn parse_direct_fsp_transport_fragment_header(
     data: &[u8],
 ) -> Option<DataplaneDirectFspFragmentHeader> {
-    if !dataplane_direct_fsp_transport_fragment_is_fragment(data)
-    {
+    if !dataplane_direct_fsp_transport_fragment_is_fragment(data) {
         return None;
     }
     parse_direct_fsp_transport_fragment_header_after_magic(data)
@@ -357,9 +358,7 @@ fn parse_direct_fsp_transport_fragment_header_after_magic(
     })
 }
 
-fn valid_direct_fsp_transport_fragment_header(
-    header: DataplaneDirectFspFragmentHeader,
-) -> bool {
+fn valid_direct_fsp_transport_fragment_header(header: DataplaneDirectFspFragmentHeader) -> bool {
     header.total_len > 0
         && header.total_len <= DIRECT_FSP_TRANSPORT_MAX_REASSEMBLED_LEN
         && header.fragment_count > 1
@@ -447,6 +446,5 @@ fn dataplane_direct_fsp_transport_header(output: &PacketOutput) -> Option<FspWir
         return None;
     }
     let header = FspWireHeader::parse(output.payload()).ok()?;
-    (header.flags() & crate::node::session_wire::FSP_FLAG_DIRECT_TRANSPORT != 0)
-        .then_some(header)
+    (header.flags() & crate::node::session_wire::FSP_FLAG_DIRECT_TRANSPORT != 0).then_some(header)
 }

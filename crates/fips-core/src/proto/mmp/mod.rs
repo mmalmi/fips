@@ -648,10 +648,18 @@ mod tests {
             assert!(state.spin_bit.tx_bit());
             state.reset_for_rekey(now + Duration::from_secs(10));
             assert_eq!(state.spin_bit.is_initiator(), initiator);
-            assert!(!state.spin_bit.tx_bit(), "a new epoch must not carry the old spin bit");
-            let sample = state.spin_bit.rx_observe(!initiator, 1, now + Duration::from_secs(11));
+            assert!(
+                !state.spin_bit.tx_bit(),
+                "a new epoch must not carry the old spin bit"
+            );
+            let sample = state
+                .spin_bit
+                .rx_observe(!initiator, 1, now + Duration::from_secs(11));
             assert!(sample.is_none(), "an RTT sample cannot span key epochs");
-            assert!(state.spin_bit.tx_bit(), "new counters must advance the spin bit");
+            assert!(
+                state.spin_bit.tx_bit(),
+                "new counters must advance the spin bit"
+            );
         }
     }
 

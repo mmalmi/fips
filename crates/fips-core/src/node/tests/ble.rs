@@ -38,6 +38,9 @@ type StreamBank = Arc<StdMutex<HashMap<String, MockBleStream>>>;
 /// for test injection of connections and scan results.
 async fn make_test_node_ble(node_num: u8) -> TestNode {
     let mut node = make_node();
+    node.config.node.tree.announce_min_interval_ms = 15;
+    node.config.node.bloom.update_debounce_ms = 10;
+    node.bloom_state.set_update_debounce_ms(10);
     let transport_id = TransportId::new(1);
     let addr = ble_addr(node_num);
 
@@ -76,6 +79,9 @@ async fn make_test_node_ble(node_num: u8) -> TestNode {
 /// Create a BLE node whose scan results drive node-level auto-connect.
 async fn make_discovering_test_node_ble(node_num: u8) -> TestNode {
     let mut node = make_node();
+    node.config.node.tree.announce_min_interval_ms = 15;
+    node.config.node.bloom.update_debounce_ms = 10;
+    node.bloom_state.set_update_debounce_ms(10);
     let transport_id = TransportId::new(1);
     let addr = ble_addr(node_num);
     let config = BleConfig {

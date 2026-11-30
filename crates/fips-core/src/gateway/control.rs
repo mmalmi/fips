@@ -99,7 +99,9 @@ impl GatewayControlSocket {
                 }
             };
             let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                debug!("Gateway control socket at concurrent connection limit, dropping connection");
+                debug!(
+                    "Gateway control socket at concurrent connection limit, dropping connection"
+                );
                 continue;
             };
 

@@ -10,7 +10,7 @@ use crate::mmp::ReceiverReport;
 use crate::tree::{ParentDeclaration, TreeCoordinate};
 use spanning_tree::{
     TestNode, cleanup_nodes, drain_all_packets, generate_random_edges, initiate_handshake,
-    lock_large_network_test, make_test_node, run_tree_test, verify_tree_convergence,
+    lock_exclusive_network_test, make_test_node, run_tree_test, verify_tree_convergence,
 };
 use std::collections::HashSet;
 

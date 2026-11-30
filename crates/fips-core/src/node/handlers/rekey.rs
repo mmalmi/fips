@@ -547,18 +547,16 @@ impl Node {
 
         // Execute drain completion
         for node_addr in plan.drain {
-            let drained = self
+            if let Some(drained) = self
                 .peers
-                .complete_due_fmp_rekey_drain(&node_addr, FMP_DRAIN_WINDOW_SECS);
-            if let Some(drained) = drained {
+                .complete_due_fmp_rekey_drain(&node_addr, FMP_DRAIN_WINDOW_SECS)
+            {
                 trace!(
                     peer = %self.peer_display_name(&node_addr),
                     old_index = %drained.old_our_index,
                     "Drain complete, previous session erased"
                 );
-                // Drop the old session index through `deregister_session_
-                // index` rather than registry removal directly so stale
-                // receive indexes are retired consistently after drain.
+                // Retire the old receive index through deregister_session_index.
                 if let Some(transport_id) = drained.transport_id {
                     self.deregister_session_index((transport_id, drained.old_our_index.as_u32()));
                     let _ = self.index_allocator.free(drained.old_our_index);
@@ -578,18 +576,21 @@ impl Node {
         }
     }
 
-    /// Initiate an outbound rekey to a peer.
-    ///
-    /// Creates a new IK handshake as initiator, sends msg1 over the existing
-    /// link (same transport, same remote address), and stores the handshake
-    /// state on the ActivePeer. No new Link or PeerConnection is created.
+    /// Initiate an outbound IK rekey over the peer's existing link without creating a new connection.
     pub(in crate::node) async fn initiate_rekey(&mut self, node_addr: &NodeAddr) -> bool {
-        if self.peers.get(node_addr).is_some_and(|p| !self.application_admits_peer(p.identity()) || !self.peer_acl.acl().check(p.identity()).allowed()) { return false; }
+        if self.peers.get(node_addr).is_some_and(|p| {
+            !self.application_admits_peer(p.identity())
+                || !self.peer_acl.acl().check(p.identity()).allowed()
+        }) {
+            return false;
+        }
         let initiation = match self.peers.prepare_fmp_rekey_initiation(node_addr) {
             Ok(initiation) => initiation,
-            Err(FmpRekeyInitiationSkip::Peer) => return false,
-            Err(FmpRekeyInitiationSkip::Transport) => return false,
-            Err(FmpRekeyInitiationSkip::Address) => return false,
+            Err(
+                FmpRekeyInitiationSkip::Peer
+                | FmpRekeyInitiationSkip::Transport
+                | FmpRekeyInitiationSkip::Address,
+            ) => return false,
         };
 
         // A carrier refresh and an ActivePeer rekey must not advertise two

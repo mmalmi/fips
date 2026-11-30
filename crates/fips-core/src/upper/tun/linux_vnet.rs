@@ -140,7 +140,8 @@ fn configure_linux_vnet_fd(fd: RawFd, name: &str) -> io::Result<()> {
             name_bytes.len(),
         );
     }
-    ifr.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
+    ifr.ifr_ifru.ifru_flags =
+        (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_VNET_HDR) as libc::c_short;
 
     let rc = unsafe { libc::ioctl(fd, libc::TUNSETIFF as _, &mut ifr) };
     if rc < 0 {

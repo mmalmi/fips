@@ -149,7 +149,7 @@ async fn lan_discovery_stops_daemon_between_scan_windows() {
         !discovery.daemon_active.load(Ordering::Acquire),
         "the mDNS thread and multicast sockets must be absent between scans"
     );
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(discovery.browse_paused.load(Ordering::Acquire));
     assert!(!discovery.daemon_active.load(Ordering::Acquire));
 

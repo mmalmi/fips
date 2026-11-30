@@ -113,11 +113,7 @@ async fn gathered_test_peer(transport: &WebRtcTransport, name: &str) -> ManagedP
 async fn shared_resolver_bounds_waiters_and_cleans_up_cancellation() {
     let resolver = SharedMdnsResolver::new(true, 3).expect("shared mDNS resolver");
     let sdp = (0..9)
-        .map(|index| {
-            format!(
-                "a=candidate:{index} 1 UDP 1 browser-{index}.local 5000 typ host\r\n"
-            )
-        })
+        .map(|index| format!("a=candidate:{index} 1 UDP 1 browser-{index}.local 5000 typ host\r\n"))
         .collect::<String>();
     let task_resolver = resolver.clone();
     let task = tokio::spawn(async move { task_resolver.resolve_sdp(&sdp).await });
@@ -156,8 +152,7 @@ async fn disabled_resolver_strips_mdns_candidates_without_starting_an_owner() {
     assert_eq!(resolver.resolve_sdp(native_sdp).await.unwrap(), native_sdp);
     assert_eq!(resolver.snapshot().owner_count, 0);
 
-    let browser_sdp =
-        "v=0\r\na=candidate:1 1 UDP 1 browser-host.local 5000 typ host\r\na=candidate:2 1 UDP 1 198.51.100.2 5001 typ srflx\r\n";
+    let browser_sdp = "v=0\r\na=candidate:1 1 UDP 1 browser-host.local 5000 typ host\r\na=candidate:2 1 UDP 1 198.51.100.2 5001 typ srflx\r\n";
     let resolved = resolver.resolve_sdp(browser_sdp).await.unwrap();
     assert!(!resolved.contains("browser-host.local"));
     assert!(resolved.contains("198.51.100.2"));
@@ -283,7 +278,10 @@ async fn shared_resolver_plateau_is_constant_across_queries_and_peer_connections
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
     let warm_mdns = bound_mdns_socket_count();
-    assert!(warm_mdns > cold_mdns, "shared owner must open its fixed mDNS sockets");
+    assert!(
+        warm_mdns > cold_mdns,
+        "shared owner must open its fixed mDNS sockets"
+    );
     assert_eq!(transport.mdns_resolver.snapshot().owner_count, 1);
 
     let mut peers = Vec::new();
@@ -396,9 +394,7 @@ async fn accepted_webrtc_offer_cannot_be_replayed_before_expiry() {
         "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     );
 
-    assert!(
-        accept_webrtc_offer_once(&seen_sessions, &remote_addr, "session-a", 200, 100).await
-    );
+    assert!(accept_webrtc_offer_once(&seen_sessions, &remote_addr, "session-a", 200, 100).await);
     assert!(
         !accept_webrtc_offer_once(&seen_sessions, &remote_addr, "session-a", 200, 150).await,
         "a delayed copy of an accepted offer must not recreate its ICE peer"
@@ -503,8 +499,8 @@ async fn webrtc_queues_negotiation_for_fips_session_without_relay_client() {
     )
     .expect("WebRTC transport");
 
-    let remote_nostr = nostr::PublicKey::from_slice(&remote.pubkey().serialize())
-        .expect("remote Nostr pubkey");
+    let remote_nostr =
+        nostr::PublicKey::from_slice(&remote.pubkey().serialize()).expect("remote Nostr pubkey");
     let now = now_ms();
     let signal = WebRtcSignal {
         version: crate::transport::link_negotiation::LINK_NEGOTIATION_VERSION,
@@ -762,8 +758,7 @@ async fn invalid_answer_immediately_removes_and_closes_its_pending_session() {
         &NostrDiscoveryConfig::default(),
     )
     .expect("WebRTC transport");
-    let remote_key =
-        "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let remote_key = "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let addr = TransportAddr::from_string(remote_key);
     let pc = transport
         .physical

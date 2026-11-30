@@ -10,8 +10,8 @@ use crate::node::recent_requests::RecentRequest;
 use crate::protocol::{LookupRequest, LookupResponse};
 use crate::tree::TreeCoordinate;
 use spanning_tree::{
-    cleanup_nodes, generate_random_edges, lock_large_network_test, process_available_packets,
-    run_tree_test, verify_tree_convergence,
+    cleanup_nodes, lock_large_network_test, process_available_packets, run_tree_test,
+    verify_tree_convergence,
 };
 
 mod admission_churn;

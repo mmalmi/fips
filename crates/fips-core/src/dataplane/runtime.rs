@@ -53,7 +53,9 @@ fn try_defer_raw_ingress(
     now_ms: u64,
 ) -> bool {
     if queue.len() >= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_PACKETS {
-        queue.retain(|(_, ts)| now_ms.saturating_sub(*ts) <= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS);
+        queue.retain(|(_, ts)| {
+            now_ms.saturating_sub(*ts) <= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS
+        });
         if queue.len() >= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_PACKETS {
             return false;
         }
@@ -223,10 +225,7 @@ impl DataplaneTurnDriver {
         self.mover.owner_fsp_next_hop(owner)
     }
 
-    pub(crate) fn owner_fsp_activity(
-        &self,
-        owner: OwnerId,
-    ) -> Option<DataplaneFspOwnerActivity> {
+    pub(crate) fn owner_fsp_activity(&self, owner: OwnerId) -> Option<DataplaneFspOwnerActivity> {
         self.mover.owner_fsp_activity(owner)
     }
 
@@ -252,24 +251,15 @@ impl DataplaneTurnDriver {
         self.mover.clear_owner_fmp_pending_receive_epoch(owner)
     }
 
-    pub(crate) fn owner_fsp_mmp_snapshot(
-        &self,
-        owner: OwnerId,
-    ) -> Option<DataplaneFspMmpSnapshot> {
+    pub(crate) fn owner_fsp_mmp_snapshot(&self, owner: OwnerId) -> Option<DataplaneFspMmpSnapshot> {
         self.mover.owner_fsp_mmp_snapshot(owner)
     }
 
-    pub(crate) fn owner_fsp_send_context(
-        &self,
-        owner: OwnerId,
-    ) -> Option<DataplaneFspSendContext> {
+    pub(crate) fn owner_fsp_send_context(&self, owner: OwnerId) -> Option<DataplaneFspSendContext> {
         self.mover.owner_fsp_send_context(owner)
     }
 
-    pub(crate) fn owner_fmp_send_context(
-        &self,
-        owner: OwnerId,
-    ) -> Option<DataplaneFmpSendContext> {
+    pub(crate) fn owner_fmp_send_context(&self, owner: OwnerId) -> Option<DataplaneFmpSendContext> {
         self.mover.owner_fmp_send_context(owner)
     }
 
@@ -498,9 +488,8 @@ impl DataplaneTurnDriver {
         completion_limit: usize,
         compact_endpoint_data: bool,
     ) -> DataplaneRuntimeSummary {
-        let _completion_timer = crate::perf_profile::Timer::start(
-            crate::perf_profile::Stage::DataplaneCompletionDrain,
-        );
+        let _completion_timer =
+            crate::perf_profile::Timer::start(crate::perf_profile::Stage::DataplaneCompletionDrain);
         let completion_limit = self.completion_drain_limit(completion_limit);
         let retired = self.retire_ready_aead_outputs(completion_limit, compact_endpoint_data);
         summary.completions = summary.completions.saturating_add(retired);
@@ -581,8 +570,8 @@ impl DataplaneTurnDriver {
             completion_report = Some(report);
             admission_summary = DataplaneRuntimeSummary::default();
         }
-        let admission = self.admit_live_node_route_table_turn_with_firsts(
-            DataplaneLiveAdmissionRequest {
+        let admission =
+            self.admit_live_node_route_table_turn_with_firsts(DataplaneLiveAdmissionRequest {
                 summary: admission_summary,
                 fast_ingress,
                 raw_ingress,
@@ -594,34 +583,13 @@ impl DataplaneTurnDriver {
                 tun_limit,
                 outbound_firsts,
                 deferred_raw_ingress,
-            },
-        );
+            });
         if let Some(mut completion_report) = completion_report {
             if !admission.has_activity() {
                 return completion_report;
             }
             let report = self
-                .finish_live_node_turn_after_admission(
-                    DataplaneLiveFinishRequest {
-                        admission,
-                        routes,
-                        endpoint_tx,
-                        transports,
-                        crypto_limit: remaining_crypto_limit,
-                        collect_transport_sent_receipts,
-                        crypto_worker,
-                        transport_send_batch_packets,
-                        deferred_raw_ingress,
-                        deferred_endpoint_data_batches,
-                        deferred_tun_packets,
-                    },
-                )
-                .await;
-            completion_report.absorb(report);
-            completion_report
-        } else {
-            self.finish_live_node_turn_after_admission(
-                DataplaneLiveFinishRequest {
+                .finish_live_node_turn_after_admission(DataplaneLiveFinishRequest {
                     admission,
                     routes,
                     endpoint_tx,
@@ -633,8 +601,24 @@ impl DataplaneTurnDriver {
                     deferred_raw_ingress,
                     deferred_endpoint_data_batches,
                     deferred_tun_packets,
-                },
-            )
+                })
+                .await;
+            completion_report.absorb(report);
+            completion_report
+        } else {
+            self.finish_live_node_turn_after_admission(DataplaneLiveFinishRequest {
+                admission,
+                routes,
+                endpoint_tx,
+                transports,
+                crypto_limit: remaining_crypto_limit,
+                collect_transport_sent_receipts,
+                crypto_worker,
+                transport_send_batch_packets,
+                deferred_raw_ingress,
+                deferred_endpoint_data_batches,
+                deferred_tun_packets,
+            })
             .await
         }
     }

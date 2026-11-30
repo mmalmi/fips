@@ -60,11 +60,7 @@ async fn transport_drop_breaks_callback_cycles_and_completes_physical_cleanup() 
         weak_pool.upgrade().is_none(),
         "callback maps must not form an ownership cycle"
     );
-    assert!(
-        resources
-            .wait_for_quiescence(Duration::from_secs(3))
-            .await
-    );
+    assert!(resources.wait_for_quiescence(Duration::from_secs(3)).await);
     let snapshot = resources.snapshot();
     assert_eq!(snapshot.created_total, snapshot.closed_total);
     assert_eq!(snapshot.abandoned, 0);
@@ -116,11 +112,7 @@ async fn pending_timeout_does_not_retain_transport_after_drop() {
         weak_pending.upgrade().is_none(),
         "detached timeout must not retain the pending map"
     );
-    assert!(
-        resources
-            .wait_for_quiescence(Duration::from_secs(3))
-            .await
-    );
+    assert!(resources.wait_for_quiescence(Duration::from_secs(3)).await);
     let snapshot = resources.snapshot();
     assert_eq!(snapshot.created_total, snapshot.closed_total);
     assert_eq!(snapshot.abandoned, 0);
@@ -227,11 +219,7 @@ async fn direct_drop_aborts_live_signal_and_dial_owners() {
     .await
     .expect("direct Drop releases non-cleanup runtime owners");
     drop(retained_signal_tx);
-    assert!(
-        resources
-            .wait_for_quiescence(Duration::from_secs(3))
-            .await
-    );
+    assert!(resources.wait_for_quiescence(Duration::from_secs(3)).await);
     let snapshot = resources.snapshot();
     assert_eq!(snapshot.created_total, snapshot.closed_total);
     assert_eq!(snapshot.abandoned, 0);
@@ -324,8 +312,7 @@ async fn pooled_handoff_transport(
 
 #[tokio::test]
 async fn close_cannot_miss_the_atomic_pending_to_pool_handoff() {
-    let (transport, addr, pc, data_channel) =
-        pending_handoff_transport(97, "close-handoff").await;
+    let (transport, addr, pc, data_channel) = pending_handoff_transport(97, "close-handoff").await;
     let pending_guard = transport.pending.lock().await;
     let promote = {
         let physical = transport.physical.clone();
@@ -339,15 +326,8 @@ async fn close_cannot_miss_the_atomic_pending_to_pool_handoff() {
             data_channel: Arc::clone(&data_channel),
         };
         tokio::spawn(async move {
-            promote_pending_webrtc_session(
-                &physical,
-                &pool,
-                &pending,
-                &failed,
-                &addr,
-                candidate,
-            )
-            .await
+            promote_pending_webrtc_session(&physical, &pool, &pending, &failed, &addr, candidate)
+                .await
         })
     };
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -398,8 +378,7 @@ async fn close_cannot_miss_the_atomic_pending_to_pool_handoff() {
 
 #[tokio::test]
 async fn stop_during_pending_to_pool_handoff_cannot_resurrect_a_session() {
-    let (transport, addr, pc, data_channel) =
-        pending_handoff_transport(98, "stop-handoff").await;
+    let (transport, addr, pc, data_channel) = pending_handoff_transport(98, "stop-handoff").await;
     let pending_guard = transport.pending.lock().await;
     let promote = {
         let physical = transport.physical.clone();
@@ -413,15 +392,8 @@ async fn stop_during_pending_to_pool_handoff_cannot_resurrect_a_session() {
             data_channel: Arc::clone(&data_channel),
         };
         tokio::spawn(async move {
-            promote_pending_webrtc_session(
-                &physical,
-                &pool,
-                &pending,
-                &failed,
-                &addr,
-                candidate,
-            )
-            .await
+            promote_pending_webrtc_session(&physical, &pool, &pending, &failed, &addr, candidate)
+                .await
         })
     };
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -491,9 +463,7 @@ async fn ready_send_is_linearized_with_pooled_session_cleanup() {
                     operation_entered_tx
                         .send(())
                         .expect("report ready operation entry");
-                    release_operation_rx
-                        .await
-                        .expect("release ready operation");
+                    release_operation_rx.await.expect("release ready operation");
                 },
             )
             .await
@@ -514,17 +484,8 @@ async fn ready_send_is_linearized_with_pooled_session_cleanup() {
         let addr = addr.clone();
         let pc = Arc::clone(&pc);
         tokio::spawn(async move {
-            cleanup_started_tx
-                .send(())
-                .expect("report cleanup attempt");
-            cleanup_terminal_webrtc_session(
-                &owners,
-                &addr,
-                "ready-linearization",
-                None,
-                pc,
-            )
-            .await
+            cleanup_started_tx.send(()).expect("report cleanup attempt");
+            cleanup_terminal_webrtc_session(&owners, &addr, "ready-linearization", None, pc).await
         })
     };
     cleanup_started_rx.await.expect("cleanup reaches pool lock");
@@ -622,10 +583,7 @@ async fn cleanup_linearized_first_suppresses_ready_send() {
     drop(pending_guard);
 
     assert!(cleanup.await.expect("cleanup task"));
-    assert_eq!(
-        ready_operation.await.expect("ready operation task"),
-        None
-    );
+    assert_eq!(ready_operation.await.expect("ready operation task"), None);
     assert!(
         !ready_sent.load(std::sync::atomic::Ordering::SeqCst),
         "cleanup that owns the pool epoch must suppress READY"
@@ -696,9 +654,7 @@ async fn received_ready_marker_and_cleanup_share_one_owner_epoch() {
         let addr = addr.clone();
         let expected_owner = WebRtcSessionOwner::new("received-ready-cleanup", &pc);
         tokio::spawn(async move {
-            cleanup_started_tx
-                .send(())
-                .expect("report cleanup attempt");
+            cleanup_started_tx.send(()).expect("report cleanup attempt");
             cleanup_webrtc_session(
                 &owners,
                 &addr,
@@ -900,7 +856,7 @@ async fn detached_cleanup_cannot_remove_same_id_successor() {
         .close_connection_detached_task(&addr)
         .expect("capture old physical generation")
         .await
-    .expect("detached cleanup task");
+        .expect("detached cleanup task");
 
     let pool = transport.pool.lock().await;
     let successor = pool

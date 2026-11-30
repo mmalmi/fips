@@ -8,7 +8,7 @@ fn test_session_100_nodes() {
 
 #[cfg(feature = "sim-transport")]
 async fn session_100_nodes() {
-    let _guard = lock_large_network_test().await;
+    let _guard = lock_exclusive_network_test().await;
 
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
@@ -166,7 +166,10 @@ async fn session_100_nodes() {
             .collect::<Vec<_>>();
 
         for _ in 0..ATTEMPTS {
-            let attempted_hop = nodes[source].node.dataplane.fsp_owner_next_hop(&destination);
+            let attempted_hop = nodes[source]
+                .node
+                .dataplane
+                .fsp_owner_next_hop(&destination);
             send_tun_packet_via_dataplane(nodes, source, packet.to_vec()).await;
             let deadline = tokio::time::Instant::now() + timeout;
             loop {
@@ -177,14 +180,21 @@ async fn session_100_nodes() {
                 let Some(delivered) = try_recv_tun_packet_while_draining(
                     nodes,
                     receiver,
-                    deadline.saturating_duration_since(now).min(Duration::from_millis(100)),
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(100)),
                 )
                 .await
                 else {
                     // A datagram needs an upper-layer retry after a path error.
                     // Retry promptly once routing repairs the carrier, keeping
                     // the same bounded attempt count and stall deadline.
-                    if nodes[source].node.dataplane.fsp_owner_next_hop(&destination) != attempted_hop {
+                    if nodes[source]
+                        .node
+                        .dataplane
+                        .fsp_owner_next_hop(&destination)
+                        != attempted_hop
+                    {
                         break;
                     }
                     continue;
@@ -219,8 +229,13 @@ async fn session_100_nodes() {
         panic!(
             "{context}: payload was not delivered after {ATTEMPTS} attempts; {}; quality={:?}; cached={:?}",
             session_wait_snapshot(nodes, source, &destination),
-            nodes[source].node.endpoint_source_route_quality(destination, 2_000),
-            nodes[source].node.dataplane.fsp_owner_next_hop(&destination)
+            nodes[source]
+                .node
+                .endpoint_source_route_quality(destination, 2_000),
+            nodes[source]
+                .node
+                .dataplane
+                .fsp_owner_next_hop(&destination)
         );
     }
 

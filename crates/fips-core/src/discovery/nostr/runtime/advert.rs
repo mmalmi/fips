@@ -636,9 +636,9 @@ impl NostrDiscovery {
         if advert.endpoints.len() > MAX_ADVERT_ENDPOINTS {
             advert.endpoints.truncate(MAX_ADVERT_ENDPOINTS);
         }
-        advert
-            .endpoints
-            .retain(|ep| ep.addr.len() <= MAX_ADVERT_ADDR_LEN && endpoint_advert_is_publicly_usable(ep));
+        advert.endpoints.retain(|ep| {
+            ep.addr.len() <= MAX_ADVERT_ADDR_LEN && endpoint_advert_is_publicly_usable(ep)
+        });
         if advert.endpoints.is_empty() {
             return Err(BootstrapError::InvalidAdvert(
                 "missing publicly routable endpoints".to_string(),

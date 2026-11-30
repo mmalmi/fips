@@ -336,7 +336,6 @@ fn test_same_root_hint_cannot_replace_verified_coords() {
 
 mod coordinate_records;
 
-
 // ============================================================================
 // Integration Tests
 // ============================================================================

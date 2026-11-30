@@ -59,7 +59,8 @@ fn small_idle_wire_packet_keeps_bulk_lane_without_waking_crypto_worker() {
                 DataplaneLiveNodeTurn {
                     drops,
                     ..Default::default()
-                }.has_node_control_ingress(),
+                }
+                .has_node_control_ingress(),
                 "crypto failures still need node recovery"
             );
         } else {

@@ -167,12 +167,19 @@ fn run(strict: bool, modern: bool) {
             }));
             if !modern {
                 assert!(
-                    observed.iter().filter(|body| body.as_slice() == [0x53]).count() <= 3,
+                    observed
+                        .iter()
+                        .filter(|body| body.as_slice() == [0x53])
+                        .count()
+                        <= 3,
                     "legacy capability solicitation must stop after three attempts"
                 );
-                let first_probe = observed.iter().find(|body| {
-                    body[0] == LinkMessageType::Extension.to_byte() || body.as_slice() == [0x53]
-                }).unwrap();
+                let first_probe = observed
+                    .iter()
+                    .find(|body| {
+                        body[0] == LinkMessageType::Extension.to_byte() || body.as_slice() == [0x53]
+                    })
+                    .unwrap();
                 assert_eq!(first_probe[0], LinkMessageType::Extension.to_byte());
             }
             if strict {

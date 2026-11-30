@@ -88,9 +88,9 @@ impl Node {
     }
 
     fn legacy_link_extensions_enabled(&self, from: &NodeAddr) -> bool {
-        self.peers.get(from).is_some_and(|peer| {
-            peer.client_only_supported && !peer.namespaced_link_extensions
-        })
+        self.peers
+            .get(from)
+            .is_some_and(|peer| peer.client_only_supported && !peer.namespaced_link_extensions)
     }
 
     async fn handle_link_extension(&mut self, from: &NodeAddr, payload: &[u8]) {
@@ -98,22 +98,29 @@ impl Node {
             return;
         };
         match message {
-            LinkExtension::ClientSupport { response, capabilities } => {
+            LinkExtension::ClientSupport {
+                response,
+                capabilities,
+            } => {
                 if capabilities & LINK_EXTENSION_CLIENT_SUPPORT != 0 {
                     self.handle_client_support(from, true, response).await;
                 }
             }
-            message if self.peers.get(from).is_some_and(|peer| {
-                peer.client_only_supported && peer.namespaced_link_extensions
-            }) => match message {
-                LinkExtension::ClientOnly(sequence) => {
-                    self.handle_client_only(from, &sequence.to_le_bytes());
+            message
+                if self.peers.get(from).is_some_and(|peer| {
+                    peer.client_only_supported && peer.namespaced_link_extensions
+                }) =>
+            {
+                match message {
+                    LinkExtension::ClientOnly(sequence) => {
+                        self.handle_client_only(from, &sequence.to_le_bytes());
+                    }
+                    LinkExtension::LocalUdpListeners(body) => {
+                        self.handle_local_udp_listeners(from, body);
+                    }
+                    _ => {}
                 }
-                LinkExtension::LocalUdpListeners(body) => {
-                    self.handle_local_udp_listeners(from, body);
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
@@ -145,15 +152,21 @@ impl Node {
         response: bool,
     ) -> Result<(), crate::node::NodeError> {
         if self.legacy_link_extensions_enabled(to) {
-            return self.send_dataplane_fmp_link_plaintext(
-                to, &[LinkMessageType::ClientSupport.to_byte()], false,
-            ).await;
+            return self
+                .send_dataplane_fmp_link_plaintext(
+                    to,
+                    &[LinkMessageType::ClientSupport.to_byte()],
+                    false,
+                )
+                .await;
         }
         let message = LinkExtension::ClientSupport {
             response,
             capabilities: LINK_EXTENSION_CLIENT_SUPPORT,
-        }.encode();
-        self.send_dataplane_fmp_link_plaintext(to, &message, false).await?;
+        }
+        .encode();
+        self.send_dataplane_fmp_link_plaintext(to, &message, false)
+            .await?;
         if !response {
             let legacy_probe = self.peers.get_mut(to).is_some_and(|peer| {
                 let previous = peer.client_support_probes;
@@ -166,8 +179,11 @@ impl Node {
                 // Solicit it only after an unanswered namespaced probe, at most
                 // three times per peer epoch, at the existing role cadence.
                 self.send_dataplane_fmp_link_plaintext(
-                    to, &[LinkMessageType::ClientSupport.to_byte()], false,
-                ).await?;
+                    to,
+                    &[LinkMessageType::ClientSupport.to_byte()],
+                    false,
+                )
+                .await?;
             }
         }
         Ok(())

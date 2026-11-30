@@ -32,9 +32,7 @@ impl DataplaneOwnerShard {
         let orphaned = self
             .owners
             .insert(owner, OwnerState::new(owner, config))
-            .map_or_else(Vec::new, |mut previous| {
-                previous.take_pending_retirements()
-            });
+            .map_or_else(Vec::new, |mut previous| previous.take_pending_retirements());
         self.admission.wake_owner(owner);
         self.outbound_admission.wake_owner(owner);
         orphaned
@@ -42,9 +40,10 @@ impl DataplaneOwnerShard {
 
     fn unregister_owner(&mut self, owner: OwnerId) -> Option<Vec<OwnerRetireSlot>> {
         self.retire_owners.retain(|queued| *queued != owner);
-        let orphaned = self.owners.remove(&owner).map(|mut owner| {
-            owner.take_pending_retirements()
-        });
+        let orphaned = self
+            .owners
+            .remove(&owner)
+            .map(|mut owner| owner.take_pending_retirements());
         if orphaned.is_some() {
             self.admission.wake_owner(owner);
             self.outbound_admission.wake_owner(owner);
@@ -65,9 +64,7 @@ impl DataplaneOwnerShard {
     }
 
     fn owner_active_path(&self, owner: OwnerId) -> Option<TransportPath> {
-        self.owners
-            .get(&owner)
-            .and_then(OwnerState::active_path)
+        self.owners.get(&owner).and_then(OwnerState::active_path)
     }
 
     fn owner_fsp_next_hop(&self, owner: OwnerId) -> Option<NodeAddr> {
@@ -88,20 +85,12 @@ impl DataplaneOwnerShard {
         self.owner(owner).and_then(OwnerState::fsp_activity)
     }
 
-    fn owner_has_fsp_pending_receive_epoch(
-        &self,
-        owner: OwnerId,
-        received_k_bit: bool,
-    ) -> bool {
+    fn owner_has_fsp_pending_receive_epoch(&self, owner: OwnerId, received_k_bit: bool) -> bool {
         self.owner(owner)
             .is_some_and(|owner| owner.has_fsp_pending_receive_epoch(received_k_bit))
     }
 
-    fn owner_has_fmp_pending_receive_epoch(
-        &self,
-        owner: OwnerId,
-        received_k_bit: bool,
-    ) -> bool {
+    fn owner_has_fmp_pending_receive_epoch(&self, owner: OwnerId, received_k_bit: bool) -> bool {
         self.owner(owner)
             .is_some_and(|owner| owner.has_fmp_pending_receive_epoch(received_k_bit))
     }
@@ -230,11 +219,7 @@ impl DataplaneOwnerShard {
             .min()
     }
 
-    fn submit_socket_packet_with_seq(
-        &mut self,
-        packet: SocketPacket,
-        ingress_seq: u64,
-    ) -> bool {
+    fn submit_socket_packet_with_seq(&mut self, packet: SocketPacket, ingress_seq: u64) -> bool {
         self.admission.admit_with_seq(packet, ingress_seq)
     }
 
@@ -276,11 +261,10 @@ impl DataplaneOwnerShard {
         let mut prepared_epoch = None;
         while dispatched < limit && attempts_remaining > 0 {
             let run_limit = limit.saturating_sub(dispatched);
-            let Some(cursor) = self.admission.pop_next_run_into(
-                lane,
-                run_limit,
-                &mut self.admission_run,
-            ) else {
+            let Some(cursor) =
+                self.admission
+                    .pop_next_run_into(lane, run_limit, &mut self.admission_run)
+            else {
                 if lane != Lane::Priority && limit > 0 {
                     crate::perf_profile::record_event(
                         crate::perf_profile::Event::DataplaneDispatchNoIngress,
@@ -345,7 +329,9 @@ impl DataplaneOwnerShard {
                             match owner.open_key(receive_epoch) {
                                 Some(open_key) => {
                                     prepared_run = Some(PreparedCryptoRun::open(
-                                        work, open_key, self.admission_run.len() + 1,
+                                        work,
+                                        open_key,
+                                        self.admission_run.len() + 1,
                                     ));
                                     prepared_epoch = Some(receive_epoch);
                                 }
@@ -427,8 +413,7 @@ impl DataplaneOwnerShard {
                 lane,
                 run_limit,
                 &mut self.outbound_admission_run,
-            )
-            else {
+            ) else {
                 break;
             };
             attempts_remaining =
@@ -497,7 +482,9 @@ impl DataplaneOwnerShard {
                             match owner.seal_key(work.reservation.send_epoch) {
                                 Some(seal_key) => {
                                     prepared_run = Some(PreparedCryptoRun::seal(
-                                        work, seal_key, self.outbound_admission_run.len() + 1,
+                                        work,
+                                        seal_key,
+                                        self.outbound_admission_run.len() + 1,
                                     ));
                                 }
                                 None => ready_slots.push(CryptoReadySlot::completed(
@@ -581,8 +568,7 @@ impl DataplaneOwnerShard {
         drops: &mut Vec<PacketDrop>,
         compact_endpoint_data: bool,
     ) -> usize {
-        let _timer =
-            crate::perf_profile::Timer::start(crate::perf_profile::Stage::DataplaneRetire);
+        let _timer = crate::perf_profile::Timer::start(crate::perf_profile::Stage::DataplaneRetire);
         let owners_to_scan = self.retire_owners.len();
         let mut retired_count = 0usize;
         for remaining_owners in (1..=owners_to_scan).rev() {
@@ -599,12 +585,8 @@ impl DataplaneOwnerShard {
                 .saturating_sub(retired_count)
                 .div_ceil(remaining_owners);
             let before_in_flight = owner.in_flight;
-            let got = owner.retire_ready_slots_into(
-                owner_limit,
-                retired,
-                drops,
-                compact_endpoint_data,
-            );
+            let got =
+                owner.retire_ready_slots_into(owner_limit, retired, drops, compact_endpoint_data);
             retired_count = retired_count.saturating_add(got);
             if owner.in_flight < before_in_flight {
                 self.admission.wake_owner(owner_id);
@@ -645,5 +627,4 @@ impl DataplaneOwnerShard {
         self.owner_mut(owner)
             .and_then(OwnerState::record_fsp_decrypt_failure)
     }
-
 }

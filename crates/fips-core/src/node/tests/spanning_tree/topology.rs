@@ -199,10 +199,15 @@ pub(in crate::node::tests) async fn run_tree_test(
     edges: &[(usize, usize)],
     verbose: bool,
 ) -> Vec<TestNode> {
-    // Create nodes
+    // Create nodes with fast synthetic convergence intervals so multi-hop
+    // trees and bloom filters settle in tens of milliseconds instead of seconds.
     let mut nodes = Vec::new();
     for _ in 0..num_nodes {
-        nodes.push(make_test_node().await);
+        let mut tn = make_test_node().await;
+        tn.node.config.node.tree.announce_min_interval_ms = 15;
+        tn.node.config.node.bloom.update_debounce_ms = 10;
+        tn.node.bloom_state.set_update_debounce_ms(10);
+        nodes.push(tn);
     }
 
     if verbose {
@@ -314,7 +319,11 @@ pub(in crate::node::tests) async fn run_tree_test_with_mtus(
 ) -> Vec<TestNode> {
     let mut nodes = Vec::new();
     for &mtu in mtus {
-        nodes.push(make_test_node_with_mtu(mtu).await);
+        let mut tn = make_test_node_with_mtu(mtu).await;
+        tn.node.config.node.tree.announce_min_interval_ms = 15;
+        tn.node.config.node.bloom.update_debounce_ms = 10;
+        tn.node.bloom_state.set_update_debounce_ms(10);
+        nodes.push(tn);
     }
 
     let mut initial_total = 0;

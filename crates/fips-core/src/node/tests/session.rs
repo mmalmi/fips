@@ -4,6 +4,8 @@ use super::*;
 use crate::config::RoutingMode;
 use crate::node::session::EndToEndState;
 use crate::node::session_wire::FSP_COMMON_PREFIX_SIZE;
+#[cfg(feature = "sim-transport")]
+use crate::node::tests::spanning_tree::lock_exclusive_network_test;
 use crate::node::tests::spanning_tree::{
     TestNode, cleanup_nodes, lock_large_network_test, poll_available_packets,
     process_available_packets, run_tree_test, run_tree_test_with_mtus, verify_tree_convergence,
@@ -67,7 +69,7 @@ mod webrtc_upgrade;
 async fn drain_to_quiescence(nodes: &mut [TestNode]) {
     let mut idle_rounds = 0;
     for _ in 0..40 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
         let count = process_available_packets(nodes).await;
         if count == 0 {
             idle_rounds += 1;

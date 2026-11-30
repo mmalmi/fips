@@ -399,11 +399,8 @@ fn install_linux_firewall(
     }
 
     let table_name = config.linux_table_name();
-    let rules = render_nft_host_firewall_rules(
-        table_name,
-        config.interface(),
-        config.inbound_tcp_ports(),
-    );
+    let rules =
+        render_nft_host_firewall_rules(table_name, config.interface(), config.inbound_tcp_ports());
     // Atomically replace any prior managed table inside one nft transaction
     // so there is no fail-open window if an existing table was present.
     let atomic_script = format!("table inet {table_name}\ndelete table inet {table_name}\n{rules}");

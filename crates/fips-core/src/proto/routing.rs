@@ -88,7 +88,8 @@ impl LearnedRouteTable {
         }
 
         let expires_at_ms = now_ms.saturating_add(ttl_secs.saturating_mul(1_000));
-        if !self.routes.contains_key(&destination) && self.routes.len() >= MAX_LEARNED_DESTINATIONS {
+        if !self.routes.contains_key(&destination) && self.routes.len() >= MAX_LEARNED_DESTINATIONS
+        {
             self.evict_oldest_route_destination(now_ms);
         }
         let routes = self.routes.entry(destination).or_default();
@@ -134,7 +135,8 @@ impl LearnedRouteTable {
             return;
         }
         let expires_at_ms = now_ms.saturating_add(ttl_secs.saturating_mul(1_000));
-        if !self.routes.contains_key(&destination) && self.routes.len() >= MAX_LEARNED_DESTINATIONS {
+        if !self.routes.contains_key(&destination) && self.routes.len() >= MAX_LEARNED_DESTINATIONS
+        {
             self.evict_oldest_route_destination(now_ms);
         }
         let routes = self.routes.entry(destination).or_default();

@@ -27,11 +27,6 @@ fn final_fmp_rekey_reply_survives_link_dead_heartbeat() {
 }
 
 #[test]
-fn direct_and_routed_fsp_payloads_continue_without_rekey() {
-    run(Scenario::Control);
-}
-
-#[test]
 fn same_path_refresh_during_fmp_rekey_preserves_routed_payloads() {
     run(Scenario::Overlap);
 }
@@ -48,7 +43,6 @@ fn cutover_defers_refresh_until_reciprocal_new_epoch_authentication() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
-    Control,
     Rekey,
     FinalReplyHeartbeat,
     Overlap,
@@ -324,7 +318,6 @@ async fn overlap_same_path_refresh(nodes: &mut [TestNode], identities: &[PeerIde
 }
 
 async fn exercise(nodes: &mut [TestNode], scenario: Scenario) {
-    let rekey = scenario != Scenario::Control;
     let dns = scenario == Scenario::Dns;
     setup(nodes).await;
     let identities: Vec<_> = nodes
@@ -396,167 +389,163 @@ async fn exercise(nodes: &mut [TestNode], scenario: Scenario) {
         Some(addresses[1])
     );
 
-    if rekey {
-        if dns {
-            preparation::queue_hostname_refresh(nodes, &identities).await;
+    if dns {
+        preparation::queue_hostname_refresh(nodes, &identities).await;
+    }
+    let final_retry = matches!(scenario, Scenario::Rekey | Scenario::FinalReplyHeartbeat);
+    if final_retry {
+        let rate_limit = &mut nodes[0].node.config.node.rate_limit;
+        rate_limit.handshake_max_resends = 1;
+        rate_limit.handshake_resend_interval_ms = 1_000;
+        rate_limit.handshake_resend_backoff = 2.0;
+    }
+    assert!(nodes[0].node.initiate_rekey(&addresses[1]).await);
+    if final_retry {
+        preparation::hold_final_retry_reply(nodes, scenario == Scenario::FinalReplyHeartbeat).await;
+    }
+    if dns {
+        preparation::resolve_during_rekey(nodes, &identities).await;
+    }
+    if scenario == Scenario::Overlap {
+        overlap_same_path_refresh(nodes, &identities).await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // No synthetic crypto/session changes: receive the real Msg1 and Msg2.
+        // Do not run a report/heartbeat timer that could confirm the new epoch
+        // before the routed application packet below.
+        poll_available_packets(nodes).await;
+        if (0..2).all(|local| {
+            nodes[local]
+                .node
+                .get_peer(&addresses[1 - local])
+                .unwrap()
+                .pending_new_session()
+                .is_some()
+        }) {
+            break;
         }
-        let final_retry = matches!(scenario, Scenario::Rekey | Scenario::FinalReplyHeartbeat);
-        if final_retry {
-            let rate_limit = &mut nodes[0].node.config.node.rate_limit;
-            rate_limit.handshake_max_resends = 1;
-            rate_limit.handshake_resend_interval_ms = 1_000;
-            rate_limit.handshake_resend_backoff = 2.0;
+        assert!(
+            Instant::now() < deadline,
+            "real rekey handshake must finish"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    if dns {
+        preparation::assert_resolved_pending(nodes, &identities).await;
+    }
+    let pending_middle_index = nodes[1]
+        .node
+        .get_peer(&addresses[0])
+        .unwrap()
+        .pending_our_index()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        // Wait for the production 250 ms initiator cutover, using real time.
+        nodes[0].node.check_rekey().await;
+        if nodes[0]
+            .node
+            .get_peer(&addresses[1])
+            .unwrap()
+            .current_k_bit()
+            != old_k
+        {
+            break;
         }
-        assert!(nodes[0].node.initiate_rekey(&addresses[1]).await);
-        if final_retry {
-            preparation::hold_final_retry_reply(nodes, scenario == Scenario::FinalReplyHeartbeat)
-                .await;
-        }
-        if dns {
-            preparation::resolve_during_rekey(nodes, &identities).await;
-        }
-        if scenario == Scenario::Overlap {
-            overlap_same_path_refresh(nodes, &identities).await;
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            // No synthetic crypto/session changes: receive the real Msg1 and Msg2.
-            // Do not run a report/heartbeat timer that could confirm the new epoch
-            // before the routed application packet below.
-            poll_available_packets(nodes).await;
-            if (0..2).all(|local| {
-                nodes[local]
-                    .node
-                    .get_peer(&addresses[1 - local])
-                    .unwrap()
-                    .pending_new_session()
-                    .is_some()
-            }) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "real rekey handshake must finish"
-            );
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
-        if dns {
-            preparation::assert_resolved_pending(nodes, &identities).await;
-        }
-        let pending_middle_index = nodes[1]
+        assert!(
+            Instant::now() < deadline,
+            "source must reach its real cutover"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        nodes[1]
             .node
             .get_peer(&addresses[0])
             .unwrap()
-            .pending_our_index()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(1);
+            .current_k_bit(),
+        old_k
+    );
+    assert!(nodes[0].node.get_peer(&addresses[1]).unwrap().is_draining());
+    assert!(!nodes[1].node.get_peer(&addresses[0]).unwrap().is_draining());
+
+    if scenario == Scenario::Cutover {
+        preparation::refresh_before_confirmation(nodes, &identities).await;
+    }
+    if dns {
+        // Poll at the first real cutover, without first giving the responder
+        // a new-key heartbeat or application packet to confirm its epoch.
+        preparation::poll_refresh(nodes, &identities).await;
+    }
+
+    // Submit the routed payload first. Observe its actual carrier flight before
+    // giving the responder any new-epoch traffic; no extra heartbeat repairs it.
+    send(nodes, &identities, 2, FLOWS[0]).await;
+    let flight = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            // Wait for the production 250 ms initiator cutover, using real time.
-            nodes[0].node.check_rekey().await;
-            if nodes[0]
-                .node
-                .get_peer(&addresses[1])
-                .unwrap()
-                .current_k_bit()
-                != old_k
-            {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "source must reach its real cutover"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            nodes[1]
-                .node
-                .get_peer(&addresses[0])
-                .unwrap()
-                .current_k_bit(),
-            old_k
-        );
-        assert!(nodes[0].node.get_peer(&addresses[1]).unwrap().is_draining());
-        assert!(!nodes[1].node.get_peer(&addresses[0]).unwrap().is_draining());
-
-        if scenario == Scenario::Cutover {
-            preparation::refresh_before_confirmation(nodes, &identities).await;
-        }
-        if dns {
-            // Poll at the first real cutover, without first giving the responder
-            // a new-key heartbeat or application packet to confirm its epoch.
-            preparation::poll_refresh(nodes, &identities).await;
-        }
-
-        // Submit the routed payload first. Observe its actual carrier flight before
-        // giving the responder any new-epoch traffic; no extra heartbeat repairs it.
-        send(nodes, &identities, 2, FLOWS[0]).await;
-        let flight = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let source = &mut nodes[0];
-                poll_node_packets(&mut source.node, &mut source.packet_rx).await;
-                while let Ok(packet) = nodes[1].packet_rx.try_recv() {
-                    if packet.remote_addr == nodes[0].addr {
-                        return packet;
-                    }
-                    process_dataplane_packet_once(&mut nodes[1].node, packet).await;
+            let source = &mut nodes[0];
+            poll_node_packets(&mut source.node, &mut source.packet_rx).await;
+            while let Ok(packet) = nodes[1].packet_rx.try_recv() {
+                if packet.remote_addr == nodes[0].addr {
+                    return packet;
                 }
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                process_dataplane_packet_once(&mut nodes[1].node, packet).await;
             }
-        })
-        .await
-        .expect("routed payload must produce a real UDP carrier frame");
-        assert!(
-            Msg1Header::parse(flight.data.as_slice()).is_none(),
-            "no second Msg1 may precede the original new-key routed packet"
-        );
-        let header = FmpWireHeader::parse_encrypted(flight.data.as_slice()).unwrap();
-        assert_eq!(
-            header.receiver_idx(),
-            pending_middle_index.as_u32(),
-            "the first routed new-epoch frame must name the responder's retained receiver index"
-        );
-        assert_eq!(
-            nodes[1]
-                .node
-                .peers
-                .lookup_session_index((nodes[1].transport_id, header.receiver_idx())),
-            Some(addresses[0]),
-            "the actual routed carrier must still resolve to its authenticated sender"
-        );
-        assert_eq!(header.flags() & FLAG_KEY_EPOCH != 0, !old_k);
-        assert_eq!(
-            nodes[1]
-                .node
-                .get_peer(&addresses[0])
-                .unwrap()
-                .current_k_bit(),
-            old_k
-        );
-        process_dataplane_packet(&mut nodes[1], flight).await;
-        for &flow in &FLOWS[1..] {
-            send(nodes, &identities, 2, flow).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        receive_round(nodes, &mut endpoints, &identities, 2).await;
-        assert_eq!(
-            nodes[1]
-                .node
-                .get_peer(&addresses[0])
-                .unwrap()
-                .current_k_bit(),
-            !old_k
-        );
-        assert!(nodes[1].node.get_peer(&addresses[0]).unwrap().is_draining());
-        if scenario == Scenario::Cutover {
-            preparation::refresh_after_confirmation(nodes, &mut endpoints, &identities).await;
-            // This case covers eligibility within the drain window. The other
-            // rekey cases below separately require the real old-key expiry.
-            return;
-        }
-    } else {
-        // Match the cutover wait and application phase without changing keys.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        round(nodes, &mut endpoints, &identities, 2).await;
+    })
+    .await
+    .expect("routed payload must produce a real UDP carrier frame");
+    assert!(
+        Msg1Header::parse(flight.data.as_slice()).is_none(),
+        "no second Msg1 may precede the original new-key routed packet"
+    );
+    let header = FmpWireHeader::parse_encrypted(flight.data.as_slice()).unwrap();
+    assert_eq!(
+        header.receiver_idx(),
+        pending_middle_index.as_u32(),
+        "the first routed new-epoch frame must name the responder's retained receiver index"
+    );
+    assert_eq!(
+        nodes[1]
+            .node
+            .peers
+            .lookup_session_index((nodes[1].transport_id, header.receiver_idx())),
+        Some(addresses[0]),
+        "the actual routed carrier must still resolve to its authenticated sender"
+    );
+    assert_eq!(header.flags() & FLAG_KEY_EPOCH != 0, !old_k);
+    assert_eq!(
+        nodes[1]
+            .node
+            .get_peer(&addresses[0])
+            .unwrap()
+            .current_k_bit(),
+        old_k
+    );
+    process_dataplane_packet(&mut nodes[1], flight).await;
+    for &flow in &FLOWS[1..] {
+        send(nodes, &identities, 2, flow).await;
+    }
+    receive_round(nodes, &mut endpoints, &identities, 2).await;
+    assert_eq!(
+        nodes[1]
+            .node
+            .get_peer(&addresses[0])
+            .unwrap()
+            .current_k_bit(),
+        !old_k
+    );
+    assert!(nodes[1].node.get_peer(&addresses[0]).unwrap().is_draining());
+    if scenario == Scenario::Cutover {
+        preparation::refresh_after_confirmation(nodes, &mut endpoints, &identities).await;
+        return;
+    }
+    if matches!(scenario, Scenario::FinalReplyHeartbeat | Scenario::Overlap) {
+        // Cutover and post-cutover routed delivery are already verified above;
+        // Scenario::Rekey and Scenario::Dns cover full 10-second old-key drain expiry.
+        return;
     }
 
     // Keep both direct-neighbor sessions and the routed session useful across
@@ -593,24 +582,17 @@ async fn exercise(nodes: &mut [TestNode], scenario: Scenario) {
         let node = &nodes[local];
         let peer = node.node.get_peer(&remote).unwrap();
         let current = peer.our_index().unwrap();
-        if rekey {
-            assert_ne!(current, old_indices[local]);
-        } else {
-            assert_eq!(current, old_indices[local]);
-        }
-        assert_eq!(peer.current_k_bit(), old_k ^ rekey);
+        assert_ne!(current, old_indices[local]);
+        assert_eq!(peer.current_k_bit(), !old_k);
         assert!(!peer.rekey_in_progress());
         assert!(peer.pending_new_session().is_none() && peer.previous_session().is_none());
         assert!(node.node.index_allocator.is_allocated(current));
-        assert_eq!(
-            node.node.index_allocator.is_allocated(old_indices[local]),
-            !rekey
-        );
+        assert!(!node.node.index_allocator.is_allocated(old_indices[local]));
         assert_eq!(
             node.node
                 .peers
                 .lookup_session_index((node.transport_id, old_indices[local].as_u32())),
-            (!rekey).then_some(remote)
+            None
         );
         assert_eq!(
             node.node

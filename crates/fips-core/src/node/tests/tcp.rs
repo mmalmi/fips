@@ -33,6 +33,9 @@ async fn make_test_node_tcp() -> TestNode {
 
 async fn make_test_node_tcp_with_config(config: TcpConfig) -> TestNode {
     let mut node = make_node();
+    node.config.node.tree.announce_min_interval_ms = 15;
+    node.config.node.bloom.update_debounce_ms = 10;
+    node.bloom_state.set_update_debounce_ms(10);
     let transport_id = TransportId::new(1);
 
     let (packet_tx, packet_rx) = packet_channel(256);

@@ -44,7 +44,10 @@ enum ControlProbe {
 
 fn run_scenario(control_progress: Option<ControlProbe>) {
     run_large_stack_async_test("lookup-cancel", move || async move {
-        let name = format!("lookup-deadline-cancel-{}-{control_progress:?}", std::process::id());
+        let name = format!(
+            "lookup-deadline-cancel-{}-{control_progress:?}",
+            std::process::id()
+        );
         let network = SimNetwork::new(271);
         network.set_default_link(SimLink {
             up: false,
