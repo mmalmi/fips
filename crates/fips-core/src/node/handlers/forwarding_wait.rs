@@ -113,17 +113,19 @@ impl Node {
                     let _timer = crate::perf_profile::Timer::start(
                         crate::perf_profile::Stage::TransitEncode,
                     );
-                    copy_forwarded_session_datagram(payload, route.ttl, route.path_mtu)
+                    copy_forwarded_session_datagram_buffer(payload, route.ttl, route.path_mtu)
                 };
-                let forward = route.with_plaintext(PacketBuffer::new(plaintext));
+                let mut forward = route.with_plaintext(plaintext);
                 if forward.permit.is_none() {
                     // An ordinary scalar forward completes in the calling turn.
+                    let class = forwarding_packet_class(&forward);
+                    let plaintext = std::mem::take(&mut forward.plaintext);
                     let result = self
-                        .send_dataplane_fmp_link_plaintext_with_class(
+                        .send_dataplane_fmp_link_buffer_with_class(
                             &forward.next_hop_addr,
-                            forward.plaintext.as_slice(),
+                            plaintext,
                             forward.outgoing_ce,
-                            Some(forwarding_packet_class(&forward)),
+                            Some(class),
                         )
                         .await;
                     self.finish_prepared_session_forward(forward, result, true)

@@ -25,6 +25,7 @@ impl Node {
             .min();
     }
 
+    #[cfg(test)]
     fn origin_lookup_peer_plan(
         &self,
         target: &NodeAddr,
@@ -39,6 +40,28 @@ impl Node {
             candidates,
             MAX_REPLY_LEARNED_EXTRA_LOOKUP_PEERS,
         )
+    }
+
+    fn origin_lookup_sendable_peer_plan(
+        &self,
+        target: &NodeAddr,
+    ) -> (Vec<LookupPeerCandidate>, LookupPeerPlan) {
+        let reply_learned_fallback_enabled = self.config.node.routing.mode
+            == RoutingMode::ReplyLearned
+            && self.should_use_reply_learned_lookup_fallback_for_target(target);
+        let candidates = self.lookup_sendable_peer_candidates(
+            target,
+            0,
+            None,
+            reply_learned_fallback_enabled,
+        );
+        let plan = plan_initiate_peers(
+            self.config.node.routing.mode,
+            reply_learned_fallback_enabled,
+            &candidates,
+            MAX_REPLY_LEARNED_EXTRA_LOOKUP_PEERS,
+        );
+        (candidates, plan)
     }
 
     /// Initiate a discovery lookup for a target node.
@@ -57,8 +80,7 @@ impl Node {
         let origin_coords = self.wire_coordinates(self.tree_state().my_coords().clone());
         let request = LookupRequest::generate(*target, origin, origin_coords, ttl, 0);
 
-        let candidates = self.lookup_peer_candidates(target);
-        let plan = self.origin_lookup_peer_plan(target, &candidates);
+        let (candidates, plan) = self.origin_lookup_sendable_peer_plan(target);
         let peer_addrs = plan.peers;
 
         let peer_count = peer_addrs.len();
@@ -260,7 +282,7 @@ impl Node {
         // a fresh network-wide discovery cycle immediately after timeout.
         // Operators can disable it by setting both backoff values to 0.
         if self.discovery_backoff.is_suppressed(dest) {
-            let plan = self.origin_lookup_peer_plan(dest, &self.lookup_peer_candidates(dest));
+            let (_, plan) = self.origin_lookup_sendable_peer_plan(dest);
             // Downstream reachability can return without changing our parent
             // or peers. Retry once if missing reachability delayed the first
             // request beyond the initial attempt. Ordinary unanswered lookups
@@ -290,8 +312,9 @@ impl Node {
         // Bloom filter pre-check: original routing skips if no peer's filter
         // contains the target. Reply-learned mode intentionally allows a
         // first-contact tree flood when bloom reachability is missing.
-        let reachable = self.peers.values().any(|peer| peer.may_reach(dest));
-        if !reachable && self.config.node.routing.mode != RoutingMode::ReplyLearned {
+        if self.config.node.routing.mode != RoutingMode::ReplyLearned
+            && !self.peers.values().any(|peer| peer.may_reach(dest))
+        {
             self.stats_mut().discovery.req_bloom_miss += 1;
             if queued_lookup {
                 self.pending_lookups.insert_new(*dest, now_ms);
@@ -706,15 +729,19 @@ impl Node {
             .purge_expired(current_time_ms, expiry_ms);
     }
 
-    fn lookup_peer_mtu(&self, addr: &NodeAddr) -> u16 {
-        let Some(peer) = self.peers.get(addr) else {
-            return 0;
-        };
+    fn peer_link_mtu(&self, peer: &crate::peer::ActivePeer) -> u16 {
         let Some(transport) = peer.transport_id().and_then(|id| self.transports.get(&id)) else {
             return 0;
         };
         peer.current_addr()
             .map_or_else(|| transport.mtu(), |addr| transport.link_mtu(addr))
+    }
+
+    fn lookup_peer_mtu(&self, addr: &NodeAddr) -> u16 {
+        let Some(peer) = self.peers.get(addr) else {
+            return 0;
+        };
+        self.peer_link_mtu(peer)
     }
 
     /// Min-fold our outgoing-link MTU into a LookupResponse's `path_mtu`.

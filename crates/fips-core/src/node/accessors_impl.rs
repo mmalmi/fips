@@ -438,19 +438,35 @@ impl Node {
     pub(crate) fn record_stats_history(&mut self) {
         let fwd = &self.stats.forwarding;
         let now = std::time::Instant::now();
-        let peers_with_mmp: Vec<f64> = self
-            .peers
-            .keys()
-            .filter_map(|addr| {
-                self.dataplane
-                    .fmp_link_metrics(addr, now)
-                    .map(|metrics| metrics.loss_rate)
-            })
-            .collect();
-        let loss_rate = if peers_with_mmp.is_empty() {
+        let mut loss_sum = 0.0f64;
+        let mut loss_count = 0usize;
+        let mut peer_snaps = Vec::with_capacity(self.peers.len());
+        for p in self.peers.values() {
+            let stats = p.link_stats();
+            let metrics = self.dataplane.fmp_link_metrics(p.node_addr(), now);
+            let srtt_ms = metrics.and_then(|metrics| metrics.srtt_ms);
+            let loss_rate = metrics.map(|metrics| {
+                loss_sum += metrics.loss_rate;
+                loss_count += 1;
+                metrics.loss_rate
+            });
+            let ecn_ce = metrics.map_or(0, |metrics| metrics.ecn_ce_count as u64);
+            peer_snaps.push(stats_history::PeerSnapshot {
+                node_addr: *p.node_addr(),
+                last_seen: now,
+                srtt_ms,
+                loss_rate,
+                bytes_in_total: stats.bytes_recv,
+                bytes_out_total: stats.bytes_sent,
+                packets_in_total: stats.packets_recv,
+                packets_out_total: stats.packets_sent,
+                ecn_ce_total: ecn_ce,
+            });
+        }
+        let loss_rate = if loss_count == 0 {
             0.0
         } else {
-            peers_with_mmp.iter().sum::<f64>() / peers_with_mmp.len() as f64
+            loss_sum / loss_count as f64
         };
 
         let snap = stats_history::Snapshot {
@@ -465,29 +481,6 @@ impl Node {
             loss_rate,
             active_sessions: self.sessions.len() as u64,
         };
-
-        let peer_snaps: Vec<stats_history::PeerSnapshot> = self
-            .peers
-            .values()
-            .map(|p| {
-                let stats = p.link_stats();
-                let metrics = self.dataplane.fmp_link_metrics(p.node_addr(), now);
-                let srtt_ms = metrics.and_then(|metrics| metrics.srtt_ms);
-                let loss_rate = metrics.map(|metrics| metrics.loss_rate);
-                let ecn_ce = metrics.map_or(0, |metrics| metrics.ecn_ce_count as u64);
-                stats_history::PeerSnapshot {
-                    node_addr: *p.node_addr(),
-                    last_seen: now,
-                    srtt_ms,
-                    loss_rate,
-                    bytes_in_total: stats.bytes_recv,
-                    bytes_out_total: stats.bytes_sent,
-                    packets_in_total: stats.packets_recv,
-                    packets_out_total: stats.packets_sent,
-                    ecn_ce_total: ecn_ce,
-                }
-            })
-            .collect();
 
         self.stats_history.tick(now, &snap, &peer_snaps);
     }
@@ -782,6 +775,8 @@ impl Node {
     pub fn remove_peer(&mut self, node_addr: &NodeAddr) -> Option<ActivePeer> {
         let peer = self.peers.remove(node_addr);
         if peer.is_some() {
+            self.discovery_fallback_transit
+                .set_allowed(*node_addr, true);
             self.mark_dataplane_direct_fsp_sources_dirty();
         }
         peer
@@ -821,6 +816,11 @@ impl Node {
     ) {
         self.discovery_fallback_transit
             .set_allowed(peer_addr, allowed);
+        if let Some(peer) = self.peers.get_mut(&peer_addr) {
+            peer.discovery_fallback_transit_blocked = !allowed;
+        } else if !allowed {
+            self.discovery_fallback_transit.mark_unattached_block();
+        }
     }
 
     pub(crate) fn configured_discovery_fallback_transit(

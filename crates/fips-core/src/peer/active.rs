@@ -91,6 +91,8 @@ pub struct ActivePeer {
     // === Identity (Verified) ===
     /// Cryptographic identity (verified via handshake).
     identity: PeerIdentity,
+    /// Cached canonical NIP-19 `npub` string for `identity`.
+    npub: String,
 
     // === Connection ===
     /// Link used to reach this peer.
@@ -147,6 +149,8 @@ pub struct ActivePeer {
     pending_tree_announce: bool,
 
     // === Bloom Filter ===
+    /// Whether this peer is blocked from ambient reply-learned discovery fallback transit.
+    pub(crate) discovery_fallback_transit_blocked: bool,
     /// What's reachable through them (inbound filter).
     inbound_filter: Option<BloomFilter>,
     /// Their filter's sequence number.
@@ -248,8 +252,10 @@ impl ActivePeer {
     /// For peers with Noise sessions, use `with_session` instead.
     pub fn new(identity: PeerIdentity, link_id: LinkId, authenticated_at: u64) -> Self {
         let now = Instant::now();
+        let npub = identity.npub();
         Self {
             identity,
+            npub,
             link_id,
             connectivity: ConnectivityState::Connected,
             noise_session: None,
@@ -271,6 +277,7 @@ impl ActivePeer {
             client_support_sent: false,
             client_only: false,
             routing_role_sequence: None,
+            discovery_fallback_transit_blocked: false,
             inbound_filter: None,
             filter_sequence: 0,
             filter_received_at: 0,
@@ -337,8 +344,10 @@ impl ActivePeer {
         session: ActivePeerSession,
     ) -> Self {
         let now = Instant::now();
+        let npub = identity.npub();
         Self {
             identity,
+            npub,
             link_id,
             connectivity: ConnectivityState::Connected,
             noise_session: Some(session.session),
@@ -360,6 +369,7 @@ impl ActivePeer {
             client_support_sent: false,
             client_only: false,
             routing_role_sequence: None,
+            discovery_fallback_transit_blocked: false,
             inbound_filter: None,
             filter_sequence: 0,
             filter_received_at: 0,
@@ -424,7 +434,7 @@ impl ActivePeer {
 
     /// Get the peer's npub string.
     pub fn npub(&self) -> String {
-        self.identity.npub()
+        self.npub.clone()
     }
 
     // === Connection Accessors ===

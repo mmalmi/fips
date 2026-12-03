@@ -623,7 +623,11 @@
         while futures::FutureExt::now_or_never(readiness.notified()).is_some() {}
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while delivered.len() <= older_count {
-                if !first_turn {
+                if !first_turn
+                    && (raw_source.is_empty()
+                        || live_node.has_runnable_work()
+                        || live_node.has_in_flight_crypto())
+                {
                     readiness.notified().await;
                 }
                 let io = DataplaneLiveTurnIo {

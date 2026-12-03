@@ -82,7 +82,14 @@ impl ConfiguredPeerLookup {
         }
     }
 
+    pub(in crate::node) fn is_empty(&self) -> bool {
+        self.peer_configs.is_empty()
+    }
+
     pub(in crate::node) fn peer_config(&self, peer_addr: &NodeAddr) -> Option<&PeerConfig> {
+        if self.peer_configs.is_empty() {
+            return None;
+        }
         self.peer_configs.get(peer_addr)
     }
 

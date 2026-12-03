@@ -137,6 +137,9 @@ impl Node {
         node_addr: &NodeAddr,
         result: &Result<usize, TransportError>,
     ) {
+        if result.is_ok() && self.local_send_failures.is_empty() {
+            return;
+        }
         self.local_send_failures
             .note_send_outcome(node_addr, result, std::time::Instant::now());
     }

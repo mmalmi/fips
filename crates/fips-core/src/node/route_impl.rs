@@ -139,9 +139,8 @@ impl Node {
             self.session_direct_path_is_degraded(dest_node_addr, now_ms);
         let direct_path_soft_degraded = !direct_path_hard_degraded
             && self.session_direct_discovered_endpoint_trust_expired(dest_node_addr, now_ms);
-        let fallback_peer_available = self.has_sendable_fallback_lookup_peer(dest_node_addr);
-        let direct_session_degraded =
-            fallback_peer_available && (direct_path_hard_degraded || direct_path_soft_degraded);
+        let direct_session_degraded = (direct_path_hard_degraded || direct_path_soft_degraded)
+            && self.has_sendable_fallback_lookup_peer(dest_node_addr);
         // A staged recovery probe cannot displace proven fallback traffic
         // until it receives directional feedback, even during its health grace.
         let direct_probe_unvalidated = self
@@ -284,40 +283,39 @@ impl Node {
             node.route_candidate_beats_direct(healthy_direct_route, fallback_addr)
         };
 
-        let sendable_learned_peers = if self.config.node.routing.mode == RoutingMode::ReplyLearned {
-            Some(
-                self.peers
-                    .iter()
-                    .filter(|(addr, peer)| payload_candidate_can_send(addr, peer))
-                    .map(|(addr, _)| *addr)
-                    .collect::<HashSet<_>>(),
-            )
-        } else {
-            None
-        };
-
-        let explore_fallback = sendable_learned_peers.as_ref().is_some_and(|sendable| {
+        let reply_learned = self.config.node.routing.mode == RoutingMode::ReplyLearned;
+        let explore_fallback = if reply_learned {
+            let peers = &self.peers;
             self.learned_routes.should_explore_fallback(
                 dest_node_addr,
                 now_ms,
                 self.config.node.routing.learned_fallback_explore_interval,
-                |addr| sendable.contains(addr),
+                |addr| {
+                    peers
+                        .get(addr)
+                        .is_some_and(|peer| payload_candidate_can_send(addr, peer))
+                },
             )
-        });
+        } else {
+            false
+        };
         // 3. Optional reply-learned routing. These entries are not peer
         // claims; they are local observations of which peer carried traffic
         // or a verified lookup response back from the destination. Most
         // packets use weighted multipath over learned routes, but periodic
         // fallback exploration lets coord/bloom/tree routes discover better
         // candidates.
-        if let Some(sendable) = &sendable_learned_peers
-            && !explore_fallback
-        {
-            let eligible = sendable
-                .iter()
-                .copied()
-                .filter(|addr| fallback_beats_direct(self, *addr))
-                .collect::<HashSet<_>>();
+        if reply_learned && !explore_fallback {
+            let eligible = self
+                .learned_routes
+                .active_next_hops(dest_node_addr, now_ms)
+                .filter(|addr| {
+                    self.peers
+                        .get(addr)
+                        .is_some_and(|peer| payload_candidate_can_send(addr, peer))
+                        && fallback_beats_direct(self, *addr)
+                })
+                .collect::<Vec<_>>();
             if !eligible.is_empty()
                 && let Some(next_hop_addr) =
                     self.learned_routes
@@ -335,13 +333,18 @@ impl Node {
             .cloned()
             .or_else(|| self.current_tree_root_coords(dest_node_addr))
         else {
-            if (healthy_direct_route.is_none() || explore_fallback)
-                && let Some(sendable) = &sendable_learned_peers
-                && let Some(next_hop_addr) =
+            if (healthy_direct_route.is_none() || explore_fallback) && reply_learned {
+                let peers = &self.peers;
+                if let Some(next_hop_addr) =
                     self.learned_routes
-                        .select_next_hop(dest_node_addr, now_ms, |addr| sendable.contains(addr))
-            {
-                return self.peers.get(&next_hop_addr);
+                        .select_next_hop(dest_node_addr, now_ms, |addr| {
+                            peers
+                                .get(addr)
+                                .is_some_and(|peer| payload_candidate_can_send(addr, peer))
+                        })
+                {
+                    return self.peers.get(&next_hop_addr);
+                }
             }
             if let Some(direct_addr) = healthy_direct_route {
                 return self.peers.get(&direct_addr);
@@ -355,14 +358,27 @@ impl Node {
         // 4. Bloom filter candidates — requires dest_coords for loop-free selection.
         //    If no candidate is strictly closer, fall through to tree routing.
         let coordinate_route_addr = {
-            let candidates: Vec<&ActivePeer> = self
+            let dest_hash = crate::bloom::BloomFilter::hash_pair(dest_node_addr.as_bytes());
+            let mut candidates: Vec<&ActivePeer> = self
                 .peers
-                .iter()
+                .router_peers()
                 .filter(|(addr, peer)| {
-                    payload_candidate_can_send(addr, peer) && peer.may_reach(dest_node_addr)
+                    payload_candidate_can_send(addr, peer)
+                        && peer
+                            .inbound_filter()
+                            .is_some_and(|filter| filter.contains_hash_pair(dest_hash))
                 })
                 .map(|(_, peer)| peer)
                 .collect();
+            if direct_payload_eligible
+                && let Some(direct_peer) = self.peers.get(dest_node_addr)
+                && direct_peer.client_only
+                && direct_peer
+                    .inbound_filter()
+                    .is_some_and(|filter| filter.contains_hash_pair(dest_hash))
+            {
+                candidates.push(direct_peer);
+            }
             if !candidates.is_empty() {
                 self.select_best_candidate(&candidates, &dest_coords)
                     .map(|peer| *peer.node_addr())
@@ -388,26 +404,36 @@ impl Node {
             return self.peers.get(&next_hop_addr);
         }
 
-        if explore_fallback
-            && let Some(peer) = sendable_learned_peers.as_ref().and_then(|sendable| {
+        if explore_fallback && reply_learned {
+            let peers = &self.peers;
+            if let Some(next_hop_addr) =
                 self.learned_routes
-                    .select_next_hop(dest_node_addr, now_ms, |addr| sendable.contains(addr))
-                    .and_then(|next_hop_addr| self.peers.get(&next_hop_addr))
-            })
-        {
-            return Some(peer);
+                    .select_next_hop(dest_node_addr, now_ms, |addr| {
+                        peers
+                            .get(addr)
+                            .is_some_and(|peer| payload_candidate_can_send(addr, peer))
+                    })
+            {
+                return self.peers.get(&next_hop_addr);
+            }
         }
 
         if let Some(direct_addr) = healthy_direct_route {
             return self.peers.get(&direct_addr);
         }
 
-        if let Some(sendable) = &sendable_learned_peers
-            && let Some(next_hop_addr) =
+        if reply_learned {
+            let peers = &self.peers;
+            if let Some(next_hop_addr) =
                 self.learned_routes
-                    .select_next_hop(dest_node_addr, now_ms, |addr| sendable.contains(addr))
-        {
-            return self.peers.get(&next_hop_addr);
+                    .select_next_hop(dest_node_addr, now_ms, |addr| {
+                        peers
+                            .get(addr)
+                            .is_some_and(|peer| payload_candidate_can_send(addr, peer))
+                    })
+            {
+                return self.peers.get(&next_hop_addr);
+            }
         }
 
         if let Some(direct_addr) = stale_traversal_direct_route {
@@ -441,18 +467,14 @@ impl Node {
         // records into an unproven branch. Failure handling removes/decays the
         // route and the ordinary coordinate/tree fallback remains below.
         if self.config.node.routing.mode == RoutingMode::ReplyLearned {
-            let sendable = self
-                .peers
-                .iter()
-                .filter(|(addr, peer)| {
-                    *addr != previous_hop && peer.is_healthy() && !peer.client_only
-                })
-                .map(|(addr, _)| *addr)
-                .collect::<HashSet<_>>();
+            let peers = &self.peers;
             if let Some(next_hop_addr) =
                 self.learned_routes
                     .select_handshake_route(dest_node_addr, Self::now_ms(), |addr| {
-                        sendable.contains(addr)
+                        addr != previous_hop
+                            && peers
+                                .get(addr)
+                                .is_some_and(|peer| peer.is_healthy() && !peer.client_only)
                     })
             {
                 return TransitNextHopPlan::Route(next_hop_addr);
@@ -584,24 +606,24 @@ impl Node {
         let my_distance = self.tree_state.my_coords().distance_to(dest_coords);
         let mut best: Option<(NodeAddr, usize)> = None;
 
-        for (peer_addr, peer) in &self.peers {
+        let mut consider = |peer_addr: &NodeAddr, peer: &ActivePeer| {
             if excluded == Some(peer_addr) {
-                continue;
+                return;
             }
             if peer_addr == direct_dest {
                 if !direct_payload_eligible {
-                    continue;
+                    return;
                 }
             } else if !peer.is_healthy() || peer.client_only {
-                continue;
+                return;
             }
 
             let Some(peer_coords) = self.tree_state.peer_coords(peer_addr) else {
-                continue;
+                return;
             };
             let distance = peer_coords.distance_to(dest_coords);
             if distance >= my_distance {
-                continue;
+                return;
             }
 
             let dominated = match &best {
@@ -613,6 +635,16 @@ impl Node {
             if dominated {
                 best = Some((*peer_addr, distance));
             }
+        };
+
+        for (peer_addr, peer) in self.peers.router_peers() {
+            consider(peer_addr, peer);
+        }
+        if direct_payload_eligible
+            && let Some(direct_peer) = self.peers.get(direct_dest)
+            && direct_peer.client_only
+        {
+            consider(direct_dest, direct_peer);
         }
 
         best.map(|(peer_addr, _)| peer_addr)

@@ -9,15 +9,24 @@ impl DataplaneTurnDriver {
         if deferred_raw_ingress.is_empty() || limit == 0 {
             return 0;
         }
+        let now_ms = crate::time::now_ms();
+        let fsp_routes_version = routes.fsp_routes_version();
+        let initial_len = deferred_raw_ingress.len();
+        if self
+            .deferred_raw_cache
+            .is_non_runnable_unexpired(fsp_routes_version, initial_len, now_ms)
+        {
+            return 0;
+        }
         let mut admitted = 0;
         let admitted_before = summary.inbound_admitted;
         // Inspect the initial snapshot once, retrying only the turn allowance.
         // Leave unroutable records in place: rotating a partial backlog would
         // invert its order when the handshake installs the session route.
-        let now_ms = crate::time::now_ms();
         let mut cursor = 0;
         let mut retried = 0;
-        for _ in 0..deferred_raw_ingress.len() {
+        let mut min_expiry_ms = u64::MAX;
+        for _ in 0..initial_len {
             if retried == limit {
                 break;
             }
@@ -30,19 +39,23 @@ impl DataplaneTurnDriver {
                 && now_ms.saturating_sub(*deferred_at_ms)
                     <= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS
             {
+                min_expiry_ms = min_expiry_ms.min(
+                    deferred_at_ms.saturating_add(DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS),
+                );
                 cursor += 1;
                 continue;
             }
             let (packet, deferred_at_ms) = deferred_raw_ingress.remove(cursor).unwrap();
             let queued_before = deferred_raw_ingress.len();
             let packet = match packet {
-                DataplaneDeferredIngress::Raw(packet) => Self::raw_ingress_socket_packet(
+                DataplaneDeferredIngress::Raw(packet) => Self::raw_ingress_socket_packet_inner(
                     packet,
                     routes,
                     summary,
                     &mut self.raw_ingress_drops,
                     deferred_raw_ingress,
                     Some(deferred_at_ms),
+                    Some(&self.deferred_raw_cache),
                 ),
                 DataplaneDeferredIngress::Routed(packet) => Some(packet),
             };
@@ -59,6 +72,12 @@ impl DataplaneTurnDriver {
                 admitted += 1;
                 self.admit_socket_packet(packet, summary);
             }
+        }
+        if retried == 0 && cursor == initial_len && deferred_raw_ingress.len() == initial_len {
+            self.deferred_raw_cache
+                .store(fsp_routes_version, initial_len, false, min_expiry_ms);
+        } else {
+            self.deferred_raw_cache.invalidate();
         }
         if crate::perf_profile::enabled() {
             crate::perf_profile::record_event_count(
@@ -144,14 +163,16 @@ impl DataplaneTurnDriver {
         }
         {
             let raw_ingress_drops = &mut self.raw_ingress_drops;
+            let deferred_raw_cache = &self.deferred_raw_cache;
             raw_ingress.drain_raw_ingress(raw_ingress_limit, |packet| {
-                if let Some(socket_packet) = Self::raw_ingress_socket_packet(
+                if let Some(socket_packet) = Self::raw_ingress_socket_packet_inner(
                     packet,
                     routes,
                     &mut summary,
                     raw_ingress_drops,
                     deferred_raw_ingress,
                     None,
+                    Some(deferred_raw_cache),
                 ) {
                     raw_socket_packets.push(socket_packet);
                 }
@@ -274,6 +295,7 @@ impl DataplaneTurnDriver {
         self.fsp_authenticated_ingress.clear();
     }
 
+    #[cfg(test)]
     fn raw_ingress_socket_packet<R>(
         packet: DataplaneRawIngress,
         router: &mut R,
@@ -281,6 +303,29 @@ impl DataplaneTurnDriver {
         raw_ingress_drops: &mut Vec<DataplaneRawIngressDrop>,
         deferred_raw_ingress: &mut std::collections::VecDeque<DataplaneDeferredRawIngress>,
         deferred_at_ms: Option<u64>,
+    ) -> Option<SocketPacket>
+    where
+        R: DataplaneIngressRouter,
+    {
+        Self::raw_ingress_socket_packet_inner(
+            packet,
+            router,
+            summary,
+            raw_ingress_drops,
+            deferred_raw_ingress,
+            deferred_at_ms,
+            None,
+        )
+    }
+
+    fn raw_ingress_socket_packet_inner<R>(
+        packet: DataplaneRawIngress,
+        router: &mut R,
+        summary: &mut DataplaneRuntimeSummary,
+        raw_ingress_drops: &mut Vec<DataplaneRawIngressDrop>,
+        deferred_raw_ingress: &mut std::collections::VecDeque<DataplaneDeferredRawIngress>,
+        deferred_at_ms: Option<u64>,
+        deferred_raw_cache: Option<&DeferredRawIngressCache>,
     ) -> Option<SocketPacket>
     where
         R: DataplaneIngressRouter,
@@ -322,6 +367,9 @@ impl DataplaneTurnDriver {
             })
         {
             let now_ms = crate::time::now_ms();
+            if let Some(cache) = deferred_raw_cache {
+                cache.invalidate();
+            }
             if !try_defer_raw_ingress(deferred_raw_ingress, packet.into(), now_ms, now_ms) {
                 summary.raw_ingress_dropped += 1;
             }
@@ -334,6 +382,9 @@ impl DataplaneTurnDriver {
                 if now_ms.saturating_sub(deferred_at_ms)
                     <= DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS
                 {
+                    if let Some(cache) = deferred_raw_cache {
+                        cache.invalidate();
+                    }
                     if !try_defer_raw_ingress(
                         deferred_raw_ingress,
                         packet.into(),
@@ -433,6 +484,7 @@ impl DataplaneTurnDriver {
                 // Keep the captured route generation and receive epoch intact.
                 // Only this blocked owner's run leaves the normal fast path.
                 let now_ms = crate::time::now_ms();
+                self.deferred_raw_cache.invalidate();
                 for packet in packets {
                     if !try_defer_raw_ingress(
                         deferred_raw_ingress,
@@ -613,13 +665,14 @@ impl DataplaneTurnDriver {
                             if let Some(receipt) = receipt {
                                 self.fmp_ingress_receipts.push(receipt);
                             }
-                            if let Some(socket_packet) = Self::raw_ingress_socket_packet(
+                            if let Some(socket_packet) = Self::raw_ingress_socket_packet_inner(
                                 raw,
                                 router,
                                 summary,
                                 &mut self.raw_ingress_drops,
                                 deferred_raw_ingress,
                                 None,
+                                Some(&self.deferred_raw_cache),
                             ) {
                                 raw_socket_packets.push(socket_packet);
                             }
@@ -785,12 +838,14 @@ impl DataplaneTurnDriver {
         &mut self,
         mut summary: DataplaneRuntimeSummary,
     ) -> DataplaneRuntimeSummary {
-        let mut outbound_packets = std::mem::take(&mut self.retired_outbound_packets);
-        for packet in &mut outbound_packets {
-            self.refresh_wrapped_fsp_outbound_context(packet);
+        if !self.retired_outbound_packets.is_empty() {
+            let mut outbound_packets = std::mem::take(&mut self.retired_outbound_packets);
+            for packet in &mut outbound_packets {
+                self.refresh_wrapped_fsp_outbound_context(packet);
+            }
+            self.admit_outbound_packets(&mut outbound_packets, &mut summary);
+            self.retired_outbound_packets = outbound_packets;
         }
-        self.admit_outbound_packets(&mut outbound_packets, &mut summary);
-        self.retired_outbound_packets = outbound_packets;
         summary.outputs = self.outputs.len();
         summary.drops = self.drops.len();
         summary

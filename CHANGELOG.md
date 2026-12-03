@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.127] - 2026-12-04
+
+- Optimize high-peer seed dataplane and control-plane hot paths: inline small-packet AEAD (`<= 512 B`, up to 8 inline per idle chunk), exact FMP/FSP headroom framing, O(1) `Dataplane::has_runnable_work` and lock-free `DeferredRawIngressCache`, per-shard MMP deadlines, single-pass `min_fsp_rx_ages_by_next_hop`, and reverse-indexed FSP owner route updates.
+- Cache parsed `SocketAddr` inside `TransportAddr`, avoid rebuilding `dataplane_direct_fsp_sources` on non-BLE link revisions, reuse endpoint-routing `OutboundPacket` scratch buffers, and add empty fast paths in `OwnerAdmissionQueues::wake_owner`, `LocalSendFailures::note_send_outcome`, `clear_retry_unless_direct_refresh_needed`, and `record_authenticated_path`.
+- Optimize high-peer routing and discovery: eliminate per-lookup `HashSet` allocations in `find_native_next_hop` and `plan_transit_next_hop`, bound `plan_forward_sendable_peers` fallback collection, cache `discovery_fallback_transit_blocked` and `npub` on `ActivePeer`, and add Linux short-batch `guard.clear_ready()` in UDP `recv_batch_with_scratch`.
+- Lazily grow `StatsHistory` per-peer rings without eager NaN back-fill (cutting seed RSS by ~140–180 MiB and eliminating peer-connect page-fault spikes) and merge `record_stats_history` into a single pass.
+- Guard WebRTC Nostr discovery advertising with `cfg.accept_connections()` so nodes with WebRTC accept disabled never advertise WebRTC reachability.
+
 ## [0.4.126] - 2026-12-03
 
 - Optimize high-peer Bloom filter operations (`u64` word-wide merge/count/equality), zero-clone `OutgoingBloomAggregate` fanout, and unchanged periodic `FilterAnnounce` no-op skips.

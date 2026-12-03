@@ -284,6 +284,19 @@ impl LearnedRouteTable {
         })
     }
 
+    pub(crate) fn active_next_hops<'a>(
+        &'a self,
+        destination: &NodeAddr,
+        now_ms: u64,
+    ) -> impl Iterator<Item = NodeAddr> + 'a {
+        self.routes
+            .get(destination)
+            .into_iter()
+            .flatten()
+            .filter(move |route| route.expires_at_ms > now_ms && route.failures == 0)
+            .map(|route| route.next_hop)
+    }
+
     pub(crate) fn select_next_hop<F>(
         &mut self,
         destination: &NodeAddr,

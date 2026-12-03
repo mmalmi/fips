@@ -97,25 +97,30 @@ impl Dataplane {
     pub(crate) fn has_runnable_work(&self) -> bool {
         self.ingress_ready_shards.has_ready()
             || self.outbound_ready_shards.has_ready()
-            || self
-                .shards
-                .iter()
-                .any(DataplaneOwnerShard::has_ready_retirements)
-            || self.orphaned_slots.iter().any(OwnerRetireSlot::is_ready)
+            || self.has_ready_retirements()
     }
 
-    pub(crate) fn fsp_owner_destinations(&self) -> Vec<NodeAddr> {
-        let mut destinations = Vec::new();
-        for shard in &self.shards {
-            shard.fsp_owner_destinations(&mut destinations);
+    fn has_ready_retirements(&self) -> bool {
+        if !self.pending_retire_shards.has_ready() {
+            return false;
         }
-        destinations
+        let orphan_source = self.shards.len();
+        self.pending_retire_shards.iter().any(|&source| {
+            if source == orphan_source {
+                self.orphaned_slots.iter().any(OwnerRetireSlot::is_ready)
+            } else {
+                self.shards
+                    .get(source)
+                    .is_some_and(DataplaneOwnerShard::has_ready_retirements)
+            }
+        })
     }
 
     pub(crate) fn owner_active_path(&self, owner: OwnerId) -> Option<TransportPath> {
         self.owner_shard(owner).owner_active_path(owner)
     }
 
+    #[cfg(test)]
     pub(crate) fn owner_fsp_next_hop(&self, owner: OwnerId) -> Option<NodeAddr> {
         self.owner_shard(owner).owner_fsp_next_hop(owner)
     }
@@ -198,6 +203,18 @@ impl Dataplane {
         batch
     }
 
+    pub(crate) fn note_fmp_report_deadline(
+        &mut self,
+        owner: OwnerId,
+        due: Option<std::time::Instant>,
+    ) {
+        self.owner_shard_mut(owner).note_fmp_report_deadline(due);
+    }
+
+    pub(crate) fn mark_fmp_mmp_needs_scan(&mut self, owner: OwnerId) {
+        self.owner_shard_mut(owner).mark_fmp_mmp_needs_scan();
+    }
+
     pub(crate) fn collect_fsp_mmp_reports(
         &mut self,
         now: std::time::Instant,
@@ -254,6 +271,14 @@ impl Dataplane {
     ) -> Result<DataplaneFspPathMtuApplyResult, DataplaneFspMmpSkip> {
         self.owner_shard_mut(owner)
             .apply_fsp_path_mtu_signal(owner, signal)
+    }
+
+    pub(crate) fn min_fsp_rx_ages_by_next_hop(&self, now_ms: u64) -> HashMap<NodeAddr, u64> {
+        let mut ages = HashMap::new();
+        for shard in &self.shards {
+            shard.collect_min_fsp_rx_ages_by_next_hop(now_ms, &mut ages);
+        }
+        ages
     }
 
     pub(crate) fn min_fsp_rx_age_for_next_hop(

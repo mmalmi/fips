@@ -245,6 +245,13 @@ impl MmpPeerState {
         }
     }
 
+    pub(crate) fn next_log_at(&self, now: Instant) -> Instant {
+        match self.last_log_time {
+            None => now,
+            Some(last) => last + self.log_interval,
+        }
+    }
+
     /// Mark that a periodic log was emitted.
     pub fn mark_logged(&mut self, now: Instant) {
         self.last_log_time = Some(now);

@@ -436,7 +436,7 @@ impl Node {
             return;
         }
         peer.routing_role_sequence = Some(sequence);
-        peer.client_only = false;
+        self.peers.set_peer_client_only(from, false);
 
         // A valid router declaration also permits a peer that restarted in
         // router mode to leave its former client role.

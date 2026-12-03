@@ -108,21 +108,6 @@ impl DataplaneLiveOwnerRoutes {
                 .iter()
                 .any(|route| route.owner() != owner)
     }
-
-    fn apply_to(self, routes: &mut DataplaneLiveRouteTable) {
-        for route in self.fmp_ingress {
-            routes.register_fmp(route.transport_id, route.receiver_idx, route.route);
-        }
-        for route in self.fsp_ingress {
-            routes.register_fsp(route.source_addr, route.route);
-        }
-        for route in self.tun_destinations {
-            routes.register_tun_destination(route.dest_addr, route.route);
-        }
-        for route in self.endpoint_destinations {
-            routes.register_endpoint_destination(route.dest_addr, route.route);
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -153,6 +138,10 @@ pub(crate) struct DataplaneLiveNode {
     empty_raw_ingress: VecDeque<DataplaneRawIngress>,
     direct_fsp_reassembler: DataplaneDirectFspReassembler,
     fmp_report_deadline: Option<std::time::Instant>,
+    fsp_owner_next_hops: HashMap<NodeAddr, Option<NodeAddr>>,
+    fsp_owners_by_next_hop: HashMap<NodeAddr, Vec<NodeAddr>>,
+    fsp_owners_without_next_hop: std::collections::HashSet<NodeAddr>,
+    fsp_next_hops_missing_fmp: std::collections::HashSet<NodeAddr>,
 }
 
 pub(crate) struct DataplaneLiveTurnIo<'a> {
@@ -187,7 +176,101 @@ impl DataplaneLiveNode {
             empty_raw_ingress: VecDeque::new(),
             direct_fsp_reassembler: DataplaneDirectFspReassembler::default(),
             fmp_report_deadline: None,
+            fsp_owner_next_hops: HashMap::new(),
+            fsp_owners_by_next_hop: HashMap::new(),
+            fsp_owners_without_next_hop: std::collections::HashSet::new(),
+            fsp_next_hops_missing_fmp: std::collections::HashSet::new(),
         }
+    }
+
+    fn track_fsp_owner_next_hop(&mut self, dest: NodeAddr, next_hop: Option<NodeAddr>) {
+        if let Some(previous) = self.fsp_owner_next_hops.insert(dest, next_hop) {
+            if previous == next_hop {
+                return;
+            }
+            match previous {
+                Some(old_hop) => {
+                    if let Some(dests) = self.fsp_owners_by_next_hop.get_mut(&old_hop) {
+                        dests.retain(|entry| *entry != dest);
+                        if dests.is_empty() {
+                            self.fsp_owners_by_next_hop.remove(&old_hop);
+                            self.fsp_next_hops_missing_fmp.remove(&old_hop);
+                        }
+                    }
+                }
+                None => {
+                    self.fsp_owners_without_next_hop.remove(&dest);
+                }
+            }
+        }
+        match next_hop {
+            Some(hop) => {
+                let dests = self.fsp_owners_by_next_hop.entry(hop).or_default();
+                if !dests.contains(&dest) {
+                    dests.push(dest);
+                }
+                if !self.driver.has_owner(OwnerId::fmp_node(hop)) {
+                    self.fsp_next_hops_missing_fmp.insert(hop);
+                }
+            }
+            None => {
+                self.fsp_owners_without_next_hop.insert(dest);
+            }
+        }
+    }
+
+    fn untrack_fsp_owner(&mut self, dest: NodeAddr) {
+        let Some(previous) = self.fsp_owner_next_hops.remove(&dest) else {
+            return;
+        };
+        match previous {
+            Some(old_hop) => {
+                if let Some(dests) = self.fsp_owners_by_next_hop.get_mut(&old_hop) {
+                    dests.retain(|entry| *entry != dest);
+                    if dests.is_empty() {
+                        self.fsp_owners_by_next_hop.remove(&old_hop);
+                        self.fsp_next_hops_missing_fmp.remove(&old_hop);
+                    }
+                }
+            }
+            None => {
+                self.fsp_owners_without_next_hop.remove(&dest);
+            }
+        }
+    }
+
+    pub(crate) fn fsp_owner_destinations_affected_by_fmp_update(
+        &self,
+        next_hop_addr: &NodeAddr,
+        extra_degraded: impl IntoIterator<Item = NodeAddr>,
+    ) -> Vec<NodeAddr> {
+        let mut affected = Vec::new();
+        let mut push_unique = |dest: NodeAddr| {
+            if !affected.contains(&dest) {
+                affected.push(dest);
+            }
+        };
+        if let Some(dests) = self.fsp_owners_by_next_hop.get(next_hop_addr) {
+            for &dest in dests {
+                push_unique(dest);
+            }
+        }
+        for &dest in &self.fsp_owners_without_next_hop {
+            push_unique(dest);
+        }
+        for hop in &self.fsp_next_hops_missing_fmp {
+            if let Some(dests) = self.fsp_owners_by_next_hop.get(hop) {
+                for &dest in dests {
+                    push_unique(dest);
+                }
+            }
+        }
+        for dest in extra_degraded {
+            if self.fsp_owner_next_hops.contains_key(&dest) {
+                push_unique(dest);
+            }
+        }
+        affected
     }
 
     pub(crate) fn readiness_notify(&self) -> Arc<tokio::sync::Notify> {
@@ -218,14 +301,45 @@ impl DataplaneLiveNode {
     }
 
     pub(crate) fn has_runnable_work(&self) -> bool {
-        self.has_runnable_output_work()
-            || self.deferred_raw_ingress.iter().any(|(packet, _)| match packet {
+        if self.has_runnable_output_work() {
+            return true;
+        }
+        if self.deferred_raw_ingress.is_empty() {
+            return false;
+        }
+        let fsp_routes_version = self.routes.fsp_routes_version();
+        let len = self.deferred_raw_ingress.len();
+        if let Some(runnable) = self
+            .driver
+            .deferred_raw_cache
+            .cached_runnable(fsp_routes_version, len)
+        {
+            return runnable;
+        }
+        let mut runnable = false;
+        let mut min_expiry_ms = u64::MAX;
+        for (packet, deferred_at_ms) in &self.deferred_raw_ingress {
+            let entry_runnable = match packet {
                 DataplaneDeferredIngress::Raw(packet) => {
                     packet.protocol != PacketProtocol::Fsp
-                        || packet.fsp_source.is_some_and(|source| self.routes.fsp.contains_key(&source))
+                        || packet
+                            .fsp_source
+                            .is_some_and(|source| self.routes.fsp.contains_key(&source))
                 }
                 DataplaneDeferredIngress::Routed(_) => true,
-            })
+            };
+            if entry_runnable {
+                runnable = true;
+                break;
+            }
+            min_expiry_ms = min_expiry_ms.min(
+                deferred_at_ms.saturating_add(DATAPLANE_DEFERRED_RAW_INGRESS_MAX_AGE_MS),
+            );
+        }
+        self.driver
+            .deferred_raw_cache
+            .store(fsp_routes_version, len, runnable, min_expiry_ms);
+        runnable
     }
 
     pub(crate) fn attach_established_fast_ingress(
@@ -251,6 +365,12 @@ impl DataplaneLiveNode {
     #[cfg(test)]
     pub(crate) fn register_owner(&mut self, owner: OwnerId, config: OwnerConfig) {
         self.driver.register_owner(owner, config);
+        match owner.protocol() {
+            PacketProtocol::Fsp => self.track_fsp_owner_next_hop(owner.node_addr(), None),
+            PacketProtocol::Fmp => {
+                self.fsp_next_hops_missing_fmp.remove(&owner.node_addr());
+            }
+        }
     }
 
     pub(crate) fn register_owner_if_missing(
@@ -262,6 +382,12 @@ impl DataplaneLiveNode {
             return false;
         }
         self.driver.register_owner(owner, config);
+        match owner.protocol() {
+            PacketProtocol::Fsp => self.track_fsp_owner_next_hop(owner.node_addr(), None),
+            PacketProtocol::Fmp => {
+                self.fsp_next_hops_missing_fmp.remove(&owner.node_addr());
+            }
+        }
         true
     }
 
@@ -270,7 +396,7 @@ impl DataplaneLiveNode {
     }
 
     pub(crate) fn fsp_owner_destinations(&self) -> Vec<NodeAddr> {
-        self.driver.fsp_owner_destinations()
+        self.fsp_owner_next_hops.keys().copied().collect()
     }
 
     pub(crate) fn install_owner_fmp_session_routes(
@@ -284,6 +410,7 @@ impl DataplaneLiveNode {
         if routes.has_owner_mismatch(owner) {
             return Err(DataplaneLiveOwnerError::OwnerMismatch);
         }
+        let has_fmp_mmp = config.fmp_mmp.is_some();
         let Some(owner_state) = self.driver.owner_mut(owner) else {
             return Err(DataplaneLiveOwnerError::UnknownOwner);
         };
@@ -291,6 +418,9 @@ impl DataplaneLiveNode {
             return Err(DataplaneLiveOwnerError::OwnerMismatch);
         }
         owner_state.set_active_path(path);
+        if has_fmp_mmp {
+            self.driver.mark_fmp_mmp_needs_scan(owner);
+        }
         self.replace_registered_owner_routes(owner, routes);
         Ok(())
     }
@@ -320,7 +450,9 @@ impl DataplaneLiveNode {
             Some(path) => owner_state.set_active_path(path),
             None => owner_state.clear_active_path(),
         }
+        let next_hop = owner_state.fsp_wrap_next_hop();
 
+        self.track_fsp_owner_next_hop(owner.node_addr(), next_hop);
         self.replace_registered_owner_routes(owner, routes);
         Ok(())
     }
@@ -502,8 +634,7 @@ impl DataplaneLiveNode {
     }
 
     pub(crate) fn fsp_owner_next_hop(&self, node_addr: &NodeAddr) -> Option<NodeAddr> {
-        self.driver
-            .owner_fsp_next_hop(OwnerId::fsp_node(*node_addr))
+        self.fsp_owner_next_hops.get(node_addr).copied().flatten()
     }
 
     pub(crate) fn fmp_owner_send_context(
@@ -586,6 +717,10 @@ impl DataplaneLiveNode {
             .apply_fsp_path_mtu_signal(OwnerId::fsp_node(dest_addr), signal)
     }
 
+    pub(crate) fn min_fsp_rx_ages_by_next_hop(&self, now_ms: u64) -> HashMap<NodeAddr, u64> {
+        self.driver.min_fsp_rx_ages_by_next_hop(now_ms)
+    }
+
     pub(crate) fn min_fsp_rx_age_for_next_hop(
         &self,
         next_hop: &NodeAddr,
@@ -656,6 +791,7 @@ impl DataplaneLiveNode {
             return false;
         }
         owner.clear_active_path();
+        self.track_fsp_owner_next_hop(dest_addr, None);
         true
     }
 
@@ -675,6 +811,15 @@ impl DataplaneLiveNode {
     pub(crate) fn unregister_owner(&mut self, owner: OwnerId) {
         self.driver.unregister_owner(owner);
         self.routes.unregister_owner(owner);
+        match owner.protocol() {
+            PacketProtocol::Fsp => self.untrack_fsp_owner(owner.node_addr()),
+            PacketProtocol::Fmp => {
+                let hop = owner.node_addr();
+                if self.fsp_owners_by_next_hop.contains_key(&hop) {
+                    self.fsp_next_hops_missing_fmp.insert(hop);
+                }
+            }
+        }
     }
 
     fn replace_registered_owner_routes(
@@ -682,8 +827,7 @@ impl DataplaneLiveNode {
         owner: OwnerId,
         routes: DataplaneLiveOwnerRoutes,
     ) {
-        self.routes.unregister_owner(owner);
-        routes.apply_to(&mut self.routes);
+        self.routes.replace_owner_routes(owner, routes);
     }
 
     pub(crate) fn replace_owner_fsp_routes(
@@ -706,7 +850,9 @@ impl DataplaneLiveNode {
             Some(path) => owner_state.set_active_path(path),
             None => owner_state.clear_active_path(),
         }
+        let next_hop = owner_state.fsp_wrap_next_hop();
 
+        self.track_fsp_owner_next_hop(owner.node_addr(), next_hop);
         self.replace_registered_owner_routes(owner, routes);
         Ok(())
     }
@@ -890,6 +1036,7 @@ impl DataplaneLiveNode {
         drop(raw_ingress);
         if !prefetched.is_empty() {
             let deferred_at_ms = crate::time::now_ms();
+            self.driver.deferred_raw_cache.invalidate();
             self.deferred_raw_ingress.extend(
                 prefetched.drain(..).map(|packet| (packet.into(), deferred_at_ms)),
             );

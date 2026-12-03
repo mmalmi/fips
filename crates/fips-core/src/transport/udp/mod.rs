@@ -370,10 +370,8 @@ impl UdpTransport {
     /// resolved via DNS and cached for `DNS_CACHE_TTL` to avoid
     /// per-packet resolution overhead.
     async fn resolve_cached(&self, addr: &TransportAddr) -> Result<SocketAddr, TransportError> {
-        // Fast path: try numeric IP parse (no cache, no DNS)
-        if let Some(s) = addr.as_str()
-            && let Ok(sock_addr) = s.parse::<SocketAddr>()
-        {
+        // Fast path: use cached numeric IP parse (no DNS, no re-parsing).
+        if let Some(sock_addr) = addr.socket_addr() {
             return Ok(sock_addr);
         }
 

@@ -499,11 +499,19 @@ pub(crate) struct DataplaneAeadWorkerPool {
 }
 
 impl DataplaneAeadWorkerPool {
-    // One small packet per mobile live turn, not per collect/retire pass.
-    // Encrypted control records may retain the default bulk lane until opened.
+    // Small isolated packets complete in ~1.5us inline, avoiding the ~10-20us
+    // worker queue hop + Notify + timer churn for single-packet control/MMP/ping
+    // traffic. Keep mobile at 1 packet per live turn and allow up to 8 isolated
+    // small packets per desktop/server live turn (covering batched multi-peer
+    // small datagrams and 2-stage FSP->FMP seal/open chains without a worker
+    // hop), while multi-packet runs and packets > 512B continue offloading to
+    // the AEAD worker pool.
     fn begin_live_turn(&mut self) {
-        self.inline_packet_remaining =
-            usize::from(cfg!(any(target_os = "android", target_os = "ios")));
+        self.inline_packet_remaining = if cfg!(any(target_os = "android", target_os = "ios")) {
+            1
+        } else {
+            8
+        };
     }
 
     pub(crate) fn new(max_in_flight: usize) -> Self {
@@ -624,14 +632,15 @@ impl DataplaneAeadWorkerPool {
         prepared: &mut Vec<PreparedCryptoRun>,
         mut stage: impl FnMut(Arc<CryptoReadySlot>),
     ) -> bool {
+        // Ready but unretired work still occupies this pool. Check idleness
+        // once on entry so multiple isolated small packets in the same idle
+        // chunk can each complete inline without bouncing to a worker thread,
+        // while any offloaded run immediately stops further inline execution.
+        let mut pool_idle = self.counters.in_flight.load(Relaxed) == 0;
         let mut completed_inline = false;
         for prepared in prepared.drain(..) {
             let (mut run, cipher) = prepared.into_parts();
-            // Ready but unretired work still occupies this pool. Do not jump
-            // ahead of it or confuse pool-local idleness with executor idleness.
-            let inline = self.inline_packet_remaining != 0
-                && self.counters.in_flight.load(Relaxed) == 0
-                && run.is_small_packet();
+            let inline = pool_idle && self.inline_packet_remaining != 0 && run.is_small_packet();
             let run = self.prepare_owner_run(run, cipher);
             stage(Arc::clone(&run.slot));
             if inline {
@@ -648,6 +657,7 @@ impl DataplaneAeadWorkerPool {
                 }
                 crate::perf_profile::record_dataplane_aead_prepared_job(1);
             } else {
+                pool_idle = false;
                 self.submit_owner_run(run);
             }
         }

@@ -23,7 +23,7 @@
 
 use crate::identity::NodeAddr;
 use serde::{Serialize, Serializer};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
@@ -363,8 +363,8 @@ impl DownsampleAccum {
 impl Ring {
     fn new(aggregation: Aggregation) -> Self {
         Self {
-            fast: VecDeque::with_capacity(FAST_RING_CAPACITY),
-            slow: VecDeque::with_capacity(SLOW_RING_CAPACITY),
+            fast: VecDeque::new(),
+            slow: VecDeque::new(),
             accum: DownsampleAccum::new(),
             aggregation,
             prev_total: None,
@@ -435,33 +435,24 @@ pub struct PeerStatsRings {
     rings: Vec<Ring>,
     first_seen: Instant,
     last_contact: Instant,
+    last_tick_seq: u64,
 }
 
 impl PeerStatsRings {
-    fn new(now: Instant, fast_pushes_so_far: u64) -> Self {
-        let mut rings: Vec<Ring> = ALL_PEER_METRICS
+    fn new(now: Instant) -> Self {
+        let rings: Vec<Ring> = ALL_PEER_METRICS
             .iter()
             .map(|m| Ring::new(m.aggregation()))
             .collect();
 
-        // Back-fill NaN so this peer's rings share a time axis with the
-        // node-level rings that have been collecting since start. We
-        // fill up to (but not including) the slot this tick will take.
-        let n_fast = (fast_pushes_so_far as usize).min(FAST_RING_CAPACITY);
-        let n_slow = ((fast_pushes_so_far as usize) / DOWNSAMPLE_FACTOR).min(SLOW_RING_CAPACITY);
-        for ring in &mut rings {
-            for _ in 0..n_fast {
-                ring.fast.push_back(f64::NAN);
-            }
-            for _ in 0..n_slow {
-                ring.slow.push_back(f64::NAN);
-            }
-        }
-
+        // Leading NaN alignment with node-level rings is materialized lazily
+        // on query in `StatsHistory::build_series`, avoiding eager allocation
+        // and NaN back-fill churn for short-lived peers.
         Self {
             rings,
             first_seen: now,
             last_contact: now,
+            last_tick_seq: 0,
         }
     }
 
@@ -594,22 +585,24 @@ impl StatsHistory {
         }
 
         // Per-peer metrics.
-        let mut seen: HashSet<NodeAddr> = HashSet::with_capacity(peers.len());
+        let tick_seq = self.fast_pushes + 1;
         for ps in peers {
-            seen.insert(ps.node_addr);
             let entry = self
                 .peers
                 .entry(ps.node_addr)
-                .or_insert_with(|| PeerStatsRings::new(now, self.fast_pushes));
+                .or_insert_with(|| PeerStatsRings::new(now));
+            entry.last_tick_seq = tick_seq;
             entry.push_sample(ps, now);
         }
-        for (addr, rings) in self.peers.iter_mut() {
-            if !seen.contains(addr) {
+        let mut inactive_count = 0usize;
+        for rings in self.peers.values_mut() {
+            if rings.last_tick_seq != tick_seq {
                 rings.push_nan();
+                inactive_count += 1;
             }
         }
 
-        self.fast_pushes += 1;
+        self.fast_pushes = tick_seq;
         if self.fast_pushes.is_multiple_of(DOWNSAMPLE_FACTOR as u64) {
             for ring in &mut self.rings {
                 ring.flush_slow();
@@ -621,18 +614,22 @@ impl StatsHistory {
 
         // Evict peers silent for at least PEER_EVICTION_SECS.
         let threshold = Duration::from_secs(PEER_EVICTION_SECS);
-        self.peers
-            .retain(|_, rings| now.duration_since(rings.last_contact) < threshold);
-        self.prune_inactive_peer_histories(&seen);
+        if inactive_count > 0 {
+            self.peers
+                .retain(|_, rings| now.duration_since(rings.last_contact) < threshold);
+            if inactive_count > MAX_INACTIVE_PEER_HISTORIES {
+                self.prune_inactive_peer_histories(tick_seq);
+            }
+        }
 
         self.last_tick = Some(now);
     }
 
-    fn prune_inactive_peer_histories(&mut self, active: &HashSet<NodeAddr>) {
+    fn prune_inactive_peer_histories(&mut self, active_tick_seq: u64) {
         let mut inactive = self
             .peers
             .iter()
-            .filter(|(addr, _)| !active.contains(addr))
+            .filter(|(_, rings)| rings.last_tick_seq != active_tick_seq)
             .map(|(addr, rings)| (*addr, rings.last_contact))
             .collect::<Vec<_>>();
         let overflow = inactive.len().saturating_sub(MAX_INACTIVE_PEER_HISTORIES);

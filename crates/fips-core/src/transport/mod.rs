@@ -445,23 +445,58 @@ impl fmt::Display for LinkDirection {
 ///
 /// The bytes are immutable and shared so hot-path clones can carry path
 /// evidence through receive/session bookkeeping without copying address bytes.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct TransportAddr(Arc<[u8]>);
+#[derive(Clone)]
+pub struct TransportAddr {
+    bytes: Arc<[u8]>,
+    socket_addr: Option<std::net::SocketAddr>,
+}
+
+impl PartialEq for TransportAddr {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes) || self.bytes == other.bytes
+    }
+}
+
+impl Eq for TransportAddr {}
+
+impl std::hash::Hash for TransportAddr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
+
+fn parse_socket_addr_bytes(bytes: &[u8]) -> Option<std::net::SocketAddr> {
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+}
 
 impl TransportAddr {
     /// Create a transport address from raw bytes.
     pub fn new(bytes: Vec<u8>) -> Self {
-        Self(bytes.into())
+        let socket_addr = parse_socket_addr_bytes(&bytes);
+        Self {
+            bytes: bytes.into(),
+            socket_addr,
+        }
     }
 
     /// Create a transport address from a byte slice.
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(Arc::from(bytes))
+        let socket_addr = parse_socket_addr_bytes(bytes);
+        Self {
+            bytes: Arc::from(bytes),
+            socket_addr,
+        }
     }
 
     /// Create a transport address from a string.
     pub fn from_string(s: &str) -> Self {
-        Self(Arc::from(s.as_bytes()))
+        let socket_addr = s.parse::<std::net::SocketAddr>().ok();
+        Self {
+            bytes: Arc::from(s.as_bytes()),
+            socket_addr,
+        }
     }
 
     /// Create a transport address from a `SocketAddr` without libc
@@ -470,8 +505,8 @@ impl TransportAddr {
     /// as plain decimal byte writes.
     pub fn from_socket_addr(addr: std::net::SocketAddr) -> Self {
         match addr {
-            std::net::SocketAddr::V4(addr) => {
-                let octets = addr.ip().octets();
+            std::net::SocketAddr::V4(v4) => {
+                let octets = v4.ip().octets();
                 let mut buf = Vec::with_capacity(21);
                 push_decimal_u8(&mut buf, octets[0]);
                 buf.push(b'.');
@@ -481,40 +516,51 @@ impl TransportAddr {
                 buf.push(b'.');
                 push_decimal_u8(&mut buf, octets[3]);
                 buf.push(b':');
-                push_decimal_u16(&mut buf, addr.port());
-                Self(buf.into())
+                push_decimal_u16(&mut buf, v4.port());
+                Self {
+                    bytes: buf.into(),
+                    socket_addr: Some(addr),
+                }
             }
-            std::net::SocketAddr::V6(addr) => {
+            std::net::SocketAddr::V6(v6) => {
                 use std::io::Write;
                 let mut buf = Vec::with_capacity(56);
                 buf.push(b'[');
-                write!(&mut buf, "{}", addr.ip()).expect("Vec<u8>::write_fmt is infallible");
+                write!(&mut buf, "{}", v6.ip()).expect("Vec<u8>::write_fmt is infallible");
                 buf.push(b']');
                 buf.push(b':');
-                push_decimal_u16(&mut buf, addr.port());
-                Self(buf.into())
+                push_decimal_u16(&mut buf, v6.port());
+                Self {
+                    bytes: buf.into(),
+                    socket_addr: Some(addr),
+                }
             }
         }
     }
 
+    /// Return the parsed numeric socket address if this address is a numeric IP:port.
+    pub fn socket_addr(&self) -> Option<std::net::SocketAddr> {
+        self.socket_addr
+    }
+
     /// Get the raw bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
     }
 
     /// Try to interpret as a UTF-8 string.
     pub fn as_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.0).ok()
+        std::str::from_utf8(&self.bytes).ok()
     }
 
     /// Get the length in bytes.
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
     /// Check if empty.
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.bytes.is_empty()
     }
 }
 
@@ -557,7 +603,7 @@ impl fmt::Debug for TransportAddr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.as_str() {
             Some(s) => write!(f, "TransportAddr(\"{}\")", s),
-            None => write!(f, "TransportAddr({:?})", self.0),
+            None => write!(f, "TransportAddr({:?})", self.bytes),
         }
     }
 }
@@ -568,7 +614,7 @@ impl fmt::Display for TransportAddr {
         match self.as_str() {
             Some(s) => write!(f, "{}", s),
             None => {
-                for byte in self.0.iter() {
+                for byte in self.bytes.iter() {
                     write!(f, "{:02x}", byte)?;
                 }
                 Ok(())
@@ -585,7 +631,11 @@ impl From<&str> for TransportAddr {
 
 impl From<String> for TransportAddr {
     fn from(s: String) -> Self {
-        Self(s.into_bytes().into())
+        let socket_addr = s.parse::<std::net::SocketAddr>().ok();
+        Self {
+            bytes: s.into_bytes().into(),
+            socket_addr,
+        }
     }
 }
 

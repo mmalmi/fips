@@ -1,6 +1,6 @@
 [package]
 name = "nvpn-fips-core"
-version = "0.4.126"
+version = "0.4.127"
 edition = "2024"
 description = "Nostr VPN's reusable FIPS mesh, endpoint, transport, and protocol library"
 license = "MIT"

@@ -107,6 +107,10 @@ impl ReadyShardQueue {
     fn has_ready(&self) -> bool {
         !self.queue.is_empty()
     }
+
+    fn iter(&self) -> std::collections::vec_deque::Iter<'_, usize> {
+        self.queue.iter()
+    }
 }
 
 #[derive(Clone, Debug)]

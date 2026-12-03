@@ -268,8 +268,11 @@ impl Node {
         &mut self,
         next_hop_addr: &NodeAddr,
     ) -> usize {
-        let destinations = self.dataplane.fsp_owner_destinations();
         let now_ms = Self::now_ms();
+        let destinations = self.dataplane.fsp_owner_destinations_affected_by_fmp_update(
+            next_hop_addr,
+            self.session_direct_degradation.active_destinations(now_ms),
+        );
         let mut refreshed = 0usize;
         for dest in destinations {
             let current_next_hop = self.dataplane.fsp_owner_next_hop(&dest);
@@ -514,16 +517,23 @@ impl Node {
     pub(in crate::node) fn dataplane_direct_fsp_sources_for_rx_turn(
         &mut self,
     ) -> crate::dataplane::DataplaneDirectFspSources {
-        let link_revision = self.links.address_revision();
+        let ble_link_revision = self
+            .transports
+            .values()
+            .any(|transport| transport.transport_type() == &crate::transport::TransportType::BLE)
+            .then(|| self.links.address_revision());
         if self.dataplane_direct_fsp_sources_dirty
-            || self.dataplane_direct_fsp_sources_link_revision != link_revision
+            || ble_link_revision
+                .is_some_and(|revision| self.dataplane_direct_fsp_sources_link_revision != revision)
         {
             let sources = self.dataplane_direct_fsp_sources();
             self.dataplane
                 .set_established_fast_ingress_direct_fsp_sources(sources.clone());
             self.dataplane_direct_fsp_sources = sources;
             self.dataplane_direct_fsp_sources_dirty = false;
-            self.dataplane_direct_fsp_sources_link_revision = link_revision;
+            if let Some(revision) = ble_link_revision {
+                self.dataplane_direct_fsp_sources_link_revision = revision;
+            }
         }
         self.dataplane_direct_fsp_sources.clone()
     }
@@ -531,7 +541,7 @@ impl Node {
     pub(in crate::node) fn dataplane_direct_fsp_sources(
         &self,
     ) -> crate::dataplane::DataplaneDirectFspSources {
-        let mut sources = Vec::new();
+        let mut sources = Vec::with_capacity(self.peers.len());
         for (node_addr, peer) in &self.peers {
             let (Some(transport_id), Some(remote_addr)) =
                 (peer.transport_id(), peer.current_addr().cloned())

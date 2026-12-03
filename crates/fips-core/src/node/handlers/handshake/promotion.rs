@@ -555,9 +555,9 @@ impl Node {
             active.local_udp_listeners.clear();
             active.local_udp_listeners_received = false;
             active.client_support_sent = false;
-            active.client_only = false;
             active.routing_role_sequence = None;
         }
+        self.peers.set_peer_client_only(peer, false);
         self.refresh_client_role();
         self.handle_peer_removal_tree_cleanup(peer);
         self.coord_cache.invalidate_via_node(peer);

@@ -301,6 +301,22 @@ impl RecentPeers {
         if self.peers.len() <= RECENT_PEERS_MAX_PEERS {
             return;
         }
+        if self.peers.len() == RECENT_PEERS_MAX_PEERS + 1 {
+            if let Some(oldest_npub) = self
+                .peers
+                .iter()
+                .min_by(|(left_npub, left_peer), (right_npub, right_peer)| {
+                    left_peer
+                        .last_authenticated_at_ms
+                        .cmp(&right_peer.last_authenticated_at_ms)
+                        .then_with(|| left_npub.cmp(right_npub))
+                })
+                .map(|(npub, _)| npub.clone())
+            {
+                self.peers.remove(&oldest_npub);
+            }
+            return;
+        }
         let mut newest = self
             .peers
             .iter()

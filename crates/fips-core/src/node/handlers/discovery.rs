@@ -9,8 +9,10 @@ use crate::bloom::BloomFilter;
 use crate::config::RoutingMode;
 use crate::node::{Node, PathMtuUpdate, RecentResponseForward, SESSION_RECOVERY_QUIET_MS};
 use crate::proto::lookup::{
-    LookupPeerCandidate, LookupPeerPlan, plan_forward_peers, plan_initiate_peers,
+    LookupPeerCandidate, LookupPeerPlan, plan_initiate_peers,
 };
+#[cfg(test)]
+use crate::proto::lookup::plan_forward_peers;
 use crate::protocol::{LookupRequest, LookupResponse};
 use crate::transport::{TransportAddr, TransportId};
 use crate::{NodeAddr, NodeError, PeerIdentity};
@@ -682,11 +684,46 @@ impl Node {
     ) -> LookupForwardOutcome {
         let mut forward_limiter_checked = false;
 
-        let candidates: Vec<_> = self
-            .lookup_peer_candidates(&request.target)
-            .into_iter()
-            .filter(|candidate| self.lookup_peer_mtu(&candidate.addr) >= request.min_mtu)
-            .collect();
+        // Fast path: if the target is a healthy direct active peer with
+        // sufficient link MTU, forward directly without scanning the full peer
+        // table for fallback/tree candidates.
+        let direct_target_state = (request.target != *from)
+            .then(|| {
+                self.peers.get(&request.target).and_then(|peer| {
+                    (peer.can_send() && self.peer_link_mtu(peer) >= request.min_mtu)
+                        .then_some(peer.is_healthy())
+                })
+            })
+            .flatten();
+        if direct_target_state == Some(true) {
+            if !self.should_forward_lookup_for_target(from, &request, allow_deferral) {
+                return LookupForwardOutcome::RateLimited;
+            }
+            forward_limiter_checked = true;
+            let encoded = request.encode();
+            match self
+                .send_dataplane_fmp_link_plaintext(&request.target, &encoded, false)
+                .await
+            {
+                Ok(()) => {
+                    info!(
+                        request_id = request.request_id,
+                        target = %self.peer_display_name(&request.target),
+                        "Forwarded LookupRequest to direct target peer"
+                    );
+                    return LookupForwardOutcome::Forwarded;
+                }
+                Err(error) => {
+                    debug!(
+                        request_id = request.request_id,
+                        target = %self.peer_display_name(&request.target),
+                        error = %error,
+                        "Failed to forward LookupRequest to direct target peer"
+                    );
+                }
+            }
+        }
+
         let reply_learned_fallback_enabled = self.config.node.routing.mode
             == RoutingMode::ReplyLearned
             && self.should_use_reply_learned_lookup_fallback_for_origin_target(
@@ -694,30 +731,20 @@ impl Node {
                 &request.origin,
                 &request.target,
             );
-        let plan = plan_forward_peers(
+        let plan = self.plan_forward_sendable_peers(
             *from,
             request.origin,
             request.target,
-            self.config.node.routing.mode,
+            request.min_mtu,
             reply_learned_fallback_enabled,
-            &candidates,
-            MAX_REPLY_LEARNED_EXTRA_LOOKUP_PEERS,
         );
         let forward_to = plan.peers;
 
-        // If the target is a direct active peer, hand the lookup to it even
-        // when it is not part of our current tree neighborhood. Stale direct
-        // targets remain probeable, but reply-learned routing lets a planned
-        // healthy fallback carry the request instead of giving the stale target
-        // exclusive request-id ownership.
+        // If the target is a stale direct active peer, probe it unless
+        // reply-learned routing already has a planned healthy fallback.
         let stale_direct_probe_allowed =
             self.config.node.routing.mode != RoutingMode::ReplyLearned || forward_to.is_empty();
-        let direct_target_sendable = request.target != *from
-            && self.lookup_peer_mtu(&request.target) >= request.min_mtu
-            && self.peers.get(&request.target).is_some_and(|peer| {
-                peer.can_send() && (peer.is_healthy() || stale_direct_probe_allowed)
-            });
-        if direct_target_sendable {
+        if direct_target_state == Some(false) && stale_direct_probe_allowed {
             if !self.should_forward_lookup_for_target(from, &request, allow_deferral) {
                 return LookupForwardOutcome::RateLimited;
             }
@@ -836,6 +863,7 @@ impl Node {
         false
     }
 
+    #[cfg(test)]
     fn lookup_peer_candidates(&self, target: &NodeAddr) -> Vec<LookupPeerCandidate> {
         let target_hash = BloomFilter::hash_pair(target.as_bytes());
         self.peers
@@ -855,6 +883,210 @@ impl Node {
                     == Some(true),
             })
             .collect()
+    }
+
+    fn plan_forward_sendable_peers(
+        &self,
+        from: NodeAddr,
+        origin: NodeAddr,
+        target: NodeAddr,
+        min_mtu: u16,
+        reply_learned_fallback_enabled: bool,
+    ) -> LookupPeerPlan {
+        let routing_mode = self.config.node.routing.mode;
+        let use_reply_learned_fallback =
+            routing_mode == RoutingMode::ReplyLearned && reply_learned_fallback_enabled;
+        let open_explicit_target = use_reply_learned_fallback
+            && self.config.node.discovery.nostr.policy == crate::config::NostrDiscoveryPolicy::Open
+            && self.is_explicit_target_identity(&target);
+        let has_configured_peers = !self.configured_peers.is_empty();
+        let has_unattached_blocks = self.discovery_fallback_transit.has_unattached_blocks();
+        let target_hash = BloomFilter::hash_pair(target.as_bytes());
+
+        let mut tree_matches = Vec::new();
+        let mut non_tree_matches = Vec::new();
+        let mut configured_fallbacks = Vec::new();
+        let mut other_fallbacks = Vec::new();
+
+        let mut consider = |addr: &NodeAddr, peer: &crate::peer::ActivePeer| {
+            if *addr == from || !peer.can_send() || (peer.client_only && *addr != target) {
+                return;
+            }
+            let target_unhealthy_in_reply_learned =
+                routing_mode == RoutingMode::ReplyLearned && *addr == target && !peer.is_healthy();
+            let may_reach_target = peer
+                .inbound_filter()
+                .is_some_and(|filter| filter.contains_hash_pair(target_hash));
+
+            if may_reach_target {
+                if min_mtu > 0 && self.peer_link_mtu(peer) < min_mtu {
+                    return;
+                }
+                if self.is_tree_peer(addr) {
+                    if !target_unhealthy_in_reply_learned {
+                        tree_matches.push(*addr);
+                    }
+                    return;
+                }
+                if !use_reply_learned_fallback {
+                    if tree_matches.is_empty() {
+                        non_tree_matches.push(*addr);
+                    }
+                    return;
+                }
+            } else if !use_reply_learned_fallback {
+                return;
+            }
+
+            if !use_reply_learned_fallback
+                || *addr == origin
+                || target_unhealthy_in_reply_learned
+                || configured_fallbacks.len() >= MAX_REPLY_LEARNED_EXTRA_LOOKUP_PEERS
+            {
+                return;
+            }
+
+            let configured = has_configured_peers
+                && self.configured_discovery_fallback_transit(addr) == Some(true);
+            if !configured {
+                if open_explicit_target
+                    || other_fallbacks.len() >= MAX_REPLY_LEARNED_EXTRA_LOOKUP_PEERS
+                {
+                    return;
+                }
+                let allowed = if !has_unattached_blocks {
+                    *addr == target
+                        || (!peer.discovery_fallback_transit_blocked
+                            && peer.transport_id().is_none_or(|transport_id| {
+                                !self.bootstrap_transports.contains(&transport_id)
+                            }))
+                } else {
+                    self.discovery_fallback_transit.allows_lookup_fallback_peer(
+                        addr,
+                        &target,
+                        peer.transport_id(),
+                        |transport_id| self.bootstrap_transports.contains(&transport_id),
+                    )
+                };
+                if !allowed {
+                    return;
+                }
+            }
+            if !may_reach_target && min_mtu > 0 && self.peer_link_mtu(peer) < min_mtu {
+                return;
+            }
+            if configured {
+                configured_fallbacks.push(*addr);
+            } else {
+                other_fallbacks.push(*addr);
+            }
+        };
+
+        for (addr, peer) in self.peers.router_peers() {
+            consider(addr, peer);
+        }
+        if let Some(target_peer) = self.peers.get(&target)
+            && target_peer.client_only
+        {
+            consider(&target, target_peer);
+        }
+
+        let tree_match_count = tree_matches.len();
+        let mut peers = tree_matches;
+        if use_reply_learned_fallback {
+            let fallback_budget =
+                MAX_REPLY_LEARNED_EXTRA_LOOKUP_PEERS.saturating_sub(tree_match_count);
+            for addr in configured_fallbacks
+                .into_iter()
+                .chain(other_fallbacks)
+                .take(fallback_budget)
+            {
+                peers.push(addr);
+            }
+        } else if peers.is_empty() {
+            peers = non_tree_matches;
+        }
+
+        let used_fallback = !peers.is_empty()
+            && ((routing_mode == RoutingMode::ReplyLearned && peers.len() > tree_match_count)
+                || (routing_mode != RoutingMode::ReplyLearned && tree_match_count == 0));
+
+        LookupPeerPlan {
+            peers,
+            tree_match_count,
+            used_fallback,
+        }
+    }
+
+    fn lookup_sendable_peer_candidates(
+        &self,
+        target: &NodeAddr,
+        min_mtu: u16,
+        exclude_from: Option<&NodeAddr>,
+        include_fallback: bool,
+    ) -> Vec<LookupPeerCandidate> {
+        let target_hash = BloomFilter::hash_pair(target.as_bytes());
+        let open_explicit_target = include_fallback
+            && self.config.node.discovery.nostr.policy == crate::config::NostrDiscoveryPolicy::Open
+            && self.is_explicit_target_identity(target);
+        let mut candidates = Vec::new();
+        let mut push_candidate = |addr: &NodeAddr, peer: &crate::peer::ActivePeer| {
+            if !peer.can_send() || (peer.client_only && addr != target) {
+                return;
+            }
+            if exclude_from.is_some_and(|from| addr == from) {
+                return;
+            }
+            let may_reach_target = peer
+                .inbound_filter()
+                .is_some_and(|filter| filter.contains_hash_pair(target_hash));
+            if !may_reach_target && !include_fallback {
+                return;
+            }
+            let (reply_learned_fallback_allowed, configured_reply_learned_fallback_transit) =
+                if include_fallback {
+                    let configured = self.configured_discovery_fallback_transit(addr) == Some(true);
+                    let allowed = if open_explicit_target {
+                        configured
+                    } else if configured {
+                        true
+                    } else {
+                        self.discovery_fallback_transit.allows_lookup_fallback_peer(
+                            addr,
+                            target,
+                            peer.transport_id(),
+                            |transport_id| self.bootstrap_transports.contains(&transport_id),
+                        )
+                    };
+                    (allowed, configured)
+                } else {
+                    (false, false)
+                };
+            if !may_reach_target && !reply_learned_fallback_allowed {
+                return;
+            }
+            if min_mtu > 0 && self.peer_link_mtu(peer) < min_mtu {
+                return;
+            }
+            candidates.push(LookupPeerCandidate {
+                addr: *addr,
+                can_send: true,
+                is_healthy: peer.is_healthy(),
+                is_tree_peer: self.is_tree_peer(addr),
+                may_reach_target,
+                reply_learned_fallback_allowed,
+                configured_reply_learned_fallback_transit,
+            });
+        };
+        for (addr, peer) in self.peers.router_peers() {
+            push_candidate(addr, peer);
+        }
+        if let Some(target_peer) = self.peers.get(target)
+            && target_peer.client_only
+        {
+            push_candidate(target, target_peer);
+        }
+        candidates
     }
 }
 

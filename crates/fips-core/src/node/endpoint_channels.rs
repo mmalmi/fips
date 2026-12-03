@@ -126,15 +126,27 @@ pub(crate) struct EndpointDataPayload {
     service_carrier: Option<crate::endpoint::ServiceCarrierDiagnostics>,
 }
 
+const FSP_ENDPOINT_OUTBOUND_HEADROOM: usize =
+    crate::node::wire::ESTABLISHED_HEADER_SIZE
+        + std::mem::size_of::<u32>()
+        + crate::protocol::SESSION_DATAGRAM_HEADER_SIZE
+        + crate::node::session_wire::FSP_HEADER_SIZE
+        + crate::node::session_wire::FSP_INNER_HEADER_SIZE;
+const FSP_ENDPOINT_OUTBOUND_TAILROOM: usize = crate::noise::TAG_SIZE * 2;
+
 impl EndpointDataPayload {
     pub(crate) fn from_packet_payload(payload: Vec<u8>) -> Option<Self> {
-        (payload.len() <= crate::node::session_wire::fsp_endpoint_data_max_body_len()).then_some(
+        (payload.len() <= crate::node::session_wire::fsp_endpoint_data_max_body_len()).then(|| {
             Self {
                 msg_type: crate::protocol::SessionMessageType::EndpointData.to_byte(),
-                body: crate::transport::PacketBuffer::new(payload),
+                body: crate::transport::PacketBuffer::from_headroom_slices(
+                    FSP_ENDPOINT_OUTBOUND_HEADROOM,
+                    &[payload.as_slice()],
+                    FSP_ENDPOINT_OUTBOUND_TAILROOM,
+                ),
                 service_carrier: None,
-            },
-        )
+            }
+        })
     }
 
     pub(crate) fn from_service_datagram(
@@ -145,14 +157,15 @@ impl EndpointDataPayload {
         if payload.len() > crate::node::session_wire::fsp_service_datagram_max_body_len() {
             return None;
         }
-        let mut body =
-            Vec::with_capacity(crate::node::session_wire::FSP_PORT_HEADER_SIZE + payload.len());
-        body.extend_from_slice(&source_port.to_le_bytes());
-        body.extend_from_slice(&destination_port.to_le_bytes());
-        body.extend_from_slice(&payload);
+        let src = source_port.to_le_bytes();
+        let dst = destination_port.to_le_bytes();
         Some(Self {
             msg_type: crate::protocol::SessionMessageType::DataPacket.to_byte(),
-            body: crate::transport::PacketBuffer::new(body),
+            body: crate::transport::PacketBuffer::from_headroom_slices(
+                FSP_ENDPOINT_OUTBOUND_HEADROOM,
+                &[&src, &dst, payload.as_slice()],
+                FSP_ENDPOINT_OUTBOUND_TAILROOM,
+            ),
             service_carrier: None,
         })
     }

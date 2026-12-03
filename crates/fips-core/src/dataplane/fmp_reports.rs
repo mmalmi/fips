@@ -5,10 +5,11 @@ impl DataplaneLiveNode {
 
     // This is a conservative wake hint, not report authority. Touch only the
     // changed owner; collection replaces stale hints after removal or rekey.
-    fn note_fmp_report_deadline(&mut self, due: Option<std::time::Instant>) {
+    fn note_fmp_report_deadline(&mut self, owner: OwnerId, due: Option<std::time::Instant>) {
         if let Some(due) = due {
             self.fmp_report_deadline =
                 Some(self.fmp_report_deadline.map_or(due, |old| old.min(due)));
+            self.driver.note_fmp_report_deadline(owner, Some(due));
         }
     }
 
@@ -16,13 +17,14 @@ impl DataplaneLiveNode {
         &mut self,
         receive: DataplaneAuthenticatedFmpMmpReceive,
     ) -> Result<Option<std::time::Duration>, DataplaneFmpMmpSkip> {
-        let Some(owner_state) = self.driver.owner_mut(receive.owner) else {
+        let owner = receive.owner;
+        let Some(owner_state) = self.driver.owner_mut(owner) else {
             return Err(DataplaneFmpMmpSkip::UnknownOwner);
         };
         let now = receive.now;
         let result = owner_state.record_authenticated_fmp_receive(receive);
         let due = owner_state.next_fmp_mmp_report_at(now);
-        self.note_fmp_report_deadline(due);
+        self.note_fmp_report_deadline(owner, due);
         result
     }
 
@@ -40,7 +42,7 @@ impl DataplaneLiveNode {
         };
         owner_state.record_fmp_send_result(counter, timestamp_ms, bytes_sent, elicits_report);
         let due = owner_state.next_fmp_mmp_report_at(std::time::Instant::now());
-        self.note_fmp_report_deadline(due);
+        self.note_fmp_report_deadline(owner, due);
     }
 
     /// Transfer the winning pending connection's sender before any active sends.
@@ -51,7 +53,8 @@ impl DataplaneLiveNode {
         expected_generation: u64,
         sender: crate::mmp::SenderState,
     ) -> Result<(), crate::mmp::SenderState> {
-        let Some(owner) = self.driver.owner_mut(OwnerId::fmp_node(*node)) else {
+        let owner_id = OwnerId::fmp_node(*node);
+        let Some(owner) = self.driver.owner_mut(owner_id) else {
             return Err(sender);
         };
         if owner.generation != expected_generation {
@@ -64,7 +67,7 @@ impl DataplaneLiveNode {
         mmp.sender.absorb_pending_sender(sender)?;
         mmp.sender_report_pending |= pending_data;
         let due = owner.next_fmp_mmp_report_at(std::time::Instant::now());
-        self.note_fmp_report_deadline(due);
+        self.note_fmp_report_deadline(owner_id, due);
         Ok(())
     }
 
@@ -81,7 +84,7 @@ impl DataplaneLiveNode {
         };
         let result = owner_state.process_fmp_mmp_receiver_report(rr, now_ms, now);
         let due = owner_state.next_fmp_mmp_report_at(now);
-        self.note_fmp_report_deadline(due);
+        self.note_fmp_report_deadline(owner, due);
         result
     }
 
@@ -108,6 +111,14 @@ impl OwnerState {
             .then(|| mmp.receiver.next_report_at(now))
             .flatten();
         sender.into_iter().chain(receiver).min()
+    }
+
+    fn next_fmp_mmp_log_at(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.owner.protocol() != PacketProtocol::Fmp {
+            return None;
+        }
+        let mmp = self.fmp_mmp.as_ref()?;
+        Some(mmp.next_log_at(now))
     }
 }
 

@@ -1,8 +1,20 @@
+#[cfg(test)]
 fn copy_forwarded_session_datagram(payload: &[u8], ttl: u8, path_mtu: u16) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(1 + payload.len());
-    buf.push(LinkMessageType::SessionDatagram.to_byte());
-    buf.extend_from_slice(payload);
-    let rewritten = rewrite_forwarded_session_datagram_bytes(&mut buf, ttl, path_mtu);
+    copy_forwarded_session_datagram_buffer(payload, ttl, path_mtu).into_vec()
+}
+
+fn copy_forwarded_session_datagram_buffer(
+    payload: &[u8],
+    ttl: u8,
+    path_mtu: u16,
+) -> PacketBuffer {
+    let msg_type = [LinkMessageType::SessionDatagram.to_byte()];
+    let mut buf = PacketBuffer::from_headroom_slices(
+        crate::node::wire::ESTABLISHED_HEADER_SIZE + std::mem::size_of::<u32>(),
+        &[&msg_type, payload],
+        crate::noise::TAG_SIZE,
+    );
+    let rewritten = rewrite_forwarded_session_datagram(&mut buf, ttl, path_mtu);
     debug_assert!(
         rewritten,
         "decoded session datagram must remain rewriteable"

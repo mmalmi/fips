@@ -1,37 +1,78 @@
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct DataplaneLiveRouteTable {
     fmp: HashMap<FmpIngressRouteKey, DataplaneIngressRoute>,
     fsp: HashMap<NodeAddr, DataplaneIngressRoute>,
     tun_outbound: HashMap<FipsTunDestinationPrefix, DataplaneTunOutboundRoute>,
     endpoint: HashMap<NodeAddr, DataplaneEndpointDataRoute>,
+    fmp_owner_keys: HashMap<OwnerId, Vec<FmpIngressRouteKey>>,
+    fsp_owner_keys: HashMap<OwnerId, Vec<NodeAddr>>,
+    tun_owner_keys: HashMap<OwnerId, Vec<FipsTunDestinationPrefix>>,
+    endpoint_owner_keys: HashMap<OwnerId, Vec<NodeAddr>>,
+    fsp_routes_version: u64,
     established_fast_ingress: DataplaneEstablishedFastIngressSnapshot,
 }
 
+impl Default for DataplaneLiveRouteTable {
+    fn default() -> Self {
+        Self {
+            fmp: HashMap::new(),
+            fsp: HashMap::new(),
+            tun_outbound: HashMap::new(),
+            endpoint: HashMap::new(),
+            fmp_owner_keys: HashMap::new(),
+            fsp_owner_keys: HashMap::new(),
+            tun_owner_keys: HashMap::new(),
+            endpoint_owner_keys: HashMap::new(),
+            fsp_routes_version: 1,
+            established_fast_ingress: DataplaneEstablishedFastIngressSnapshot::default(),
+        }
+    }
+}
+
 impl DataplaneLiveRouteTable {
+    pub(crate) fn fsp_routes_version(&self) -> u64 {
+        self.fsp_routes_version
+    }
+
+    fn bump_fsp_routes_version(&mut self) {
+        self.fsp_routes_version = self.fsp_routes_version.wrapping_add(1).max(1);
+    }
+
     pub(crate) fn established_fast_ingress_snapshot(
         &self,
     ) -> DataplaneEstablishedFastIngressSnapshot {
         self.established_fast_ingress.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn register_fmp(
         &mut self,
         transport_id: TransportId,
         receiver_idx: u32,
         route: DataplaneIngressRoute,
     ) {
-        self.fmp
-            .insert(FmpIngressRouteKey::new(transport_id, receiver_idx), route);
+        let key = FmpIngressRouteKey::new(transport_id, receiver_idx);
+        self.fmp.insert(key, route);
+        let keys = self.fmp_owner_keys.entry(route.owner).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
         self.established_fast_ingress
             .register_fmp(transport_id, receiver_idx, route);
     }
 
+    #[cfg(test)]
     pub(crate) fn register_fsp(
         &mut self,
         source_addr: NodeAddr,
         route: DataplaneIngressRoute,
     ) {
         self.fsp.insert(source_addr, route);
+        let keys = self.fsp_owner_keys.entry(route.owner).or_default();
+        if !keys.contains(&source_addr) {
+            keys.push(source_addr);
+        }
+        self.bump_fsp_routes_version();
         self.established_fast_ingress
             .register_fsp(source_addr, route);
     }
@@ -49,8 +90,13 @@ impl DataplaneLiveRouteTable {
         dest_addr: NodeAddr,
         route: DataplaneTunOutboundRoute,
     ) {
-        self.tun_outbound
-            .insert(FipsTunDestinationPrefix::from_node_addr(dest_addr), route);
+        let key = FipsTunDestinationPrefix::from_node_addr(dest_addr);
+        let owner = route.owner();
+        self.tun_outbound.insert(key, route);
+        let keys = self.tun_owner_keys.entry(owner).or_default();
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
     }
 
     pub(crate) fn register_endpoint_destination(
@@ -58,21 +104,231 @@ impl DataplaneLiveRouteTable {
         dest_addr: NodeAddr,
         route: DataplaneEndpointDataRoute,
     ) {
+        let owner = route.owner();
         self.endpoint.insert(dest_addr, route);
+        let keys = self.endpoint_owner_keys.entry(owner).or_default();
+        if !keys.contains(&dest_addr) {
+            keys.push(dest_addr);
+        }
     }
 
     pub(crate) fn unregister_owner(&mut self, owner: OwnerId) -> usize {
-        let before =
-            self.fmp.len() + self.fsp.len() + self.tun_outbound.len() + self.endpoint.len();
-        self.fmp.retain(|_, route| route.owner != owner);
-        self.fsp.retain(|_, route| route.owner != owner);
-        self.tun_outbound
-            .retain(|_, route| route.owner() != owner);
-        self.endpoint.retain(|_, route| route.owner() != owner);
-        self.established_fast_ingress.unregister_owner(owner);
-        let after =
-            self.fmp.len() + self.fsp.len() + self.tun_outbound.len() + self.endpoint.len();
-        before.saturating_sub(after)
+        let mut removed = 0usize;
+        let mut removed_fmp = Vec::new();
+        if let Some(keys) = self.fmp_owner_keys.remove(&owner) {
+            for key in keys {
+                if self.fmp.get(&key).is_some_and(|route| route.owner == owner) {
+                    self.fmp.remove(&key);
+                    removed_fmp.push(key);
+                    removed += 1;
+                }
+            }
+        }
+        let mut removed_fsp = Vec::new();
+        if let Some(keys) = self.fsp_owner_keys.remove(&owner) {
+            for key in keys {
+                if self.fsp.get(&key).is_some_and(|route| route.owner == owner) {
+                    self.fsp.remove(&key);
+                    removed_fsp.push(key);
+                    removed += 1;
+                }
+            }
+        }
+        if let Some(keys) = self.tun_owner_keys.remove(&owner) {
+            for key in keys {
+                if self
+                    .tun_outbound
+                    .get(&key)
+                    .is_some_and(|route| route.owner() == owner)
+                {
+                    self.tun_outbound.remove(&key);
+                    removed += 1;
+                }
+            }
+        }
+        if let Some(keys) = self.endpoint_owner_keys.remove(&owner) {
+            for key in keys {
+                if self
+                    .endpoint
+                    .get(&key)
+                    .is_some_and(|route| route.owner() == owner)
+                {
+                    self.endpoint.remove(&key);
+                    removed += 1;
+                }
+            }
+        }
+        if !removed_fmp.is_empty() {
+            self.established_fast_ingress.update_fmp(|routes| {
+                for key in &removed_fmp {
+                    if routes.get(key).is_some_and(|route| route.owner == owner) {
+                        routes.remove(key);
+                    }
+                }
+            });
+        }
+        if !removed_fsp.is_empty() {
+            self.bump_fsp_routes_version();
+            self.established_fast_ingress.update_fsp(|routes| {
+                for key in &removed_fsp {
+                    if routes.get(key).is_some_and(|route| route.owner == owner) {
+                        routes.remove(key);
+                    }
+                }
+            });
+        }
+        removed
+    }
+
+    pub(crate) fn replace_owner_routes(
+        &mut self,
+        owner: OwnerId,
+        routes: DataplaneLiveOwnerRoutes,
+    ) {
+        let fmp_unchanged = match self.fmp_owner_keys.get(&owner) {
+            None => routes.fmp_ingress.is_empty(),
+            Some(old_keys) => {
+                old_keys.len() == routes.fmp_ingress.len()
+                    && old_keys.iter().all(|key| {
+                        self.fmp.get(key).is_some_and(|existing| {
+                            existing.owner == owner
+                                && routes.fmp_ingress.iter().any(|incoming| {
+                                    FmpIngressRouteKey::new(
+                                        incoming.transport_id,
+                                        incoming.receiver_idx,
+                                    ) == *key
+                                        && incoming.route == *existing
+                                })
+                        })
+                    })
+                    && routes.fmp_ingress.iter().all(|incoming| {
+                        let key =
+                            FmpIngressRouteKey::new(incoming.transport_id, incoming.receiver_idx);
+                        self.fmp.get(&key) == Some(&incoming.route)
+                    })
+            }
+        };
+        if !fmp_unchanged {
+            let mut removed_fmp = Vec::new();
+            if let Some(old_keys) = self.fmp_owner_keys.remove(&owner) {
+                for key in old_keys {
+                    if self.fmp.get(&key).is_some_and(|route| route.owner == owner) {
+                        self.fmp.remove(&key);
+                        removed_fmp.push(key);
+                    }
+                }
+            }
+            let mut new_keys = Vec::with_capacity(routes.fmp_ingress.len());
+            for incoming in &routes.fmp_ingress {
+                let key = FmpIngressRouteKey::new(incoming.transport_id, incoming.receiver_idx);
+                self.fmp.insert(key, incoming.route);
+                if !new_keys.contains(&key) {
+                    new_keys.push(key);
+                }
+            }
+            if !new_keys.is_empty() {
+                self.fmp_owner_keys.insert(owner, new_keys);
+            }
+            if !removed_fmp.is_empty() || !routes.fmp_ingress.is_empty() {
+                let incoming_fmp = &routes.fmp_ingress;
+                self.established_fast_ingress.update_fmp(|map| {
+                    for key in &removed_fmp {
+                        if map.get(key).is_some_and(|route| route.owner == owner) {
+                            map.remove(key);
+                        }
+                    }
+                    for incoming in incoming_fmp {
+                        let key =
+                            FmpIngressRouteKey::new(incoming.transport_id, incoming.receiver_idx);
+                        map.insert(key, incoming.route);
+                    }
+                });
+            }
+        }
+
+        let fsp_unchanged = match self.fsp_owner_keys.get(&owner) {
+            None => routes.fsp_ingress.is_empty(),
+            Some(old_keys) => {
+                old_keys.len() == routes.fsp_ingress.len()
+                    && old_keys.iter().all(|key| {
+                        self.fsp.get(key).is_some_and(|existing| {
+                            existing.owner == owner
+                                && routes.fsp_ingress.iter().any(|incoming| {
+                                    incoming.source_addr == *key && incoming.route == *existing
+                                })
+                        })
+                    })
+                    && routes
+                        .fsp_ingress
+                        .iter()
+                        .all(|incoming| self.fsp.get(&incoming.source_addr) == Some(&incoming.route))
+            }
+        };
+        if !fsp_unchanged {
+            let mut removed_fsp = Vec::new();
+            if let Some(old_keys) = self.fsp_owner_keys.remove(&owner) {
+                for key in old_keys {
+                    if self.fsp.get(&key).is_some_and(|route| route.owner == owner) {
+                        self.fsp.remove(&key);
+                        removed_fsp.push(key);
+                    }
+                }
+            }
+            let mut new_keys = Vec::with_capacity(routes.fsp_ingress.len());
+            for incoming in &routes.fsp_ingress {
+                self.fsp.insert(incoming.source_addr, incoming.route);
+                if !new_keys.contains(&incoming.source_addr) {
+                    new_keys.push(incoming.source_addr);
+                }
+            }
+            if !new_keys.is_empty() {
+                self.fsp_owner_keys.insert(owner, new_keys);
+            }
+            if !removed_fsp.is_empty() || !routes.fsp_ingress.is_empty() {
+                self.bump_fsp_routes_version();
+                let incoming_fsp = &routes.fsp_ingress;
+                self.established_fast_ingress.update_fsp(|map| {
+                    for key in &removed_fsp {
+                        if map.get(key).is_some_and(|route| route.owner == owner) {
+                            map.remove(key);
+                        }
+                    }
+                    for incoming in incoming_fsp {
+                        map.insert(incoming.source_addr, incoming.route);
+                    }
+                });
+            }
+        }
+
+        if let Some(old_keys) = self.tun_owner_keys.remove(&owner) {
+            for key in old_keys {
+                if self
+                    .tun_outbound
+                    .get(&key)
+                    .is_some_and(|route| route.owner() == owner)
+                {
+                    self.tun_outbound.remove(&key);
+                }
+            }
+        }
+        for route in routes.tun_destinations {
+            self.register_tun_destination(route.dest_addr, route.route);
+        }
+
+        if let Some(old_keys) = self.endpoint_owner_keys.remove(&owner) {
+            for key in old_keys {
+                if self
+                    .endpoint
+                    .get(&key)
+                    .is_some_and(|route| route.owner() == owner)
+                {
+                    self.endpoint.remove(&key);
+                }
+            }
+        }
+        for route in routes.endpoint_destinations {
+            self.register_endpoint_destination(route.dest_addr, route.route);
+        }
     }
 }
 
@@ -110,17 +366,19 @@ impl DataplaneLiveRouteTable {
             .route_packet(packet)
     }
 
-    fn route_endpoint_data_batch(
+    fn route_endpoint_data_batch_into(
         &self,
         remote: PeerIdentity,
         payloads: Vec<EndpointDataPayload>,
         activity_tick: ActivityTick,
         send_token: Option<u64>,
-    ) -> DataplaneEndpointDataBatchRoute {
+        routed: &mut Vec<OutboundPacket>,
+    ) -> Option<Vec<EndpointDataPayload>> {
         let Some(route) = self.endpoint.get(remote.node_addr()) else {
-            return DataplaneEndpointDataBatchRoute::deferred(payloads);
+            return (!payloads.is_empty()).then_some(payloads);
         };
-        route.route_payloads(payloads, activity_tick, send_token)
+        route.route_payloads_into(payloads, activity_tick, send_token, routed);
+        None
     }
 }
 
@@ -161,13 +419,17 @@ pub(crate) type DataplaneDirectFspSources =
 pub(crate) fn dataplane_direct_fsp_sources_from_exact(
     sources: impl IntoIterator<Item = (TransportId, TransportAddr, DataplaneDirectFspSource)>,
 ) -> DataplaneDirectFspSources {
+    let sources = sources.into_iter();
+    let (lower_bound, _) = sources.size_hint();
     let mut exact_candidates = HashMap::<
         TransportId,
         HashMap<TransportAddr, DataplaneDirectFspSourceMatch>,
     >::new();
     for (transport_id, remote_addr, source) in sources {
         merge_dataplane_direct_fsp_source(
-            exact_candidates.entry(transport_id).or_default(),
+            exact_candidates
+                .entry(transport_id)
+                .or_insert_with(|| HashMap::with_capacity(lower_bound)),
             remote_addr,
             source,
         );
@@ -175,7 +437,11 @@ pub(crate) fn dataplane_direct_fsp_sources_from_exact(
 
     let mut by_transport = HashMap::with_capacity(exact_candidates.len());
     for (transport_id, candidates) in exact_candidates {
-        let mut indexed = DataplaneDirectFspTransportSources::default();
+        let mut indexed = DataplaneDirectFspTransportSources {
+            exact: HashMap::with_capacity(candidates.len()),
+            by_ip: HashMap::with_capacity(candidates.len()),
+            by_wildcard_port: HashMap::new(),
+        };
         for (remote_addr, source) in candidates {
             let Some(source) = source else {
                 continue;
@@ -433,7 +699,7 @@ fn classify_direct_fsp_packet(
 }
 
 fn direct_fsp_socket_addr(addr: &TransportAddr) -> Option<std::net::SocketAddr> {
-    addr.as_str()?.parse::<std::net::SocketAddr>().ok()
+    addr.socket_addr()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
