@@ -207,13 +207,19 @@ async fn udp_receive_loop(
             .collect();
         let mut addrs: [Option<std::net::SocketAddr>; BATCH] = std::array::from_fn(|_| None);
         let mut gro_segment_sizes = [0usize; BATCH];
+        let mut recv_scratch = socket::LinuxRecvBatchScratch::new();
         let mut addr_cache: Vec<(SocketAddr, TransportAddr)> = Vec::new();
 
         loop {
             let recv_result = {
                 let _t = crate::perf_profile::Timer::start(crate::perf_profile::Stage::UdpRecv);
                 socket
-                    .recv_batch(&mut backing, &mut addrs, &mut gro_segment_sizes)
+                    .recv_batch_with_scratch(
+                        &mut backing,
+                        &mut addrs,
+                        &mut gro_segment_sizes,
+                        &mut recv_scratch,
+                    )
                     .await
             };
             match recv_result {

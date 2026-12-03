@@ -3,50 +3,118 @@
 use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use super::BloomFilter;
+use super::filter::bytes_eq_wordwise;
 use crate::NodeAddr;
 
-/// One immutable input view for a recipient fanout. Shared bits survive the
-/// exclusion of any one peer, including overlap with our local identities.
-pub(crate) struct OutgoingBloomFilters<'a> {
-    peers: Option<&'a HashMap<NodeAddr, BloomFilter>>,
+/// Pre-aggregated Bloom union across tree peers without borrowing or cloning
+/// the peer map. Shared bits survive the exclusion of any single peer,
+/// including overlap with our local identities.
+pub(crate) struct OutgoingBloomAggregate {
     combined: Vec<u8>,
     shared: Vec<u8>,
     hash_count: u8,
+    is_leaf_only: bool,
 }
 
-impl OutgoingBloomFilters<'_> {
-    fn excluded(&self, peer: &NodeAddr) -> Option<&BloomFilter> {
-        self.peers?.get(peer).filter(|filter| {
-            filter.num_bytes() == self.combined.len() && filter.hash_count() == self.hash_count
-        })
+impl OutgoingBloomAggregate {
+    fn compatible<'a>(&self, excluded: Option<&'a BloomFilter>) -> Option<&'a [u8]> {
+        if self.is_leaf_only {
+            return None;
+        }
+        excluded
+            .filter(|filter| {
+                filter.num_bytes() == self.combined.len() && filter.hash_count() == self.hash_count
+            })
+            .map(BloomFilter::as_bytes)
     }
 
-    pub(crate) fn for_peer(&self, peer: &NodeAddr) -> BloomFilter {
+    pub(crate) fn for_peer_excluding(&self, excluded: Option<&BloomFilter>) -> BloomFilter {
         let mut bytes = self.combined.clone();
-        if let Some(excluded) = self.excluded(peer) {
-            for ((byte, shared), excluded) in
-                bytes.iter_mut().zip(&self.shared).zip(excluded.as_bytes())
+        if let Some(excluded) = self.compatible(excluded) {
+            let mut dst_chunks = bytes.chunks_exact_mut(8);
+            let mut shared_chunks = self.shared.chunks_exact(8);
+            let mut excl_chunks = excluded.chunks_exact(8);
+            for ((dst, shared), excl) in dst_chunks
+                .by_ref()
+                .zip(shared_chunks.by_ref())
+                .zip(excl_chunks.by_ref())
             {
-                *byte &= !*excluded | *shared;
+                let d = u64::from_ne_bytes(dst.try_into().unwrap());
+                let s = u64::from_ne_bytes(shared.try_into().unwrap());
+                let e = u64::from_ne_bytes(excl.try_into().unwrap());
+                dst.copy_from_slice(&(d & (!e | s)).to_ne_bytes());
+            }
+            for ((byte, shared), excl) in dst_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(shared_chunks.remainder())
+                .zip(excl_chunks.remainder())
+            {
+                *byte &= !*excl | *shared;
             }
         }
         BloomFilter::from_bytes(bytes, self.hash_count).expect("valid base filter parameters")
     }
 
-    fn matches(&self, peer: &NodeAddr, last: &BloomFilter) -> bool {
+    pub(crate) fn matches_excluding(
+        &self,
+        excluded: Option<&BloomFilter>,
+        last: &BloomFilter,
+    ) -> bool {
         if last.num_bytes() != self.combined.len() || last.hash_count() != self.hash_count {
             return false;
         }
-        match self.excluded(peer) {
-            Some(excluded) => last
-                .as_bytes()
-                .iter()
-                .zip(&self.combined)
-                .zip(&self.shared)
-                .zip(excluded.as_bytes())
-                .all(|(((last, all), shared), excluded)| *last == *all & (!*excluded | *shared)),
-            None => last.as_bytes() == self.combined,
+        match self.compatible(excluded) {
+            Some(excluded) => {
+                let mut last_chunks = last.as_bytes().chunks_exact(8);
+                let mut all_chunks = self.combined.chunks_exact(8);
+                let mut shared_chunks = self.shared.chunks_exact(8);
+                let mut excl_chunks = excluded.chunks_exact(8);
+                for (((l, a), s), e) in last_chunks
+                    .by_ref()
+                    .zip(all_chunks.by_ref())
+                    .zip(shared_chunks.by_ref())
+                    .zip(excl_chunks.by_ref())
+                {
+                    let lw = u64::from_ne_bytes(l.try_into().unwrap());
+                    let aw = u64::from_ne_bytes(a.try_into().unwrap());
+                    let sw = u64::from_ne_bytes(s.try_into().unwrap());
+                    let ew = u64::from_ne_bytes(e.try_into().unwrap());
+                    if lw != (aw & (!ew | sw)) {
+                        return false;
+                    }
+                }
+                last_chunks
+                    .remainder()
+                    .iter()
+                    .zip(all_chunks.remainder())
+                    .zip(shared_chunks.remainder())
+                    .zip(excl_chunks.remainder())
+                    .all(|(((l, a), s), e)| *l == (*a & (!*e | *s)))
+            }
+            None => bytes_eq_wordwise(last.as_bytes(), &self.combined),
         }
+    }
+}
+
+/// One immutable input view for a recipient fanout. Shared bits survive the
+/// exclusion of any one peer, including overlap with our local identities.
+pub(crate) struct OutgoingBloomFilters<'a> {
+    peers: Option<&'a HashMap<NodeAddr, BloomFilter>>,
+    aggregate: OutgoingBloomAggregate,
+}
+
+impl OutgoingBloomFilters<'_> {
+    fn excluded(&self, peer: &NodeAddr) -> Option<&BloomFilter> {
+        self.peers?.get(peer)
+    }
+
+    pub(crate) fn for_peer(&self, peer: &NodeAddr) -> BloomFilter {
+        self.aggregate.for_peer_excluding(self.excluded(peer))
+    }
+
+    fn matches(&self, peer: &NodeAddr, last: &BloomFilter) -> bool {
+        self.aggregate.matches_excluding(self.excluded(peer), last)
     }
 }
 
@@ -324,30 +392,87 @@ impl BloomState {
         }
     }
 
+    /// Zero-clone variant of [`Self::mark_changed_peers`] that reads inbound
+    /// peer filters directly from the node's peer table without allocating an
+    /// intermediate `HashMap<NodeAddr, BloomFilter>`.
+    pub(crate) fn mark_changed_peers_with<'a, I, F>(
+        &mut self,
+        exclude_from: &NodeAddr,
+        peer_addrs: impl IntoIterator<Item = NodeAddr>,
+        tree_filters: I,
+        mut excluded_for_peer: F,
+    ) where
+        I: IntoIterator<Item = &'a BloomFilter>,
+        F: FnMut(&NodeAddr) -> Option<&'a BloomFilter>,
+    {
+        let aggregate = self.prepare_outgoing_aggregate(tree_filters);
+        for peer_addr in peer_addrs {
+            if peer_addr == *exclude_from {
+                continue;
+            }
+            let excluded = excluded_for_peer(&peer_addr);
+            let changed = self
+                .last_sent_filters
+                .get(&peer_addr)
+                .is_none_or(|last| !aggregate.matches_excluding(excluded, last));
+            if changed {
+                self.mark_update_needed(peer_addr);
+            }
+        }
+    }
+
+    pub(crate) fn prepare_outgoing_aggregate<'a>(
+        &self,
+        peer_filters: impl IntoIterator<Item = &'a BloomFilter>,
+    ) -> OutgoingBloomAggregate {
+        let base = self.base_filter();
+        let mut combined = base.as_bytes().to_vec();
+        let mut shared = vec![0; combined.len()];
+        if !self.is_leaf_only {
+            for filter in peer_filters.into_iter().filter(|filter| {
+                filter.num_bits() == base.num_bits() && filter.hash_count() == base.hash_count()
+            }) {
+                let mut all_chunks = combined.chunks_exact_mut(8);
+                let mut shared_chunks = shared.chunks_exact_mut(8);
+                let mut in_chunks = filter.as_bytes().chunks_exact(8);
+                for ((all, sh), inc) in all_chunks
+                    .by_ref()
+                    .zip(shared_chunks.by_ref())
+                    .zip(in_chunks.by_ref())
+                {
+                    let aw = u64::from_ne_bytes(all.try_into().unwrap());
+                    let sw = u64::from_ne_bytes(sh.try_into().unwrap());
+                    let iw = u64::from_ne_bytes(inc.try_into().unwrap());
+                    sh.copy_from_slice(&(sw | (aw & iw)).to_ne_bytes());
+                    all.copy_from_slice(&(aw | iw).to_ne_bytes());
+                }
+                for ((all, sh), inc) in all_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(shared_chunks.into_remainder())
+                    .zip(in_chunks.remainder())
+                {
+                    *sh |= *all & inc;
+                    *all |= inc;
+                }
+            }
+        }
+        OutgoingBloomAggregate {
+            combined,
+            shared,
+            hash_count: base.hash_count(),
+            is_leaf_only: self.is_leaf_only,
+        }
+    }
+
     pub(crate) fn prepare_outgoing_filters<'a>(
         &self,
         peer_filters: &'a HashMap<NodeAddr, BloomFilter>,
     ) -> OutgoingBloomFilters<'a> {
-        let base = self.base_filter();
-        let mut combined = base.as_bytes().to_vec();
-        let mut shared = vec![0; combined.len()];
-        for filter in peer_filters.values().filter(|filter| {
-            !self.is_leaf_only
-                && filter.num_bits() == base.num_bits()
-                && filter.hash_count() == base.hash_count()
-        }) {
-            for ((all, shared), incoming) in
-                combined.iter_mut().zip(&mut shared).zip(filter.as_bytes())
-            {
-                *shared |= *all & incoming;
-                *all |= incoming;
-            }
-        }
+        let aggregate = self.prepare_outgoing_aggregate(peer_filters.values());
         OutgoingBloomFilters {
             peers: (!self.is_leaf_only).then_some(peer_filters),
-            combined,
-            shared,
-            hash_count: base.hash_count(),
+            aggregate,
         }
     }
 

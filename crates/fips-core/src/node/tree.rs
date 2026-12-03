@@ -301,20 +301,25 @@ impl Node {
     ///
     /// Refresh independently of parent selection: a successful datagram send
     /// does not prove delivery, and a node with one peer still needs repair.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn send_due_tree_announces(&mut self) {
         // Preserve the existing periodic repair attempt even when the fast
         // pending path is backing off after a failure.
-        self.dispatch_tree_announces(true).await;
+        self.dispatch_tree_announces_bounded(true, None).await;
     }
 
     /// Flush deferred updates without advancing periodic refresh or re-evaluation.
     pub(in crate::node) async fn send_pending_tree_announces(&mut self) {
         if Self::now_ms() >= self.tree_announce_retry_at_ms {
-            self.dispatch_tree_announces(false).await;
+            self.dispatch_tree_announces_bounded(false, None).await;
         }
     }
 
-    async fn dispatch_tree_announces(&mut self, periodic: bool) {
+    async fn dispatch_tree_announces_bounded(
+        &mut self,
+        periodic: bool,
+        deadline: Option<std::time::Instant>,
+    ) {
         let now_ms = Self::now_ms();
         let refresh_ms = self
             .config
@@ -336,7 +341,12 @@ impl Node {
             .map(|(addr, _)| *addr)
             .collect();
 
-        for peer_addr in ready {
+        for (sent_attempts, peer_addr) in ready.into_iter().enumerate() {
+            if sent_attempts > 0
+                && deadline.is_some_and(|limit| std::time::Instant::now() >= limit)
+            {
+                break;
+            }
             if let Err(e) = self.send_tree_announce_to_peer(&peer_addr).await {
                 self.defer_tree_announce_retry();
                 debug!(
@@ -488,10 +498,7 @@ impl Node {
         // state so a filter received before that transition reaches the other
         // peers. Avoid recomputing on ordinary ancestry/sequence updates.
         if was_tree_peer != self.is_tree_peer(from) {
-            let peer_addrs: Vec<NodeAddr> = self.peers.keys().copied().collect();
-            let peer_filters = self.peer_inbound_filters();
-            self.bloom_state
-                .mark_changed_peers(from, &peer_addrs, &peer_filters);
+            self.mark_changed_bloom_peers(from);
         }
 
         // Re-evaluate parent selection with current link costs.
@@ -622,8 +629,13 @@ impl Node {
     ///
     /// Sends due rate-limited announces and checks for periodic
     /// parent re-evaluation based on current MMP link costs.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn check_tree_state(&mut self) {
-        self.send_due_tree_announces().await;
+        self.check_tree_state_bounded(None).await;
+    }
+
+    pub(super) async fn check_tree_state_bounded(&mut self, deadline: Option<std::time::Instant>) {
+        self.dispatch_tree_announces_bounded(true, deadline).await;
         self.check_periodic_parent_reeval().await;
     }
 

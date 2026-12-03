@@ -70,6 +70,50 @@ const RECV_CMSG_BUF_SIZE: usize = unsafe { libc::CMSG_SPACE(std::mem::size_of::<
     as usize
     + unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) } as usize;
 
+/// Heap-pinned reusable `recvmmsg` descriptors for Linux UDP receive loops.
+///
+/// Reusing this scratch buffer avoids re-zeroing and rebuilding ~32 KiB of
+/// stack-allocated `mmsghdr` / `sockaddr_storage` / `cmsg` arrays on every
+/// short batch or `WouldBlock` drain.
+#[cfg(target_os = "linux")]
+struct LinuxRecvBatchStorage {
+    cmsg_bufs: [std::mem::MaybeUninit<CmsgBuf<RECV_CMSG_BUF_SIZE>>; RECV_BATCH_SIZE],
+    iovs: [std::mem::MaybeUninit<libc::iovec>; RECV_BATCH_SIZE],
+    storages: [std::mem::MaybeUninit<libc::sockaddr_storage>; RECV_BATCH_SIZE],
+    msgs: [std::mem::MaybeUninit<libc::mmsghdr>; RECV_BATCH_SIZE],
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct LinuxRecvBatchScratch {
+    storage: Box<LinuxRecvBatchStorage>,
+    initialized: usize,
+    dirty: usize,
+}
+
+// SAFETY: All internal `msghdr` pointers (`msg_name`, `msg_iov`, `msg_control`)
+// target the exclusively-owned heap allocation `self.storage`, whose address is
+// stable across moves of `LinuxRecvBatchScratch`. `iov_base` pointers are only
+// dereferenced synchronously inside `libc::recvmmsg` while `&mut [Vec<u8>]` is
+// exclusively borrowed.
+#[cfg(target_os = "linux")]
+unsafe impl Send for LinuxRecvBatchScratch {}
+
+#[cfg(target_os = "linux")]
+impl LinuxRecvBatchScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            storage: Box::new(LinuxRecvBatchStorage {
+                cmsg_bufs: [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE],
+                iovs: [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE],
+                storages: [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE],
+                msgs: [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE],
+            }),
+            initialized: 0,
+            dirty: 0,
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 struct LinuxRecvCmsgs {

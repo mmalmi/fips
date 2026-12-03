@@ -117,6 +117,7 @@
             target_os = "ios",
             target_os = "android"
         ))]
+        #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
         pub async fn recv_batch(
             &self,
             bufs: &mut [Vec<u8>],
@@ -153,6 +154,37 @@
                         }
                         return Ok(result);
                     }
+                    Ok(Err(e)) => return Err(TransportError::RecvFailed(format!("{}", e))),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) async fn recv_batch_with_scratch(
+            &self,
+            bufs: &mut [Vec<u8>],
+            addrs: &mut [Option<SocketAddr>],
+            gro_segment_sizes: &mut [usize],
+            scratch: &mut LinuxRecvBatchScratch,
+        ) -> Result<(usize, u32), TransportError> {
+            loop {
+                let mut guard = self
+                    .inner
+                    .readable()
+                    .await
+                    .map_err(|e| TransportError::RecvFailed(format!("readable wait: {}", e)))?;
+
+                match guard.try_io(|inner| {
+                    inner
+                        .get_ref()
+                        .recv_batch_with_scratch(bufs, addrs, gro_segment_sizes, scratch)
+                }) {
+                    Ok(Ok((0, _))) => {
+                        guard.clear_ready();
+                        continue;
+                    }
+                    Ok(Ok(result)) => return Ok(result),
                     Ok(Err(e)) => return Err(TransportError::RecvFailed(format!("{}", e))),
                     Err(_would_block) => continue,
                 }
@@ -225,8 +257,65 @@
         }
     }
 
+    /// Convert a raw kernel-populated `sockaddr_storage` prefix of length `len`
+    /// to `std::net::SocketAddr` without requiring trailing unused bytes to be
+    /// initialized.
+    #[cfg(any(test, target_os = "linux"))]
+    unsafe fn sockaddr_from_raw(
+        storage: *const libc::sockaddr_storage,
+        len: libc::socklen_t,
+    ) -> std::io::Result<SocketAddr> {
+        let len = len as usize;
+        let family_end = std::mem::offset_of!(libc::sockaddr_storage, ss_family)
+            + std::mem::size_of::<libc::sa_family_t>();
+        if len < family_end {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated socket address",
+            ));
+        }
+        let family = unsafe { std::ptr::read_unaligned(std::ptr::addr_of!((*storage).ss_family)) };
+        match family as libc::c_int {
+            libc::AF_INET => {
+                if len < std::mem::size_of::<libc::sockaddr_in>() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "truncated IPv4 socket address",
+                    ));
+                }
+                let addr = unsafe { std::ptr::read_unaligned(storage.cast::<libc::sockaddr_in>()) };
+                let ip = std::net::Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
+                let port = u16::from_be(addr.sin_port);
+                Ok(SocketAddr::from((ip, port)))
+            }
+            libc::AF_INET6 => {
+                if len < std::mem::size_of::<libc::sockaddr_in6>() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "truncated IPv6 socket address",
+                    ));
+                }
+                let addr =
+                    unsafe { std::ptr::read_unaligned(storage.cast::<libc::sockaddr_in6>()) };
+                let ip = std::net::Ipv6Addr::from(addr.sin6_addr.s6_addr);
+                let port = u16::from_be(addr.sin6_port);
+                Ok(SocketAddr::V6(std::net::SocketAddrV6::new(
+                    ip,
+                    port,
+                    0,
+                    addr.sin6_scope_id,
+                )))
+            }
+            family => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("unsupported address family: {}", family),
+            )),
+        }
+    }
+
     /// Convert a `libc::sockaddr_storage` to `std::net::SocketAddr`.
     #[cfg(any(test, not(any(target_os = "ios", target_os = "android"))))]
+    #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
     fn sockaddr_to_socket_addr(storage: &libc::sockaddr_storage) -> std::io::Result<SocketAddr> {
         match storage.ss_family as libc::c_int {
             libc::AF_INET => {
@@ -257,7 +346,7 @@
 
     #[cfg(test)]
     mod sockaddr_tests {
-        use super::sockaddr_to_socket_addr;
+        use super::{sockaddr_from_raw, sockaddr_to_socket_addr};
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
         fn sockaddr_v6(ip: Ipv6Addr, port: u16, scope_id: u32) -> libc::sockaddr_storage {
@@ -310,6 +399,116 @@
                 sockaddr_to_socket_addr(&sockaddr_v4(v4, 2121)).unwrap(),
                 SocketAddr::from((v4, 2121))
             );
+        }
+
+        #[test]
+        fn raw_sockaddr_parser_validates_prefix_lengths() {
+            let v4 = Ipv4Addr::new(192, 168, 8, 238);
+            let raw_v4 = sockaddr_v4(v4, 2121);
+            assert_eq!(
+                unsafe {
+                    sockaddr_from_raw(
+                        &raw_v4,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                }
+                .unwrap(),
+                SocketAddr::from((v4, 2121))
+            );
+            assert!(unsafe { sockaddr_from_raw(&raw_v4, 4) }.is_err());
+
+            let v6: Ipv6Addr = "fe80::1".parse().unwrap();
+            let raw_v6 = sockaddr_v6(v6, 4871, 42);
+            assert_eq!(
+                unsafe {
+                    sockaddr_from_raw(
+                        &raw_v6,
+                        std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                    )
+                }
+                .unwrap(),
+                SocketAddr::V6(std::net::SocketAddrV6::new(v6, 4871, 0, 42))
+            );
+            assert!(
+                unsafe {
+                    sockaddr_from_raw(
+                        &raw_v6,
+                        std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    )
+                }
+                .is_err()
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn linux_recv_batch_scratch_reuses_and_tracks_buffer_swaps() {
+            use super::{LinuxRecvBatchScratch, UdpRawSocket};
+
+            let rx = UdpRawSocket::open(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 65536, 65536)
+                .unwrap();
+            let tx = UdpRawSocket::open(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), 65536, 65536)
+                .unwrap();
+            let dst = rx.local_addr();
+            let src = tx.local_addr();
+
+            let mut bufs: Vec<Vec<u8>> = (0..8).map(|_| Vec::with_capacity(64)).collect();
+            let mut addrs = [None; 8];
+            let mut gro = [0usize; 8];
+            let mut scratch = LinuxRecvBatchScratch::new();
+
+            // 1. Empty socket returns WouldBlock after initializing all slots.
+            let err = rx
+                .recv_batch_with_scratch(&mut bufs, &mut addrs, &mut gro, &mut scratch)
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+            // 2. Receive a short batch of 2 datagrams.
+            tx.send_to(b"one", &dst).unwrap();
+            tx.send_to(b"two", &dst).unwrap();
+            let (n, _) = rx
+                .recv_batch_with_scratch(&mut bufs, &mut addrs, &mut gro, &mut scratch)
+                .unwrap();
+            assert_eq!(n, 2);
+            assert_eq!(&bufs[0], b"one");
+            assert_eq!(&bufs[1], b"two");
+            assert_eq!(addrs[0], Some(src));
+            assert_eq!(addrs[1], Some(src));
+
+            // 3. Replace an untouched slot's backing Vec before receiving 4 datagrams.
+            bufs[3] = Vec::with_capacity(128);
+            for payload in [b"a0".as_slice(), b"b1", b"c2", b"d3"] {
+                tx.send_to(payload, &dst).unwrap();
+            }
+            let (n, _) = rx
+                .recv_batch_with_scratch(&mut bufs, &mut addrs, &mut gro, &mut scratch)
+                .unwrap();
+            assert_eq!(n, 4);
+            assert_eq!(&bufs[3], b"d3");
+            assert_eq!(addrs[3], Some(src));
+
+            // 4. Shrink slice below prev_dirty (4), receive 1, then restore full slice.
+            tx.send_to(b"small", &dst).unwrap();
+            let (n, _) = rx
+                .recv_batch_with_scratch(
+                    &mut bufs[..2],
+                    &mut addrs[..2],
+                    &mut gro[..2],
+                    &mut scratch,
+                )
+                .unwrap();
+            assert_eq!(n, 1);
+            assert_eq!(&bufs[0], b"small");
+
+            for payload in [b"p0".as_slice(), b"p1", b"p2", b"p3", b"p4"] {
+                tx.send_to(payload, &dst).unwrap();
+            }
+            let (n, _) = rx
+                .recv_batch_with_scratch(&mut bufs, &mut addrs, &mut gro, &mut scratch)
+                .unwrap();
+            assert_eq!(n, 5);
+            assert_eq!(&bufs[4], b"p4");
+            assert_eq!(addrs[4], Some(src));
         }
     }
 

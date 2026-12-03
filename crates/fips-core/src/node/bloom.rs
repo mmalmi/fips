@@ -5,18 +5,30 @@
 
 use crate::NodeAddr;
 use crate::bloom::BloomFilter;
-use crate::proto::bloom::OutgoingBloomFilters;
+use crate::proto::bloom::{OutgoingBloomAggregate, OutgoingBloomFilters};
 use crate::protocol::FilterAnnounce;
+use crate::tree::TreeState;
 
 use super::{Node, NodeError};
 use std::collections::HashMap;
+use std::time::Instant;
 use tracing::{debug, warn};
+
+fn is_tree_peer_in(tree_state: &TreeState, peer_addr: &NodeAddr) -> bool {
+    if !tree_state.is_root() && tree_state.my_declaration().parent_id() == peer_addr {
+        return true;
+    }
+    tree_state
+        .peer_declaration(peer_addr)
+        .is_some_and(|decl| decl.parent_id() == tree_state.my_node_addr())
+}
 
 impl Node {
     /// Collect inbound filters from all peers for outgoing filter computation.
     ///
     /// Returns a map of (peer_node_addr -> filter) for peers that
     /// have sent us a FilterAnnounce.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn peer_inbound_filters(&self) -> HashMap<NodeAddr, BloomFilter> {
         let mut filters = HashMap::new();
         for (addr, peer) in &self.peers {
@@ -30,17 +42,68 @@ impl Node {
         filters
     }
 
+    fn prepare_outgoing_bloom_aggregate(&self) -> OutgoingBloomAggregate {
+        let is_leaf_only = self.is_leaf_only;
+        let tree_state = &self.tree_state;
+        self.bloom_state.prepare_outgoing_aggregate(
+            self.peers.iter().filter_map(|(addr, peer)| {
+                (!is_leaf_only && is_tree_peer_in(tree_state, addr))
+                    .then(|| peer.inbound_filter())
+                    .flatten()
+            }),
+        )
+    }
+
+    pub(super) fn mark_changed_bloom_peers(&mut self, exclude_from: &NodeAddr) {
+        let is_leaf_only = self.is_leaf_only;
+        let tree_state = &self.tree_state;
+        let peers = &self.peers;
+        let tree_filters = peers.iter().filter_map(|(addr, peer)| {
+            (!is_leaf_only && is_tree_peer_in(tree_state, addr))
+                .then(|| peer.inbound_filter())
+                .flatten()
+        });
+        self.bloom_state.mark_changed_peers_with(
+            exclude_from,
+            peers.keys().copied(),
+            tree_filters,
+            |peer_addr| {
+                (!is_leaf_only && is_tree_peer_in(tree_state, peer_addr))
+                    .then(|| peers.get(peer_addr).and_then(|peer| peer.inbound_filter()))
+                    .flatten()
+            },
+        );
+    }
+
     /// Build a FilterAnnounce for a specific peer.
     ///
     /// The outgoing filter excludes the destination peer's own filter
     /// to prevent routing loops (don't tell a peer about destinations
     /// reachable only through them).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn build_filter_announce(
         &mut self,
         exclude_peer: &NodeAddr,
         filters: &OutgoingBloomFilters<'_>,
     ) -> FilterAnnounce {
         let filter = filters.for_peer(exclude_peer);
+        let sequence = self.bloom_state.next_sequence();
+        FilterAnnounce::new(filter, sequence)
+    }
+
+    fn build_filter_announce_from_aggregate(
+        &mut self,
+        exclude_peer: &NodeAddr,
+        aggregate: &OutgoingBloomAggregate,
+    ) -> FilterAnnounce {
+        let excluded = (!self.is_leaf_only && self.is_tree_peer(exclude_peer))
+            .then(|| {
+                self.peers
+                    .get(exclude_peer)
+                    .and_then(|peer| peer.inbound_filter())
+            })
+            .flatten();
+        let filter = aggregate.for_peer_excluding(excluded);
         let sequence = self.bloom_state.next_sequence();
         FilterAnnounce::new(filter, sequence)
     }
@@ -52,7 +115,7 @@ impl Node {
     async fn send_filter_announce_to_peer(
         &mut self,
         peer_addr: &NodeAddr,
-        filters: &OutgoingBloomFilters<'_>,
+        aggregate: &OutgoingBloomAggregate,
     ) -> Result<(), NodeError> {
         if self.config.node.strict_client_only {
             // Drain pending maintenance without emitting any filter. Recording
@@ -80,12 +143,12 @@ impl Node {
             .defer_update_retry(peer_addr, self.filter_announce_retry_at_ms());
 
         // Build and encode
-        let announce = self.build_filter_announce(peer_addr, filters);
-        let sent_filter = announce.filter.clone();
+        let announce = self.build_filter_announce_from_aggregate(peer_addr, aggregate);
         let encoded = announce.encode().map_err(|e| NodeError::SendFailed {
             node_addr: *peer_addr,
             reason: format!("FilterAnnounce encode failed: {}", e),
         })?;
+        let sent_filter = announce.filter;
 
         // Send
         if let Err(e) = self
@@ -154,6 +217,7 @@ impl Node {
     }
 
     /// Send pending rate-limited filter announces whose debounce has expired.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn send_pending_filter_announces(&mut self) {
         let now_ms = Self::now_ms();
 
@@ -164,14 +228,30 @@ impl Node {
             .copied()
             .collect();
 
-        self.send_filter_announces_to_peers(ready).await;
+        self.send_filter_announces_to_peers_bounded(ready, None)
+            .await;
+    }
+
+    async fn send_pending_filter_announces_bounded(&mut self, deadline: Option<Instant>) {
+        let now_ms = Self::now_ms();
+
+        let ready: Vec<NodeAddr> = self
+            .peers
+            .keys()
+            .filter(|addr| self.bloom_state.should_send_update(addr, now_ms))
+            .copied()
+            .collect();
+
+        self.send_filter_announces_to_peers_bounded(ready, deadline)
+            .await;
     }
 
     /// Dispatch only changed updates whose debounce and failed-send floor are
     /// due. Periodic refresh remains owned by the ordinary maintenance tick.
     pub(super) async fn send_due_filter_announces(&mut self) {
         let ready = self.bloom_state.pending_peers_due(Self::now_ms());
-        self.send_filter_announces_to_peers(ready).await;
+        self.send_filter_announces_to_peers_bounded(ready, None)
+            .await;
     }
 
     pub(super) fn pending_routing_announce_deadline_ms(&self) -> Option<u64> {
@@ -196,22 +276,28 @@ impl Node {
         )
     }
 
-    async fn send_filter_announces_to_peers(&mut self, ready: Vec<NodeAddr>) {
+    async fn send_filter_announces_to_peers_bounded(
+        &mut self,
+        ready: Vec<NodeAddr>,
+        deadline: Option<Instant>,
+    ) {
         if ready.is_empty() {
             return;
         }
         // Link-send continuations defer control ingress, so tree/filter inputs
         // cannot change during this fanout. A later or cancelled/retried batch
         // constructs a fresh view. No recipient history advances before send.
-        let peer_filters = self.peer_inbound_filters();
-        let filters = self.bloom_state.prepare_outgoing_filters(&peer_filters);
-        for peer_addr in ready {
+        let aggregate = self.prepare_outgoing_bloom_aggregate();
+        for (sent_attempts, peer_addr) in ready.into_iter().enumerate() {
+            if sent_attempts > 0 && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                break;
+            }
             if !self.peers.contains_key(&peer_addr) {
                 self.bloom_state.remove_peer_state(&peer_addr);
                 continue;
             }
             if let Err(e) = self
-                .send_filter_announce_to_peer(&peer_addr, &filters)
+                .send_filter_announce_to_peer(&peer_addr, &aggregate)
                 .await
             {
                 debug!(
@@ -315,6 +401,12 @@ impl Node {
             "Received FilterAnnounce"
         );
 
+        let filter_changed = self
+            .peers
+            .get(from)
+            .and_then(|peer| peer.inbound_filter())
+            != Some(&announce.filter);
+
         // Store on peer
         if let Some(peer) = self.peers.get_mut(from) {
             peer.update_filter(announce.filter, announce.sequence, now_ms);
@@ -323,10 +415,9 @@ impl Node {
         // Check which peers' outgoing filters actually changed.
         // All peers receive filters, but only tree peers' inbound filters
         // are merged into outgoing computation (tree-only propagation).
-        let peer_addrs: Vec<NodeAddr> = self.peers.keys().copied().collect();
-        let peer_filters = self.peer_inbound_filters();
-        self.bloom_state
-            .mark_changed_peers(from, &peer_addrs, &peer_filters);
+        if filter_changed && !self.is_leaf_only && self.is_tree_peer(from) {
+            self.mark_changed_bloom_peers(from);
+        }
         self.resume_unsent_lookup_via_peer(from).await;
     }
 
@@ -334,7 +425,12 @@ impl Node {
     ///
     /// Refresh unchanged filters to repair loss, then send pending debounced
     /// announcements. Refresh shares the successful-send history and rate limit.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn check_bloom_state(&mut self) {
+        self.check_bloom_state_bounded(None).await;
+    }
+
+    pub(super) async fn check_bloom_state_bounded(&mut self, deadline: Option<Instant>) {
         let now_ms = Self::now_ms();
         let refresh_ms = self
             .config
@@ -349,7 +445,7 @@ impl Node {
                 self.bloom_state.mark_update_needed(*peer);
             }
         }
-        self.send_pending_filter_announces().await;
+        self.send_pending_filter_announces_bounded(deadline).await;
     }
 }
 

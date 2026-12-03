@@ -878,9 +878,13 @@ impl Node {
         };
 
         let slow_timeout = slow_timeout.min(self.fast_maintenance_budget());
-        if tokio::time::timeout(slow_timeout, self.run_rx_loop_slow_maintenance_tick())
-            .await
-            .is_err()
+        let cooperative_deadline = Instant::now() + slow_timeout.saturating_mul(3) / 4;
+        if tokio::time::timeout(
+            slow_timeout,
+            self.run_rx_loop_slow_maintenance_tick(Some(cooperative_deadline)),
+        )
+        .await
+        .is_err()
         {
             crate::perf_profile::record_event(
                 crate::perf_profile::Event::RxLoopSlowMaintenanceTimeout,
@@ -922,7 +926,7 @@ impl Node {
         self.sample_transport_congestion();
     }
 
-    async fn run_rx_loop_slow_maintenance_tick(&mut self) {
+    async fn run_rx_loop_slow_maintenance_tick(&mut self, deadline: Option<Instant>) {
         if let Some(delay) = rx_loop_slow_maintenance_fault_delay() {
             tokio::time::sleep(delay).await;
         }
@@ -934,8 +938,8 @@ impl Node {
         self.poll_nostr_discovery().await;
         self.poll_lan_discovery().await;
         self.poll_local_rendezvous().await;
-        self.check_tree_state().await;
-        self.check_bloom_state().await;
+        self.check_tree_state_bounded(deadline).await;
+        self.check_bloom_state_bounded(deadline).await;
         self.compute_mesh_size();
         self.record_stats_history();
     }

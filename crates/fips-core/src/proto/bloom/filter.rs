@@ -126,7 +126,18 @@ impl BloomFilter {
             });
         }
 
-        for (a, b) in self.bits.iter_mut().zip(other.bits.iter()) {
+        let mut dst_chunks = self.bits.chunks_exact_mut(8);
+        let mut src_chunks = other.bits.chunks_exact(8);
+        for (dst, src) in dst_chunks.by_ref().zip(src_chunks.by_ref()) {
+            let a = u64::from_ne_bytes(dst.try_into().unwrap());
+            let b = u64::from_ne_bytes(src.try_into().unwrap());
+            dst.copy_from_slice(&(a | b).to_ne_bytes());
+        }
+        for (a, b) in dst_chunks
+            .into_remainder()
+            .iter_mut()
+            .zip(src_chunks.remainder().iter())
+        {
             *a |= b;
         }
         Ok(())
@@ -146,7 +157,16 @@ impl BloomFilter {
 
     /// Count the number of set bits (population count).
     pub fn count_ones(&self) -> usize {
-        self.bits.iter().map(|b| b.count_ones() as usize).sum()
+        let chunks = self.bits.chunks_exact(8);
+        let rem = chunks.remainder();
+        let mut count = 0usize;
+        for chunk in chunks {
+            count += u64::from_ne_bytes(chunk.try_into().unwrap()).count_ones() as usize;
+        }
+        for &b in rem {
+            count += b.count_ones() as usize;
+        }
+        count
     }
 
     /// Estimate the fill ratio (set bits / total bits).
@@ -186,7 +206,12 @@ impl BloomFilter {
 
     /// Check if the filter is empty.
     pub fn is_empty(&self) -> bool {
-        self.bits.iter().all(|&b| b == 0)
+        let chunks = self.bits.chunks_exact(8);
+        let rem = chunks.remainder();
+        chunks
+            .into_iter()
+            .all(|chunk| u64::from_ne_bytes(chunk.try_into().unwrap()) == 0)
+            && rem.iter().all(|&b| b == 0)
     }
 
     /// Get the raw bytes.
@@ -248,11 +273,29 @@ impl Default for BloomFilter {
     }
 }
 
+/// Word-wide byte slice equality to avoid 1-byte-at-a-time musl `memcmp`
+/// on 1 KiB Bloom filters in static Linux builds.
+pub(crate) fn bytes_eq_wordwise(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let left_chunks = left.chunks_exact(8);
+    let right_chunks = right.chunks_exact(8);
+    let left_rem = left_chunks.remainder();
+    let right_rem = right_chunks.remainder();
+    for (a, b) in left_chunks.zip(right_chunks) {
+        if u64::from_ne_bytes(a.try_into().unwrap()) != u64::from_ne_bytes(b.try_into().unwrap()) {
+            return false;
+        }
+    }
+    left_rem == right_rem
+}
+
 impl PartialEq for BloomFilter {
     fn eq(&self, other: &Self) -> bool {
         self.num_bits == other.num_bits
             && self.hash_count == other.hash_count
-            && self.bits == other.bits
+            && bytes_eq_wordwise(&self.bits, &other.bits)
     }
 }
 

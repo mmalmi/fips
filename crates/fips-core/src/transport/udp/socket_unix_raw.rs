@@ -272,11 +272,24 @@ impl UdpRawSocket {
     /// congestion detector in `sample_transport_congestion()`. Returns
     /// `(0, 0)` on a spurious wakeup with no datagrams ready.
     #[cfg(target_os = "linux")]
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn recv_batch(
         &self,
         bufs: &mut [Vec<u8>],
         addrs: &mut [Option<SocketAddr>],
         gro_segment_sizes: &mut [usize],
+    ) -> std::io::Result<(usize, u32)> {
+        let mut scratch = LinuxRecvBatchScratch::new();
+        self.recv_batch_with_scratch(bufs, addrs, gro_segment_sizes, &mut scratch)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn recv_batch_with_scratch(
+        &self,
+        bufs: &mut [Vec<u8>],
+        addrs: &mut [Option<SocketAddr>],
+        gro_segment_sizes: &mut [usize],
+        scratch: &mut LinuxRecvBatchScratch,
     ) -> std::io::Result<(usize, u32)> {
         let n = bufs
             .len()
@@ -287,75 +300,116 @@ impl UdpRawSocket {
             return Ok((0, 0));
         }
         let fd = self.inner.as_raw_fd();
+        let prev_dirty = scratch.dirty;
+        let init_from = scratch.initialized.min(n);
+        let refresh_prefix = prev_dirty.min(init_from);
+        let storage = &mut *scratch.storage;
 
-        // CMSG buffers for every batch slot. SO_RXQ_OVFL and UDP_GRO are
-        // attached to individual datagrams, not guaranteed to the first
-        // datagram in a recvmmsg batch.
-        const CMSG_BUF_SIZE: usize = RECV_CMSG_BUF_SIZE;
-        let mut cmsg_bufs: [std::mem::MaybeUninit<CmsgBuf<CMSG_BUF_SIZE>>; RECV_BATCH_SIZE] =
-            [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
-
-        // Stack-allocated parallel arrays; only 0..n slots are initialized.
-        let mut iovs: [std::mem::MaybeUninit<libc::iovec>; RECV_BATCH_SIZE] =
-            [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
-        let mut storages: [std::mem::MaybeUninit<libc::sockaddr_storage>; RECV_BATCH_SIZE] =
-            [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
-        let mut msgs: [std::mem::MaybeUninit<libc::mmsghdr>; RECV_BATCH_SIZE] =
-            [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE];
-
-        for i in 0..n {
+        for i in 0..refresh_prefix {
             bufs[i].clear();
             addrs[i] = None;
             gro_segment_sizes[i] = 0;
             let spare = bufs[i].spare_capacity_mut();
             if spare.is_empty() {
+                scratch.dirty = prev_dirty.max(n);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "UDP receive buffer has no spare capacity",
                 ));
             }
-            cmsg_bufs[i].write(CmsgBuf::<CMSG_BUF_SIZE>::zeroed());
-            // recvmsg initializes only the returned sockaddr, not the rest
-            // of sockaddr_storage. Its whole value must be initialized
-            // before we create a reference with assume_init_ref below.
-            storages[i].write(unsafe { std::mem::zeroed() });
-            iovs[i].write(libc::iovec {
+            storage.iovs[i].write(libc::iovec {
+                iov_base: spare.as_mut_ptr() as *mut libc::c_void,
+                iov_len: spare.len(),
+            });
+            let msg = unsafe { storage.msgs[i].assume_init_mut() };
+            msg.msg_hdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_hdr.msg_controllen = RECV_CMSG_BUF_SIZE as _;
+            msg.msg_hdr.msg_flags = 0;
+            msg.msg_len = 0;
+        }
+
+        // Verify every still-clean slot's iovec points to the caller's live
+        // buffer allocation so buffer replacement or reallocation can never
+        // leave a dangling `iov_base` pointer.
+        for i in refresh_prefix..init_from {
+            bufs[i].clear();
+            let spare = bufs[i].spare_capacity_mut();
+            if spare.is_empty() {
+                scratch.dirty = prev_dirty.max(n);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "UDP receive buffer has no spare capacity",
+                ));
+            }
+            let iov_base = spare.as_mut_ptr() as *mut libc::c_void;
+            let iov_len = spare.len();
+            let iov = unsafe { storage.iovs[i].assume_init_mut() };
+            if iov.iov_base != iov_base || iov.iov_len != iov_len {
+                iov.iov_base = iov_base;
+                iov.iov_len = iov_len;
+            }
+        }
+
+        for i in init_from..n {
+            bufs[i].clear();
+            addrs[i] = None;
+            gro_segment_sizes[i] = 0;
+            let spare = bufs[i].spare_capacity_mut();
+            if spare.is_empty() {
+                scratch.dirty = prev_dirty.max(n);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "UDP receive buffer has no spare capacity",
+                ));
+            }
+            storage.iovs[i].write(libc::iovec {
                 iov_base: spare.as_mut_ptr() as *mut libc::c_void,
                 iov_len: spare.len(),
             });
             let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
-            msg.msg_hdr.msg_name = storages[i].as_mut_ptr() as *mut libc::c_void;
+            msg.msg_hdr.msg_name = storage.storages[i].as_mut_ptr() as *mut libc::c_void;
             msg.msg_hdr.msg_namelen =
                 std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            msg.msg_hdr.msg_iov = iovs[i].as_mut_ptr();
+            msg.msg_hdr.msg_iov = storage.iovs[i].as_mut_ptr();
             msg.msg_hdr.msg_iovlen = 1;
-            msg.msg_hdr.msg_control = cmsg_bufs[i].as_mut_ptr() as *mut libc::c_void;
-            msg.msg_hdr.msg_controllen = CMSG_BUF_SIZE as _;
-            msgs[i].write(msg);
+            msg.msg_hdr.msg_control = storage.cmsg_bufs[i].as_mut_ptr() as *mut libc::c_void;
+            msg.msg_hdr.msg_controllen = RECV_CMSG_BUF_SIZE as _;
+            storage.msgs[i].write(msg);
         }
+        scratch.initialized = scratch.initialized.max(n);
 
         let r = unsafe {
             libc::recvmmsg(
                 fd,
-                msgs.as_mut_ptr().cast::<libc::mmsghdr>(),
+                storage.msgs.as_mut_ptr().cast::<libc::mmsghdr>(),
                 n as libc::c_uint,
                 0,
                 std::ptr::null_mut(),
             )
         };
         if r < 0 {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            scratch.dirty = if err.kind() == std::io::ErrorKind::WouldBlock {
+                if prev_dirty > n { prev_dirty } else { 0 }
+            } else {
+                prev_dirty.max(n)
+            };
+            return Err(err);
         }
         let count = r as usize;
+        scratch.dirty = if prev_dirty > n { prev_dirty } else { count };
         let mut drops: u32 = 0;
         for i in 0..count {
-            let msg = unsafe { msgs[i].assume_init_ref() };
+            let msg = unsafe { storage.msgs[i].assume_init_ref() };
             let cmsgs = unsafe { parse_linux_recv_cmsgs(&msg.msg_hdr) };
             if let Some(sample) = cmsgs.drops {
                 drops = sample;
             }
             let len = msg.msg_len as usize;
             if (msg.msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 || len > bufs[i].capacity() {
+                addrs[i] = None;
+                gro_segment_sizes[i] = 0;
                 continue;
             }
             gro_segment_sizes[i] = cmsgs.gro_segment_size;
@@ -365,9 +419,10 @@ impl UdpRawSocket {
             unsafe {
                 bufs[i].set_len(len);
             }
-            if (msg.msg_hdr.msg_namelen as usize) >= std::mem::size_of::<libc::sockaddr_in>() {
-                addrs[i] = unsafe { sockaddr_to_socket_addr(storages[i].assume_init_ref()) }.ok();
+            addrs[i] = unsafe {
+                sockaddr_from_raw(storage.storages[i].as_ptr(), msg.msg_hdr.msg_namelen)
             }
+            .ok();
         }
 
         Ok((count, drops))

@@ -186,6 +186,50 @@ fn base_changes_and_preexisting_pending_updates_remain_visible() {
 }
 
 #[test]
+fn wordwise_bloom_operations_handle_unaligned_byte_lengths_and_zero_clone_marking() {
+    let mut a = BloomFilter::with_params(88, 5).unwrap();
+    let mut b = BloomFilter::with_params(88, 5).unwrap();
+    assert!(a.is_empty());
+    assert_eq!(a.count_ones(), 0);
+    a.insert(&addr(1));
+    b.insert(&addr(2));
+    assert!(!a.is_empty());
+    assert_ne!(a, b);
+    let mut merged = a.clone();
+    merged.merge(&b).unwrap();
+    assert!(merged.contains(&addr(1)));
+    assert!(merged.contains(&addr(2)));
+    assert_eq!(
+        merged.count_ones(),
+        merged
+            .as_bytes()
+            .iter()
+            .map(|byte| byte.count_ones() as usize)
+            .sum::<usize>()
+    );
+
+    let (mut state_map, peers, mut filters) = fixture(24);
+    let mut state_direct = state_map.clone();
+    remember(&mut state_map, &peers, &filters);
+    remember(&mut state_direct, &peers, &filters);
+    filters.get_mut(&peers[0]).unwrap().insert(&addr(99_001));
+    state_map.mark_changed_peers(&peers[0], &peers, &filters);
+    state_direct.mark_changed_peers_with(
+        &peers[0],
+        peers.iter().copied(),
+        filters.values(),
+        |peer| filters.get(peer),
+    );
+    for peer in &peers {
+        assert_eq!(
+            state_direct.needs_update(peer),
+            state_map.needs_update(peer),
+            "zero-clone marking must match HashMap marking for {peer:?}"
+        );
+    }
+}
+
+#[test]
 #[ignore = "manual same-workload Bloom fanout timing"]
 fn bloom_fanout_benchmark() {
     use std::{hint::black_box, time::Instant};
