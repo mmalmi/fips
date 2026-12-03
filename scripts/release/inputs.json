@@ -5,11 +5,10 @@
   "qualification_features": [],
   "remote_packaging_toolchain": "1.93.1",
   "git_remote_htree": {
-    "version": "0.4.5",
+    "version": "0.4.5+3de321b4",
+    "source_commit": "3de321b4fa5b6f83b7a43252a22b44d7957da9bd",
     "platform": "aarch64-apple-darwin",
-    "sha256": "5994554a50c6a6b05ce536910fc8ed8cbf2eed834d13233a8792d4a28e83ef32",
-    "htree_sha256": "a8d104b462251f46bb3c90b69f4f993c989d6cb4602a7b3f8a9f9c922ad58aba",
-    "archive_sha256": "218e10439fe134a72f3971d37c5415fb8feb0317fa15425803e8f311401c1499"
+    "sha256": "8b1556d6ee6de70665107ac9b4e6b17bfa02b2418e4c7963975ba85c6f5215bf"
   },
   "linux_git_remote_htree": {
     "version": "0.4.5",
