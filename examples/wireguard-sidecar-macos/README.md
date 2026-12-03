@@ -56,6 +56,8 @@ macOS user        fips-on.sh      Docker / wireguard-sidecar     fips-host.sh (s
    - writes `/etc/resolver/fips`
    - flushes macOS DNS caches
 
+For a shell in the running sidecar, use `docker exec -it wireguard-sidecar bash`.
+
 ## What Happens In The Container
 
 `entrypoint-sidecar.sh`:

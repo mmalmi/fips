@@ -190,9 +190,12 @@ impl MmpMetrics {
         if rr.timestamp_echo > 0 {
             let echo_ms = rr.timestamp_echo;
             let dwell_ms = u32::from(rr.dwell_time);
-            let rtt_sample_ms = echo_ms
-                .checked_add(dwell_ms)
-                .and_then(|send_done_ms| our_timestamp_ms.checked_sub(send_done_ms));
+            let rtt_sample_ms = echo_ms.checked_add(dwell_ms).and_then(|send_done_ms| {
+                // Each clock truncates to whole milliseconds independently.
+                // Rounding the dwell can put the end one tick ahead.
+                let difference = i64::from(our_timestamp_ms) - i64::from(send_done_ms);
+                (difference >= -1).then_some(difference.max(0) as u32)
+            });
 
             match rtt_sample_ms {
                 Some(rtt_ms) => {
@@ -494,6 +497,17 @@ mod tests {
                 metrics.srtt_age_ms(now + Duration::from_secs(1)),
                 Some(1000)
             );
+        }
+    }
+
+    #[test]
+    fn echo_rounding_accepts_exactly_one_tick_ahead() {
+        let now = Instant::now();
+        let report = make_rr(10, 10, 5000, 1000, 5, 0);
+        for (local_time, expected) in [(1004, Some(1.0)), (1003, None)] {
+            let mut metrics = MmpMetrics::new();
+            metrics.process_receiver_report(&report, local_time, now);
+            assert_eq!(metrics.srtt_ms(), expected);
         }
     }
 

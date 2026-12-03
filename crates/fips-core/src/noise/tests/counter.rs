@@ -309,3 +309,39 @@ fn test_recv_cipher_clone_matches_decrypt_with_counter_and_aad() {
 // `counter_to_nonce` is a private associated fn on CipherState in the parent
 // module; the tests submodule inherits visibility, so we can use it directly
 // rather than duplicating the byte layout here.
+
+#[test]
+fn ciphertext_limit_includes_tag_and_preserves_nonce_on_rejection() {
+    let mut cipher = CipherState::new([42; 32]);
+    let oversized = vec![0; MAX_MESSAGE_SIZE + 1];
+    assert!(matches!(
+        cipher.decrypt(&oversized),
+        Err(NoiseError::MessageTooLarge { .. })
+    ));
+    let mut oversized = vec![0; MAX_TRANSPORT_CIPHERTEXT + 1];
+    assert!(matches!(
+        cipher.decrypt_with_counter(&oversized, 0),
+        Err(NoiseError::MessageTooLarge { .. })
+    ));
+    assert!(matches!(
+        cipher.decrypt_with_counter_and_aad_in_place(&mut oversized, 0, b"header"),
+        Err(NoiseError::MessageTooLarge { .. })
+    ));
+    let plain = vec![7; MAX_MESSAGE_SIZE - TAG_SIZE];
+    let sealed = CipherState::new([42; 32]).encrypt(&plain).unwrap();
+    assert_eq!(sealed.len(), MAX_MESSAGE_SIZE);
+    assert_eq!(cipher.decrypt(&sealed).unwrap(), plain);
+
+    let transport_key = CipherState::new([73; 32]);
+    let plain = vec![3; MAX_TRANSPORT_PLAINTEXT];
+    let sealed = transport_key
+        .encrypt_with_counter_and_aad(&plain, 4, b"hdr")
+        .unwrap();
+    assert_eq!(sealed.len(), MAX_TRANSPORT_CIPHERTEXT);
+    assert_eq!(
+        transport_key
+            .decrypt_with_counter_and_aad(&sealed, 4, b"hdr")
+            .unwrap(),
+        plain
+    );
+}

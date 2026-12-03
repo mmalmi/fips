@@ -57,11 +57,15 @@ pub(crate) const PROTOCOL_NAME_IK: &[u8] = b"Noise_IK_secp256k1_ChaChaPoly_SHA25
 /// Format: Noise_XK_secp256k1_ChaChaPoly_SHA256
 pub(crate) const PROTOCOL_NAME_XK: &[u8] = b"Noise_XK_secp256k1_ChaChaPoly_SHA256";
 
-/// Maximum message size for noise transport messages.
+/// Maximum size of a sequential Noise message, including its authentication tag.
 pub const MAX_MESSAGE_SIZE: usize = 65535;
 
 /// Size of the AEAD tag.
 pub const TAG_SIZE: usize = 16;
+
+/// Established FMP and FSP headers encode the plaintext length in a u16.
+const MAX_TRANSPORT_PLAINTEXT: usize = u16::MAX as usize;
+const MAX_TRANSPORT_CIPHERTEXT: usize = MAX_TRANSPORT_PLAINTEXT + TAG_SIZE;
 
 /// Size of a public key (compressed secp256k1).
 pub const PUBKEY_SIZE: usize = 33;
@@ -316,6 +320,7 @@ impl CipherState {
             });
         }
 
+        check_ciphertext_size(ciphertext.len(), MAX_MESSAGE_SIZE)?;
         let counter = self.advance_nonce()?;
         open(self.cipher.as_ref(), counter, &[], ciphertext)
     }
@@ -358,10 +363,10 @@ impl CipherState {
             return Ok(plaintext.to_vec());
         }
 
-        if plaintext.len() > MAX_MESSAGE_SIZE - TAG_SIZE {
+        if plaintext.len() > MAX_TRANSPORT_PLAINTEXT {
             return Err(NoiseError::MessageTooLarge {
                 size: plaintext.len(),
-                max: MAX_MESSAGE_SIZE - TAG_SIZE,
+                max: MAX_TRANSPORT_PLAINTEXT,
             });
         }
 
@@ -386,10 +391,10 @@ impl CipherState {
             return Ok(plaintext.to_vec());
         }
 
-        if plaintext.len() > MAX_MESSAGE_SIZE - TAG_SIZE {
+        if plaintext.len() > MAX_TRANSPORT_PLAINTEXT {
             return Err(NoiseError::MessageTooLarge {
                 size: plaintext.len(),
-                max: MAX_MESSAGE_SIZE - TAG_SIZE,
+                max: MAX_TRANSPORT_PLAINTEXT,
             });
         }
 
@@ -411,10 +416,10 @@ impl CipherState {
             return Ok(plaintext.to_vec());
         }
 
-        if plaintext.len() > MAX_MESSAGE_SIZE - TAG_SIZE {
+        if plaintext.len() > MAX_TRANSPORT_PLAINTEXT {
             return Err(NoiseError::MessageTooLarge {
                 size: plaintext.len(),
-                max: MAX_MESSAGE_SIZE - TAG_SIZE,
+                max: MAX_TRANSPORT_PLAINTEXT,
             });
         }
 
@@ -563,6 +568,13 @@ pub(crate) fn seal(
     Ok(buf)
 }
 
+fn check_ciphertext_size(size: usize, max: usize) -> Result<(), NoiseError> {
+    if size > max {
+        return Err(NoiseError::MessageTooLarge { size, max });
+    }
+    Ok(())
+}
+
 /// Decrypt `ciphertext` (with appended tag) with the given keyed AEAD,
 /// counter, and AAD, returning the plaintext as a `Vec<u8>`. Truncates
 /// in place to drop the AEAD tag.
@@ -572,13 +584,9 @@ pub(crate) fn open(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, NoiseError> {
-    let cipher = cipher.ok_or(NoiseError::DecryptionFailed)?;
+    check_ciphertext_size(ciphertext.len(), MAX_TRANSPORT_CIPHERTEXT)?;
     let mut buf = ciphertext.to_vec();
-    let nonce = CipherState::counter_to_nonce(counter);
-    let plaintext_len = cipher
-        .open_in_place(nonce, Aad::from(aad), &mut buf)
-        .map_err(|_| NoiseError::DecryptionFailed)?
-        .len();
+    let plaintext_len = open_in_place(cipher, counter, aad, &mut buf)?;
     buf.truncate(plaintext_len);
     Ok(buf)
 }
@@ -603,6 +611,7 @@ pub(crate) fn open_in_place(
     aad: &[u8],
     buf: &mut [u8],
 ) -> Result<usize, NoiseError> {
+    check_ciphertext_size(buf.len(), MAX_TRANSPORT_CIPHERTEXT)?;
     let cipher = cipher.ok_or(NoiseError::DecryptionFailed)?;
     if buf.len() < TAG_SIZE {
         return Err(NoiseError::MessageTooShort {

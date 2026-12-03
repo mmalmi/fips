@@ -22,10 +22,16 @@ use std::time::SystemTime;
 use tracing::{debug, error, info, warn};
 
 /// Default path for the peer allow list.
+#[cfg(not(windows))]
 pub const DEFAULT_PEERS_ALLOW_PATH: &str = "/etc/fips/peers.allow";
+#[cfg(windows)]
+pub const DEFAULT_PEERS_ALLOW_PATH: &str = r"C:\ProgramData\fips\peers.allow";
 
 /// Default path for the peer deny list.
+#[cfg(not(windows))]
 pub const DEFAULT_PEERS_DENY_PATH: &str = "/etc/fips/peers.deny";
+#[cfg(windows)]
+pub const DEFAULT_PEERS_DENY_PATH: &str = r"C:\ProgramData\fips\peers.deny";
 
 const EMPTY_ACL_HOLD_LIMIT: u32 = 1;
 

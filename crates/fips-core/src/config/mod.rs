@@ -6,6 +6,8 @@
 //! 3. `/etc/fips/fips.yaml` (system - lowest priority)
 //!
 //! Values from higher priority files override those from lower priority files.
+//! An implicit root start on Unix reads only a root-owned system config.
+//! Pass an explicit config path to select another file.
 //!
 //! # YAML Structure
 //!
@@ -114,6 +116,12 @@ pub fn pub_file_path(config_path: &Path) -> PathBuf {
         .join(PUB_FILENAME)
 }
 
+#[cfg(unix)]
+fn running_as_root() -> bool {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
 /// Resolve a default Unix-socket path under the canonical order:
 /// `/run/fips/<filename>` -> `$XDG_RUNTIME_DIR/fips/<filename>` -> `/tmp/fips-<filename>`.
 ///
@@ -124,6 +132,14 @@ pub fn pub_file_path(config_path: &Path) -> PathBuf {
 #[cfg(unix)]
 pub(crate) fn resolve_default_socket(filename: &str) -> String {
     if Path::new("/run/fips").is_dir() {
+        return format!("/run/fips/{filename}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    if running_as_root() || Path::new("/var/run/fips").is_dir() {
+        return format!("/var/run/fips/{filename}");
+    }
+    if running_as_root() {
         return format!("/run/fips/{filename}");
     }
 
@@ -171,11 +187,19 @@ const MAX_KEY_FILE_BYTES: u64 = 4 * 1024;
 const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 fn read_bounded_to_string(path: &Path, max_bytes: u64) -> Result<String, ConfigError> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| ConfigError::ReadFile {
-        path: path.to_path_buf(),
-        source: e,
+    let file = std::fs::File::open(path).map_err(|source| ConfigError::ReadFile {
+        path: path.into(),
+        source,
     })?;
+    read_bounded_file(file, path, max_bytes)
+}
+
+fn read_bounded_file(
+    file: std::fs::File,
+    path: &Path,
+    max_bytes: u64,
+) -> Result<String, ConfigError> {
+    use std::io::Read;
     let mut bytes = Vec::new();
     file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
@@ -464,8 +488,48 @@ impl Config {
     /// Returns a tuple of (config, paths_loaded) where paths_loaded contains
     /// the paths that were successfully loaded.
     pub fn load() -> Result<(Self, Vec<PathBuf>), ConfigError> {
-        let search_paths = Self::search_paths();
-        Self::load_from_paths(&search_paths)
+        #[cfg(unix)]
+        if running_as_root() {
+            return Self::load_root_default(Path::new("/etc/fips").join(CONFIG_FILENAME));
+        }
+        Self::load_from_paths(&Self::search_paths())
+    }
+
+    /// An implicit root start only trusts the system configuration. Inspect
+    /// and read the same descriptor so a path replacement cannot change it.
+    #[cfg(unix)]
+    fn load_root_default(path: PathBuf) -> Result<(Self, Vec<PathBuf>), ConfigError> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let read_error = |source| ConfigError::ReadFile {
+            path: path.clone(),
+            source,
+        };
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), vec![]));
+            }
+            Err(e) => return Err(read_error(e)),
+        };
+        let meta = file.metadata().map_err(read_error)?;
+        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(read_error(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "implicit system config must be a root-owned regular file writable only by root",
+            )));
+        }
+        let contents = Zeroizing::new(read_bounded_file(file, &path, MAX_CONFIG_FILE_BYTES)?);
+        let config = serde_yaml::from_str::<Option<Self>>(&contents)
+            .map_err(|source| ConfigError::ParseYaml {
+                path: path.clone(),
+                source,
+            })?
+            .unwrap_or_default();
+        Ok((config, vec![path]))
     }
 
     /// Load configuration from specific paths.
@@ -519,7 +583,10 @@ impl Config {
         let mut paths = Vec::new();
 
         // System config (lowest priority)
+        #[cfg(not(windows))]
         paths.push(PathBuf::from("/etc/fips").join(CONFIG_FILENAME));
+        #[cfg(windows)]
+        paths.push(PathBuf::from(r"C:\ProgramData\fips").join(CONFIG_FILENAME));
 
         // User config directory
         if let Some(config_dir) = dirs::config_dir() {

@@ -5,4 +5,6 @@
 
 pub mod index;
 #[cfg(unix)]
+pub mod sockpeer;
+#[cfg(unix)]
 pub mod sockperm;

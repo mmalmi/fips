@@ -612,8 +612,9 @@ Monitoring data includes:
 - **Dormant mode** detection with WARN on entry
 - **Tor daemon version** and **traffic counters** (bytes read/written)
 
-The control port connection uses cookie authentication by default
-(reading from `/var/run/tor/control.authcookie`). Unix socket
+The control port uses Tor SAFECOOKIE by default. Both sides prove possession
+of `/var/run/tor/control.authcookie`, and the cookie stays on disk and in
+process memory. Unix socket
 connections (`/run/tor/control`) are preferred over TCP for security.
 
 ### Configuration

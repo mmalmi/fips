@@ -789,11 +789,12 @@ fn execute_open_crypto_work(
         let Some(aad) = prefix.get(..aad_len) else {
             return CryptoResult::Failed(CryptoFailureKind::Open);
         };
-        let nonce = aead_nonce(reservation.counter);
-        let Ok(plaintext) = cipher.open_in_place(nonce, Aad::from(aad), ciphertext) else {
+        let Ok(plaintext_len) =
+            crate::noise::open_in_place(Some(cipher), reservation.counter, aad, ciphertext)
+        else {
             return CryptoResult::Failed(CryptoFailureKind::Open);
         };
-        plaintext.len()
+        plaintext_len
     };
     packet.payload.truncate(ciphertext_offset + plaintext_len);
     CryptoResult::Opened(PacketOutput {

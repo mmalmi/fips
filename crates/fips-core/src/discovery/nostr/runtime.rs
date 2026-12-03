@@ -140,9 +140,11 @@ fn endpoint_summary(endpoints: &[OverlayEndpointAdvert]) -> String {
 }
 
 fn is_unroutable_direct_advert_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
+    match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => {
-            v4.is_private()
+            v4.octets()[0] == 0
+                || v4.octets()[0] >= 240
+                || v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_unspecified()
@@ -152,7 +154,8 @@ fn is_unroutable_direct_advert_ip(ip: std::net::IpAddr) -> bool {
                 || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
         }
         std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
+            v6.segments()[..2] == [0x2001, 0xdb8]
+                || v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_unique_local()
                 || v6.is_multicast()
@@ -161,7 +164,61 @@ fn is_unroutable_direct_advert_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn endpoint_advert_is_publicly_usable(endpoint: &OverlayEndpointAdvert) -> bool {
+/// Whether a label is a number as a URL host parser reads one: all decimal
+/// digits, or `0x` followed by hex digits, in either case.
+fn numeric_label(label: &str) -> bool {
+    let hex = label
+        .get(..2)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("0x"));
+    if hex {
+        label.bytes().skip(2).all(|b| b.is_ascii_hexdigit())
+    } else {
+        !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+/// Whether an advert may name `host` with a port, where the endpoint is not
+/// a socket address as written. A bracketed host must be an IPv6 address,
+/// and a canonical dotted quad is an IPv4 one; either is judged as an IP
+/// literal. Anything else must be a host name: one trailing dot allowed,
+/// labels of ASCII letters, digits, `-` and `_` of 1 to 63 bytes, 253 bytes
+/// in all, not `localhost` or a name under it, and not ending in a numeric
+/// label. A host that ends in a number is an IPv4 address in another
+/// spelling (`127.1`, `2130706433`, `0x7f000001`, `010.0.0.1`), which the
+/// system resolver turns into an address without asking DNS, so it is
+/// refused rather than judged.
+fn dial_host(host: &str) -> bool {
+    let host = host.trim();
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| !is_unroutable_direct_advert_ip(ip.into()));
+    }
+    if host.contains(['[', ']']) {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return !is_unroutable_direct_advert_ip(ip.into());
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let label_ok = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if name.is_empty() || name.len() > 253 || !name.split('.').all(label_ok) {
+        return false;
+    }
+    let under_localhost =
+        name.len() > 10 && name.as_bytes()[name.len() - 10..].eq_ignore_ascii_case(b".localhost");
+    if name.eq_ignore_ascii_case("localhost") || under_localhost {
+        return false;
+    }
+    !name.rsplit('.').next().is_some_and(numeric_label)
+}
+
+pub(super) fn endpoint_advert_is_publicly_usable(endpoint: &OverlayEndpointAdvert) -> bool {
     let addr = endpoint.addr.trim();
     if addr.is_empty() {
         return false;
@@ -182,17 +239,7 @@ fn endpoint_advert_is_publicly_usable(endpoint: &OverlayEndpointAdvert) -> bool 
                 let Some((host, port)) = addr.rsplit_once(':') else {
                     return false;
                 };
-                let host = host.trim().trim_start_matches('[').trim_end_matches(']');
-                if host.is_empty() || port.trim().parse::<u16>().ok().is_none_or(|p| p == 0) {
-                    return false;
-                }
-                if host.eq_ignore_ascii_case("localhost") {
-                    return false;
-                }
-                return host
-                    .parse::<std::net::IpAddr>()
-                    .ok()
-                    .is_none_or(|ip| !is_unroutable_direct_advert_ip(ip));
+                return port.parse::<u16>().is_ok_and(|p| p != 0) && dial_host(host);
             };
             socket_addr.port() != 0 && !is_unroutable_direct_advert_ip(socket_addr.ip())
         }
@@ -211,15 +258,9 @@ fn endpoint_advert_is_publicly_usable(endpoint: &OverlayEndpointAdvert) -> bool 
                     .parse::<tokio_tungstenite::tungstenite::http::Uri>()
                     .is_ok_and(|uri| {
                         uri.scheme_str() == Some("wss")
-                            && uri.host().is_some_and(|host| {
-                                let host = host.trim_start_matches('[').trim_end_matches(']');
-                                !host.is_empty()
-                                    && !host.eq_ignore_ascii_case("localhost")
-                                    && host
-                                        .parse::<std::net::IpAddr>()
-                                        .ok()
-                                        .is_none_or(|ip| !is_unroutable_direct_advert_ip(ip))
-                            })
+                            && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+                            && uri.port_u16() != Some(0)
+                            && uri.host().is_some_and(dial_host)
                     })
         }
     }
@@ -708,26 +749,12 @@ impl NostrDiscovery {
         if seen.contains_key(&cache_key) {
             return Err(BootstrapError::Replay(session_id.to_string()));
         }
-        seen.insert(cache_key, expiry);
-        if seen.len() > self.config.seen_sessions_max_entries {
-            let mut oldest = seen
-                .iter()
-                .map(|(session, expires_at)| (session.clone(), *expires_at))
-                .collect::<Vec<_>>();
-            oldest.sort_by_key(|(_, expires_at)| *expires_at);
-            let overflow = seen
-                .len()
-                .saturating_sub(self.config.seen_sessions_max_entries);
-            for (session, _) in oldest.into_iter().take(overflow) {
-                seen.remove(&session);
-            }
-            debug!(
-                evicted = overflow,
-                retained = seen.len(),
-                cap = self.config.seen_sessions_max_entries,
-                "seen traversal sessions overflow; evicted oldest entries"
-            );
+        if seen.len() >= self.config.seen_sessions_max_entries {
+            return Err(BootstrapError::Protocol(
+                "traversal replay cache full".into(),
+            ));
         }
+        seen.insert(cache_key, expiry);
         Ok(())
     }
 

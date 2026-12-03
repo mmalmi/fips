@@ -211,6 +211,31 @@ async fn traversal_replay_cache_rejects_duplicate_session_signal() {
     assert!(matches!(duplicate_mesh, BootstrapError::Replay(_)));
 }
 
+#[tokio::test]
+async fn traversal_replay_cache_retains_live_sessions_at_capacity() {
+    let discovery = NostrDiscovery::new_for_test_with_config(NostrDiscoveryConfig {
+        seen_sessions_max_entries: 1,
+        ..Default::default()
+    });
+    let mark = |id| discovery.mark_session_seen(id, TraversalSignalPath::Mesh);
+    mark("first").await.unwrap();
+    assert!(matches!(
+        mark("next").await,
+        Err(BootstrapError::Protocol(_))
+    ));
+    assert!(matches!(
+        mark("first").await,
+        Err(BootstrapError::Replay(_))
+    ));
+    discovery
+        .seen_sessions
+        .lock()
+        .await
+        .values_mut()
+        .for_each(|expiry| *expiry = 0);
+    mark("next").await.unwrap();
+}
+
 #[test]
 fn ambient_advert_subscription_is_open_policy_only() {
     let discovery = NostrDiscovery::new_for_test();

@@ -55,6 +55,11 @@ pub(super) fn validate_offer_freshness(
     actual_sender_npub: &str,
     local_npub: &str,
 ) -> Result<FreshnessOutcome, BootstrapError> {
+    if offer.session_id.len() > 128 || offer.nonce.len() > 128 {
+        return Err(BootstrapError::Protocol(
+            "oversized traversal identifier".into(),
+        ));
+    }
     if offer.message_type != "offer" {
         return Err(BootstrapError::Protocol("invalid-offer".to_string()));
     }

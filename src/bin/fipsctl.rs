@@ -242,7 +242,7 @@ type ControlStream = std::net::TcpStream;
 
 #[cfg(unix)]
 fn connect_control_stream(socket_path: &Path) -> Result<ControlStream, String> {
-    ControlStream::connect(socket_path).map_err(|e| {
+    let stream = ControlStream::connect(socket_path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             format!(
                 "cannot connect to {}: {}\n\
@@ -258,7 +258,9 @@ fn connect_control_stream(socket_path: &Path) -> Result<ControlStream, String> {
                 e
             )
         }
-    })
+    })?;
+    fips::utils::sockpeer::check_stream(socket_path, &stream)?;
+    Ok(stream)
 }
 
 #[cfg(windows)]

@@ -1,11 +1,34 @@
 use super::*;
 
+const MAX_ADVERT_CONTENT_BYTES: usize = 8 * 1024;
+const MAX_ADVERT_LIST_ENTRIES: usize = 32;
+
+pub(super) fn advert_fits_envelope(event: &Event) -> bool {
+    if event.content.len() > MAX_ADVERT_CONTENT_BYTES || event.tags.len() > 64 {
+        return false;
+    }
+    let mut remaining = MAX_ADVERT_CONTENT_BYTES;
+    for tag in event.tags.iter() {
+        if tag.len() > 64 {
+            return false;
+        }
+        for field in tag.as_slice() {
+            let Some(rest) = remaining.checked_sub(field.len().saturating_add(1)) else {
+                return false;
+            };
+            remaining = rest;
+        }
+    }
+    true
+}
+
 impl NostrDiscovery {
     pub(in crate::discovery::nostr) fn advert_event_targets_app(
         event: &Event,
         expected_app: &str,
     ) -> bool {
         event.kind == Kind::Custom(ADVERT_KIND)
+            && advert_fits_envelope(event)
             && event
                 .tags
                 .identifier()
@@ -487,7 +510,13 @@ impl NostrDiscovery {
             Tag::custom(TagKind::custom("version"), [PROTOCOL_VERSION.to_string()]),
             Tag::expiration(Timestamp::from((expires_at / 1000).max(1))),
         ];
-        let event = EventBuilder::new(Kind::Custom(ADVERT_KIND), serde_json::to_string(&advert)?)
+        let content = serde_json::to_string(&advert)?;
+        if content.len() > MAX_ADVERT_CONTENT_BYTES {
+            return Err(BootstrapError::InvalidAdvert(
+                "advert payload exceeds size limit".into(),
+            ));
+        }
+        let event = EventBuilder::new(Kind::Custom(ADVERT_KIND), content)
             .tags(tags)
             .sign_with_keys(&self.keys)
             .map_err(|error| BootstrapError::Nostr(error.to_string()))?;
@@ -598,7 +627,6 @@ impl NostrDiscovery {
             )));
         }
 
-        const MAX_ADVERT_CONTENT_BYTES: usize = 16 * 1024;
         if event.content.len() > MAX_ADVERT_CONTENT_BYTES {
             return Err(BootstrapError::InvalidAdvert(
                 "advert payload exceeds size limit".to_string(),
@@ -631,6 +659,16 @@ impl NostrDiscovery {
         if advert.endpoints.is_empty() {
             return Err(BootstrapError::InvalidAdvert(
                 "missing required endpoints".to_string(),
+            ));
+        }
+        if advert.endpoints.len() > MAX_ADVERT_LIST_ENTRIES
+            || advert
+                .stun_servers
+                .as_ref()
+                .is_some_and(|v| v.len() > MAX_ADVERT_LIST_ENTRIES)
+        {
+            return Err(BootstrapError::InvalidAdvert(
+                "advert list exceeds 32 entries".into(),
             ));
         }
         if advert.endpoints.len() > MAX_ADVERT_ENDPOINTS {
@@ -762,6 +800,10 @@ pub(super) fn sanitize_advert_for_publish(
     advert.identifier = ADVERT_IDENTIFIER.to_string();
     advert.version = ADVERT_VERSION;
     advert.endpoints.retain(endpoint_advert_is_publicly_usable);
+    advert.endpoints.truncate(MAX_ADVERT_LIST_ENTRIES);
+    if let Some(servers) = &mut advert.stun_servers {
+        servers.truncate(MAX_ADVERT_LIST_ENTRIES);
+    }
     if advert.endpoints.is_empty() {
         return Err(BootstrapError::InvalidAdvert(
             "missing publicly routable endpoints".to_string(),

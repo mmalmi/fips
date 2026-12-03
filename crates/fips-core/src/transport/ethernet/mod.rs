@@ -335,7 +335,7 @@ async fn ethernet_receive_loop(ctx: EthernetReceiveContext) {
     loop {
         match socket.recv_from(&mut buf).await {
             Ok((len, src_mac)) => {
-                if len == 0 {
+                if len == 0 || src_mac == [0; 6] || src_mac[0] & 1 != 0 {
                     continue;
                 }
                 if src_mac == local_mac {
@@ -492,6 +492,11 @@ fn parse_mac_addr(addr: &TransportAddr) -> Result<[u8; 6], TransportError> {
     if bytes == [0, 0, 0, 0, 0, 0] {
         return Err(TransportError::InvalidAddress(
             "destination MAC is all zeros".into(),
+        ));
+    }
+    if bytes[0] & 1 != 0 {
+        return Err(TransportError::InvalidAddress(
+            "destination MAC must be unicast".into(),
         ));
     }
     let mut mac = [0u8; 6];
@@ -667,6 +672,13 @@ mod tests {
         let recv_len = u16::from_le_bytes([frame[1], frame[2]]) as usize;
         let extracted = &frame[3..3 + recv_len];
         assert_eq!(extracted, &[0xAA, 0xBB, 0xCC, 0xDD]);
+    }
+
+    #[test]
+    fn data_destinations_must_be_unicast() {
+        for mac in [[0xff; 6], [0x01, 0, 0x5e, 0, 0, 1]] {
+            assert!(parse_mac_addr(&TransportAddr::from_bytes(&mac)).is_err());
+        }
     }
 
     #[test]

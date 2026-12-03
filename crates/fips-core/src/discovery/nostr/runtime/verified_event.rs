@@ -42,6 +42,11 @@ impl NostrDiscovery {
         &self,
         event: &'a Event,
     ) -> Result<VerifiedEvent<'a>, BootstrapError> {
+        if event.kind == Kind::Custom(ADVERT_KIND) && !advert::advert_fits_envelope(event) {
+            return Err(BootstrapError::InvalidAdvert(
+                "advert exceeds input limits".into(),
+            ));
+        }
         self.verified_events
             .lock()
             .map_err(|_| {

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Backport selected fixes from `jmcorgan/fips` reviewed through `26641a9b6`
+  (previous interoperability pin `79ee9c2c9`). Tor control connections use
+  SAFECOOKIE and bound a complete reply by time and bytes. Unix control
+  clients verify the server account. Root config and socket discovery use
+  system paths, and Windows uses the packaged system config and peer lists.
+- Bound Noise decryption before allocation, retain full-size FMP/FSP records,
+  preserve live
+  traversal replay records at capacity, and limit discovery adverts before
+  signature verification. Reject invalid Ethernet peer addresses and account
+  for independent millisecond rounding in receiver-report RTTs.
+- Remove the SSH listener from the WireGuard example and restrict test SSH
+  listeners to key authentication.
+
 ## [0.4.125] - 2026-11-30
 
 - Eliminate redundant dataplane forwarding/allocation overhead on hot paths and keep `crates/fips-core/build.rs` from triggering full crate rebuilds in crates.io source archives without `.git/HEAD`.

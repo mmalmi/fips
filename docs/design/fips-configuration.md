@@ -8,7 +8,7 @@ at all (it will generate an ephemeral identity and listen on default addresses).
 
 ### Search Paths
 
-When started without the `-c` flag, FIPS searches for `fips.yaml` in these
+When started as an unprivileged user without the `-c` flag, FIPS searches for `fips.yaml` in these
 locations, lowest to highest priority:
 
 | Priority | Path | Purpose |
@@ -22,6 +22,11 @@ All found files are loaded and merged in priority order. Values from higher
 priority files override those from lower priority files. This allows a system
 administrator to set site-wide defaults in `/etc/fips/fips.yaml` while
 individual deployments override specific values in `./fips.yaml`.
+
+On Unix, a root start without an explicit path reads only
+`/etc/fips/fips.yaml`. The file must be a regular file owned by root and
+writable only by its owner. On Windows the system location is
+`C:\ProgramData\fips\fips.yaml`.
 
 ### CLI Option
 
@@ -54,7 +59,7 @@ peers:       # Static peer list
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `node.control.enabled` | bool | `true` | Enable the control socket |
-| `node.control.socket_path` | string | *(auto)* | **Linux:** Socket file path. Default: `$XDG_RUNTIME_DIR/fips/control.sock`, then `/run/fips/control.sock` (if root), then `/tmp/fips-control.sock`. **Windows:** TCP port number (default: `21210`); the control socket listens on `localhost` at this port. |
+| `node.control.socket_path` | string | *(auto)* | **Linux:** Socket file path. Root uses `/run/fips/control.sock`. Other users prefer the system socket directory when it exists, then `$XDG_RUNTIME_DIR/fips`, then `/tmp`. **Windows:** TCP port number (default: `21210`); the control socket listens on `localhost` at this port. |
 
 The control socket provides access to node state and runtime management
 via the `fipsctl` command-line tool. In addition to read-only status
@@ -1112,7 +1117,7 @@ node:
     after_messages: 65536             # rekey after N messages sent (2^16)
   control:
     enabled: true
-    socket_path: null                # null = auto ($XDG_RUNTIME_DIR → /run/fips → /tmp fallback)
+    socket_path: null                # null selects the platform default
   buffers:
     packet_channel: 1024
     tun_channel: 1024

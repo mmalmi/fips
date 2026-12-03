@@ -225,6 +225,27 @@ fn rejects_invalid_overlay_adverts() {
 }
 
 #[test]
+fn advert_host_validation_agrees_across_ip_transports() {
+    for host in [
+        "127.1",
+        "[::ffff:127.0.0.1]",
+        "relay.localhost.",
+        "0.1.2.3",
+        "[2001:db8::1]",
+    ] {
+        for (transport, addr) in [
+            (OverlayTransportKind::Tcp, format!("{host}:443")),
+            (OverlayTransportKind::Udp, format!("{host}:443")),
+            (OverlayTransportKind::WebSocket, format!("wss://{host}/")),
+        ] {
+            assert!(!super::runtime::endpoint_advert_is_publicly_usable(
+                &OverlayEndpointAdvert { transport, addr }
+            ));
+        }
+    }
+}
+
+#[test]
 fn validate_overlay_advert_filters_unroutable_direct_endpoints() {
     let advert = OverlayAdvert {
         identifier: ADVERT_IDENTIFIER.to_string(),

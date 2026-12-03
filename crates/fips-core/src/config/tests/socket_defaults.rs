@@ -66,6 +66,7 @@ fn test_resolve_default_socket_xdg_when_no_run_fips() {
 
     assert!(
         path.starts_with("/run/fips/")
+            || path.starts_with("/var/run/fips/")
             || path.starts_with(&format!("{}/fips/", temp_dir.path().display())),
         "expected /run/fips or XDG path, got: {path}"
     );
@@ -95,7 +96,9 @@ fn test_resolve_default_socket_tmp_when_xdg_invalid() {
     }
 
     assert!(
-        path.starts_with("/run/fips/") || path == "/tmp/fips-gateway.sock",
+        path.starts_with("/run/fips/")
+            || path.starts_with("/var/run/fips/")
+            || path == "/tmp/fips-gateway.sock",
         "expected /run/fips or /tmp fallback, got: {path}"
     );
     assert!(
@@ -227,4 +230,22 @@ fn local_rendezvous_rejects_colliding_application_udp_bind() {
     config
         .validate()
         .expect("outbound-only transport ignores its configured bind");
+}
+
+#[cfg(unix)]
+#[test]
+fn implicit_root_config_skips_missing_files_and_refuses_writable_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fips.yaml");
+    assert!(
+        Config::load_root_default(path.clone())
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    std::fs::write(&path, "{}").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(Config::load_root_default(path.clone()).is_err());
+    assert!(Config::load_file(&path).is_ok());
 }

@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ring::hmac;
 use serde::Serialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
@@ -16,7 +17,10 @@ use tracing::debug;
 use zeroize::Zeroizing;
 
 const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
+const MAX_CONTROL_LINE_BYTES: usize = 8 * 1024;
+const MAX_CONTROL_REPLY_BYTES: usize = 64 * 1024;
+const SERVER_HASH_KEY: &[u8] = b"Tor safe cookie authentication server-to-controller hash";
+const CLIENT_HASH_KEY: &[u8] = b"Tor safe cookie authentication controller-to-server hash";
 const MAX_CONTROL_RESPONSE_LINES: usize = 1024;
 
 // ============================================================================
@@ -62,7 +66,7 @@ impl From<std::io::Error> for TorControlError {
 /// Control port authentication method.
 #[derive(Clone)]
 pub enum ControlAuth {
-    /// Cookie authentication — reads 32-byte cookie from file, sends as hex.
+    /// SAFECOOKIE authentication with a 32-byte secret shared with the daemon.
     Cookie(PathBuf),
     /// Password authentication — sends AUTHENTICATE "password".
     Password(String),
@@ -208,12 +212,17 @@ impl TorControlClient {
     /// Connect via Unix socket to a control port at the given path.
     #[cfg(unix)]
     async fn connect_unix(path: &str) -> Result<Self, TorControlError> {
-        let stream = UnixStream::connect(path).await.map_err(|e| {
-            TorControlError::ConnectionFailed(format!(
-                "failed to connect to control socket {}: {}",
-                path, e
-            ))
-        })?;
+        let stream = tokio::time::timeout(CONTROL_IO_TIMEOUT, UnixStream::connect(path))
+            .await
+            .map_err(|_| {
+                TorControlError::ConnectionFailed("control socket connection timed out".into())
+            })?
+            .map_err(|e| {
+                TorControlError::ConnectionFailed(format!(
+                    "failed to connect to control socket {}: {}",
+                    path, e
+                ))
+            })?;
 
         let (read_half, write_half) = stream.into_split();
 
@@ -230,7 +239,8 @@ impl TorControlClient {
         let command = match auth {
             ControlAuth::Cookie(path) => {
                 let cookie = read_cookie_file(path)?;
-                Zeroizing::new(format!("AUTHENTICATE {}\r\n", hex::encode(cookie)))
+                let proof = self.cookie_proof(&cookie).await?;
+                Zeroizing::new(format!("AUTHENTICATE {}\r\n", hex::encode(proof.as_ref())))
             }
             ControlAuth::Password(password) => {
                 if password.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
@@ -248,13 +258,70 @@ impl TorControlClient {
 
         if response.code != 250 {
             return Err(TorControlError::AuthFailed(format!(
-                "AUTHENTICATE failed: {} {}",
-                response.code, response.message
+                "AUTHENTICATE failed with status {}",
+                response.code
             )));
         }
 
         debug!("Authenticated with Tor control port");
         Ok(())
+    }
+
+    async fn cookie_proof(&mut self, cookie: &[u8]) -> Result<hmac::Tag, TorControlError> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut client_nonce = [0u8; 32];
+        SystemRandom::new().fill(&mut client_nonce).map_err(|_| {
+            TorControlError::AuthFailed("could not generate SAFECOOKIE nonce".into())
+        })?;
+        self.send_command(&format!(
+            "AUTHCHALLENGE SAFECOOKIE {}\r\n",
+            hex::encode(client_nonce)
+        ))
+        .await?;
+        let reply = self.read_response().await?;
+        if reply.code != 250 {
+            return Err(TorControlError::AuthFailed(format!(
+                "SAFECOOKIE challenge refused with status {}",
+                reply.code
+            )));
+        }
+
+        let malformed = || TorControlError::AuthFailed("malformed SAFECOOKIE challenge".into());
+        let mut fields = reply.message.split_ascii_whitespace();
+        if fields.next() != Some("AUTHCHALLENGE") {
+            return Err(malformed());
+        }
+        let mut server_hash = None;
+        let mut server_nonce = None;
+        for field in fields {
+            let (slot, value) = if let Some(value) = field.strip_prefix("SERVERHASH=") {
+                (&mut server_hash, value)
+            } else if let Some(value) = field.strip_prefix("SERVERNONCE=") {
+                (&mut server_nonce, value)
+            } else {
+                continue;
+            };
+            let mut decoded = [0u8; 32];
+            hex::decode_to_slice(value, &mut decoded).map_err(|_| malformed())?;
+            if slot.replace(decoded).is_some() {
+                return Err(malformed());
+            }
+        }
+        let mut message = Zeroizing::new([0u8; 96]);
+        message[..32].copy_from_slice(cookie);
+        message[32..64].copy_from_slice(&client_nonce);
+        message[64..].copy_from_slice(&server_nonce.ok_or_else(malformed)?);
+        let server_key = hmac::Key::new(hmac::HMAC_SHA256, SERVER_HASH_KEY);
+        hmac::verify(
+            &server_key,
+            message.as_slice(),
+            &server_hash.ok_or_else(malformed)?,
+        )
+        .map_err(|_| {
+            TorControlError::AuthFailed("SAFECOOKIE server proof did not verify".into())
+        })?;
+        let client_key = hmac::Key::new(hmac::HMAC_SHA256, CLIENT_HASH_KEY);
+        Ok(hmac::sign(&client_key, message.as_slice()))
     }
 
     // ========================================================================
@@ -400,16 +467,20 @@ impl TorControlClient {
         Ok(())
     }
 
-    async fn read_bounded_line(&mut self, out: &mut String) -> Result<usize, TorControlError> {
+    async fn read_bounded_line(
+        &mut self,
+        out: &mut String,
+        remaining: &mut usize,
+    ) -> Result<usize, TorControlError> {
         out.clear();
-        let n = tokio::time::timeout(
-            CONTROL_IO_TIMEOUT,
-            (&mut self.reader)
-                .take((MAX_CONTROL_LINE_BYTES + 1) as u64)
-                .read_line(out),
-        )
-        .await
-        .map_err(|_| TorControlError::ProtocolError("control port read timed out".into()))??;
+        let limit = MAX_CONTROL_LINE_BYTES.min(*remaining);
+        let n = (&mut self.reader)
+            .take((limit + 1) as u64)
+            .read_line(out)
+            .await?;
+        *remaining = remaining.checked_sub(n).ok_or_else(|| {
+            TorControlError::ProtocolError("control port response exceeded byte limit".into())
+        })?;
         if n > MAX_CONTROL_LINE_BYTES {
             return Err(TorControlError::ProtocolError(
                 "control port response line exceeded limit".into(),
@@ -427,11 +498,20 @@ impl TorControlClient {
     ///
     /// Returns the status code and collected data lines.
     async fn read_response(&mut self) -> Result<ControlResponse, TorControlError> {
+        tokio::time::timeout(CONTROL_IO_TIMEOUT, self.read_response_body())
+            .await
+            .map_err(|_| TorControlError::ProtocolError("control port read timed out".into()))?
+    }
+
+    async fn read_response_body(&mut self) -> Result<ControlResponse, TorControlError> {
+        let mut remaining = MAX_CONTROL_REPLY_BYTES;
         let mut data_lines = Vec::new();
         let mut line_buf = String::new();
 
         loop {
-            let n = self.read_bounded_line(&mut line_buf).await?;
+            let n = self
+                .read_bounded_line(&mut line_buf, &mut remaining)
+                .await?;
             if n == 0 {
                 return Err(TorControlError::ProtocolError(
                     "control port connection closed".into(),
@@ -479,7 +559,9 @@ impl TorControlClient {
                     }
                     data_lines.push(content.to_string());
                     loop {
-                        let n = self.read_bounded_line(&mut line_buf).await?;
+                        let n = self
+                            .read_bounded_line(&mut line_buf, &mut remaining)
+                            .await?;
                         if n == 0 {
                             return Err(TorControlError::ProtocolError(
                                 "connection closed during multi-line response".into(),
@@ -525,7 +607,7 @@ struct ControlResponse {
 // ============================================================================
 
 /// Read a Tor control cookie file (32 bytes of raw binary).
-fn read_cookie_file(path: &Path) -> Result<Vec<u8>, TorControlError> {
+fn read_cookie_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, TorControlError> {
     let file = std::fs::File::open(path).map_err(|e| {
         TorControlError::AuthFailed(format!(
             "failed to read cookie file '{}': {}",
@@ -533,7 +615,7 @@ fn read_cookie_file(path: &Path) -> Result<Vec<u8>, TorControlError> {
             e
         ))
     })?;
-    let mut data = Vec::with_capacity(33);
+    let mut data = Zeroizing::new(Vec::with_capacity(33));
     file.take(33).read_to_end(&mut data).map_err(|e| {
         TorControlError::AuthFailed(format!(
             "failed to read cookie file '{}': {}",
@@ -564,23 +646,6 @@ fn read_cookie_file(path: &Path) -> Result<Vec<u8>, TorControlError> {
 #[cfg(unix)]
 fn is_unix_socket_path(addr: &str) -> bool {
     addr.starts_with('/') || addr.starts_with("./")
-}
-
-// ============================================================================
-// Hex Encoding (minimal, no dependency)
-// ============================================================================
-
-mod hex {
-    const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
-
-    pub fn encode(data: Vec<u8>) -> String {
-        let mut s = String::with_capacity(data.len() * 2);
-        for byte in data {
-            s.push(HEX_CHARS[(byte >> 4) as usize] as char);
-            s.push(HEX_CHARS[(byte & 0x0f) as usize] as char);
-        }
-        s
-    }
 }
 
 // ============================================================================
@@ -626,14 +691,6 @@ mod tests {
     fn test_control_auth_invalid() {
         let result = ControlAuth::from_config("unknown", "/default");
         assert!(result.is_err());
-    }
-
-    // === Hex encoding ===
-
-    #[test]
-    fn test_hex_encode() {
-        assert_eq!(hex::encode(vec![0xde, 0xad, 0xbe, 0xef]), "deadbeef");
-        assert_eq!(hex::encode(vec![0x00, 0xff]), "00ff");
     }
 
     // === Unix socket path detection ===
@@ -701,7 +758,7 @@ mod tests {
         std::fs::write(&path, &cookie_data).unwrap();
 
         let loaded = read_cookie_file(&path).unwrap();
-        assert_eq!(loaded, cookie_data);
+        assert_eq!(*loaded, cookie_data);
     }
 
     #[test]
@@ -732,19 +789,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multiline_reply_shares_one_byte_budget() {
+        for extra in [0, 1] {
+            let mut reply = b"250+data=\r\n".to_vec();
+            let line = format!("{}\r\n", "x".repeat(4_094));
+            for _ in 0..15 {
+                reply.extend_from_slice(line.as_bytes());
+            }
+            let tail = b"\r\n.\r\n250 OK\r\n";
+            reply.resize(MAX_CONTROL_REPLY_BYTES + extra - tail.len(), b'x');
+            reply.extend_from_slice(tail);
+            let mut client = TorControlClient {
+                reader: BufReader::new(Box::new(std::io::Cursor::new(reply))),
+                writer: Box::new(tokio::io::sink()),
+            };
+            match (extra, client.read_response().await) {
+                (0, Ok(response)) => assert_eq!(response.code, 250),
+                (1, Err(TorControlError::ProtocolError(e))) => assert!(e.contains("byte limit")),
+                _ => panic!("unexpected reply at byte limit + {extra}"),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_authenticate_cookie() {
-        let mock = MockTorControlServer::start().await;
-
-        // Create a cookie file
-        let dir = TempDir::new().unwrap();
-        let cookie_path = dir.path().join("cookie");
-        std::fs::write(&cookie_path, [0xAA; 32]).unwrap();
-
-        let mut client = TorControlClient::connect(&mock.addr().to_string())
-            .await
-            .unwrap();
-        let auth = ControlAuth::Cookie(cookie_path);
-        client.authenticate(&auth).await.unwrap();
+        for valid in [true, false] {
+            let (client_io, server_io) = tokio::io::duplex(1024);
+            let (read, write) = tokio::io::split(client_io);
+            let mut client = TorControlClient {
+                reader: BufReader::new(Box::new(read)),
+                writer: Box::new(write),
+            };
+            let server = tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(server_io);
+                let mut lines = BufReader::new(read).lines();
+                let command = lines.next_line().await.unwrap().unwrap();
+                let nonce = hex::decode(command.strip_prefix("AUTHCHALLENGE SAFECOOKIE ").unwrap())
+                    .unwrap();
+                assert_eq!(nonce.len(), 32);
+                let message = [[0xaa; 32].as_slice(), &nonce, &[7; 32]].concat();
+                let key = hmac::Key::new(hmac::HMAC_SHA256, SERVER_HASH_KEY);
+                let hash = if valid {
+                    hmac::sign(&key, &message)
+                } else {
+                    hmac::sign(&key, b"invalid proof")
+                };
+                let reply = format!(
+                    "250 AUTHCHALLENGE SERVERHASH={} SERVERNONCE={}\r\n",
+                    hex::encode(hash),
+                    hex::encode([7; 32])
+                );
+                write.write_all(reply.as_bytes()).await.unwrap();
+                let command = lines.next_line().await.unwrap();
+                if valid {
+                    let key = hmac::Key::new(hmac::HMAC_SHA256, CLIENT_HASH_KEY);
+                    let expected =
+                        format!("AUTHENTICATE {}", hex::encode(hmac::sign(&key, &message)));
+                    assert_eq!(command.as_deref(), Some(expected.as_str()));
+                    write.write_all(b"250 OK\r\n").await.unwrap();
+                } else {
+                    assert!(command.is_none());
+                }
+            });
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("cookie");
+            std::fs::write(&path, [0xaa; 32]).unwrap();
+            assert_eq!(
+                client
+                    .authenticate(&ControlAuth::Cookie(path))
+                    .await
+                    .is_ok(),
+                valid
+            );
+            drop(client);
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
