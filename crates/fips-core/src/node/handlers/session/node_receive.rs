@@ -526,15 +526,9 @@ impl Node {
                 if entry.pending_new_session().is_none() && !activity.has_tx_data_in_epoch() {
                     return None;
                 }
-                let next_hop = activity.last_outbound_next_hop()?;
-                (activity.has_unacknowledged_outbound_from(
-                    &next_hop,
-                    now_ms,
-                    DECRYPT_FAILURE_RECOVERY_QUIET_MS,
-                ) && activity
-                    .authenticated_inbound_or_session_age_ms(now_ms)
-                    .is_some_and(|age| age >= DECRYPT_FAILURE_RECOVERY_QUIET_MS))
-                .then_some(*addr)
+                activity
+                    .stalled_outbound_hop(now_ms, SESSION_RECOVERY_QUIET_MS)
+                    .map(|_| *addr)
             })
             .collect();
         for addr in stalled {
@@ -544,6 +538,12 @@ impl Node {
             if self.initiate_session_rekey(&addr).await {
                 warn!(peer = %self.peer_display_name(&addr),
                     "Unacknowledged session traffic exceeded recovery window; starting recovery rekey");
+                // A live first hop can silently lose the route beyond it. Its
+                // key exchange uses that same route. Race a target-signed
+                // discovery reply while keeping explicitly pinned paths intact.
+                if !self.source_routes.contains_key(&addr) {
+                    self.maybe_initiate_path_recovery_lookup(&addr).await;
+                }
             }
         }
     }

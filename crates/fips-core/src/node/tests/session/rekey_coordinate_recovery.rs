@@ -155,7 +155,7 @@ async fn establish_routed_session(
     local: PeerIdentity,
     remote: PeerIdentity,
     remote_rx: &mut EndpointEventReceiver,
-) {
+) -> EndpointEventReceiver {
     let mut local_endpoint = nodes[0].node.attach_endpoint_data_io(8).unwrap();
     nodes[0]
         .node
@@ -202,4 +202,112 @@ async fn establish_routed_session(
         }
     }
     drain_to_quiescence(nodes).await;
+    local_endpoint.event_rx
+}
+
+#[test]
+fn silent_transit_recovers_established_payload_before_link_dead_timeout() {
+    run_large_stack_async_test("silent-transit-session-recovery", || async {
+        let edges = [(0, 1), (1, 2), (0, 3), (3, 2)];
+        let mut nodes = run_tree_test(4, &edges, false).await;
+        populate_all_coord_caches(&mut nodes);
+        let source = PeerIdentity::from_pubkey_full(nodes[0].node.identity().pubkey_full());
+        let target = PeerIdentity::from_pubkey_full(nodes[2].node.identity().pubkey_full());
+        let mut endpoint = nodes[2].node.attach_endpoint_data_io(16).unwrap();
+        let mut source_rx =
+            establish_routed_session(&mut nodes, source, target, &mut endpoint.event_rx).await;
+
+        let old_hop = nodes[0]
+            .node
+            .dataplane
+            .fsp_owner_next_hop(target.node_addr())
+            .unwrap();
+        let (failed, alternate) = if *nodes[1].node.node_addr() == old_hop {
+            (1, 3)
+        } else {
+            (3, 1)
+        };
+        assert_eq!(*nodes[failed].node.node_addr(), old_hop);
+        let alternate_hop = *nodes[alternate].node.node_addr();
+        for (i, j) in edges.into_iter().flat_map(|(i, j)| [(i, j), (j, i)]) {
+            let config = crate::config::PeerConfig::new(
+                nodes[j].node.npub(),
+                "udp",
+                nodes[j].addr.to_string(),
+            );
+            nodes[i].node.config.peers.push(crate::config::PeerConfig {
+                discovery_fallback_transit: true,
+                ..config
+            });
+        }
+        for n in &mut nodes {
+            n.node.config.node.routing.mode = RoutingMode::ReplyLearned;
+            n.node.configured_peers =
+                crate::node::ConfiguredPeerLookup::from_config(&n.node.config);
+        }
+        nodes[0]
+            .node
+            .learn_reverse_route(*target.node_addr(), old_hop);
+        // Silent UDP loss gives the source no local send error or PathBroken.
+        let transport = nodes[failed].transport_id;
+        nodes[failed]
+            .node
+            .transports
+            .get_mut(&transport)
+            .unwrap()
+            .stop()
+            .await
+            .unwrap();
+
+        let before = nodes[0].node.stats().discovery.req_initiated;
+        let payload = b"interactive stream retry";
+        let started = tokio::time::Instant::now();
+        let delivered = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                send_endpoint_data_via_dataplane(&mut nodes[0].node, target, payload.to_vec())
+                    .await
+                    .unwrap();
+                process_available_packets(&mut nodes).await;
+                nodes[0].node.check_session_rekey().await;
+                run_session_retransmit_work(&mut nodes).await;
+                if let Ok(event) = endpoint.event_rx.try_recv() {
+                    if expect_single_endpoint_data_event(event).payload.as_slice() == payload {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            delivered.is_ok(),
+            "timed out waiting for a payload on the surviving path"
+        );
+        assert_eq!(nodes[0].node.stats().discovery.req_initiated - before, 1);
+        assert_eq!(
+            nodes[0]
+                .node
+                .dataplane
+                .fsp_owner_next_hop(target.node_addr()),
+            Some(alternate_hop)
+        );
+
+        send_endpoint_data_via_dataplane(&mut nodes[2].node, source, b"reply".to_vec())
+            .await
+            .unwrap();
+        let reply = recv_endpoint_event_while_draining(
+            &mut nodes,
+            &mut source_rx,
+            Duration::from_secs(2),
+            "reply over recovered session",
+        )
+        .await;
+        assert_eq!(
+            expect_single_endpoint_data_event(reply).payload.as_slice(),
+            b"reply"
+        );
+        eprintln!("alternate path delivered after {elapsed:?}");
+        cleanup_nodes(&mut nodes).await;
+    });
 }

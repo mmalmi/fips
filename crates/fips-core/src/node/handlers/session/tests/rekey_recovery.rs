@@ -203,12 +203,12 @@
         assert!(!should_start_decrypt_failure_rekey(
             session_can_recover_from_decrypt_failures(&entry, 10_000),
             DECRYPT_FAILURE_RECOVERY_THRESHOLD - 1,
-            Some(DECRYPT_FAILURE_RECOVERY_QUIET_MS)
+            Some(SESSION_RECOVERY_QUIET_MS)
         ));
         assert!(should_start_decrypt_failure_rekey(
             session_can_recover_from_decrypt_failures(&entry, 10_000),
             DECRYPT_FAILURE_RECOVERY_THRESHOLD,
-            Some(DECRYPT_FAILURE_RECOVERY_QUIET_MS)
+            Some(SESSION_RECOVERY_QUIET_MS)
         ));
 
         let rekey = HandshakeState::new_xk_initiator(local.keypair(), peer.pubkey_full());
@@ -216,7 +216,7 @@
         assert!(!should_start_decrypt_failure_rekey(
             session_can_recover_from_decrypt_failures(&entry, 10_000),
             DECRYPT_FAILURE_RECOVERY_THRESHOLD,
-            Some(DECRYPT_FAILURE_RECOVERY_QUIET_MS)
+            Some(SESSION_RECOVERY_QUIET_MS)
         ));
         entry.abandon_rekey();
 
@@ -232,7 +232,7 @@
         assert!(should_start_decrypt_failure_rekey(
             session_can_recover_from_decrypt_failures(&entry, 10_000),
             DECRYPT_FAILURE_RECOVERY_THRESHOLD,
-            Some(DECRYPT_FAILURE_RECOVERY_QUIET_MS)
+            Some(SESSION_RECOVERY_QUIET_MS)
         ), "a stalled completed epoch must not permanently block recovery");
     }
 
@@ -241,12 +241,12 @@
         assert!(!should_start_decrypt_failure_rekey(
             true,
             DECRYPT_FAILURE_RECOVERY_THRESHOLD,
-            Some(DECRYPT_FAILURE_RECOVERY_QUIET_MS - 1),
+            Some(SESSION_RECOVERY_QUIET_MS - 1),
         ));
         assert!(should_start_decrypt_failure_rekey(
             true,
             DECRYPT_FAILURE_RECOVERY_THRESHOLD,
-            Some(DECRYPT_FAILURE_RECOVERY_QUIET_MS),
+            Some(SESSION_RECOVERY_QUIET_MS),
         ));
         assert!(!should_start_decrypt_failure_rekey(
             true,

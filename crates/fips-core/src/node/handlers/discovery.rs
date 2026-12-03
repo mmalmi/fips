@@ -7,7 +7,7 @@
 
 use crate::bloom::BloomFilter;
 use crate::config::RoutingMode;
-use crate::node::{Node, PathMtuUpdate, RecentResponseForward};
+use crate::node::{Node, PathMtuUpdate, RecentResponseForward, SESSION_RECOVERY_QUIET_MS};
 use crate::proto::lookup::{
     LookupPeerCandidate, LookupPeerPlan, plan_forward_peers, plan_initiate_peers,
 };
@@ -469,7 +469,23 @@ impl Node {
                     // receiver report from the previous loaded flow can make
                     // direct delivery evidence look fresh again while this
                     // response is in flight.
+                    let replace_stalled_carrier = path_recovery_lookup
+                        && self
+                            .dataplane
+                            .fsp_owner_activity(&target)
+                            .and_then(|activity| {
+                                activity.stalled_outbound_hop(now_ms, SESSION_RECOVERY_QUIET_MS)
+                            })
+                            .is_some_and(|hop| {
+                                hop != *from
+                                    && self.dataplane.fsp_owner_next_hop(&target) == Some(hop)
+                            });
                     let newly_degraded = self.mark_session_direct_path_degraded(target, now_ms);
+                    if replace_stalled_carrier {
+                        // This signed round trip proves a way around the still-silent
+                        // carrier. A coordinate refresh alone preserves that carrier.
+                        self.refresh_dataplane_fsp_owner_routes_via(&target, Some(*from));
+                    }
                     if newly_degraded || !self.retry_pending.contains_key(&target) {
                         self.schedule_link_dead_reprobe(target, now_ms);
                     }

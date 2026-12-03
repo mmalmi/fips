@@ -152,6 +152,7 @@ type DataplaneNode = DataplaneLiveNode;
 const LOCAL_SEND_FAILURE_FAST_DEAD_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
 #[cfg(test)]
 pub(crate) const ENDPOINT_EVENT_TEST_PAYLOAD_LEN: usize = 512;
+const SESSION_RECOVERY_QUIET_MS: u64 = 5_000;
 const SESSION_DIRECT_DEGRADED_HOLD_MS: u64 = 20_000;
 const SESSION_DIRECT_DEGRADED_MIN_SAMPLE: u64 = 16;
 const SESSION_DIRECT_DEGRADED_LOSS_THRESHOLD: f64 = 0.08;

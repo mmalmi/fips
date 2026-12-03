@@ -234,7 +234,10 @@ impl Node {
                     activity.has_recent_data_return_from(
                         &current_fallback,
                         now_ms,
-                        self.session_direct_path_exclusive_trust_timeout_ms(),
+                        // A longer heartbeat interval must not pin replies to a silent
+                        // branch after its peer has already recovered on this ingress.
+                        self.session_direct_path_exclusive_trust_timeout_ms()
+                            .min(crate::node::SESSION_RECOVERY_QUIET_MS),
                     )
                 })
             && self

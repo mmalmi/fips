@@ -720,6 +720,15 @@ impl DataplaneFspOwnerActivity {
         }
     }
 
+    pub(crate) fn stalled_outbound_hop(self, now_ms: u64, quiet_ms: u64) -> Option<NodeAddr> {
+        let hop = self.last_outbound_next_hop()?;
+        (self.has_unacknowledged_outbound_from(&hop, now_ms, quiet_ms)
+            && self
+                .authenticated_inbound_or_session_age_ms(now_ms)
+                .is_some_and(|age| age >= quiet_ms))
+        .then_some(hop)
+    }
+
     pub(crate) fn has_unacknowledged_outbound_from(
         self,
         next_hop: &NodeAddr,
