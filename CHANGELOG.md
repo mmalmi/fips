@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.126] - 2026-12-03
+
+- Optimize high-peer Bloom filter operations (`u64` word-wide merge/count/equality), zero-clone `OutgoingBloomAggregate` fanout, and unchanged periodic `FilterAnnounce` no-op skips.
+- Bound slow-maintenance tree and Bloom fanouts cooperatively inside `rx_loop` so busy 550+ peer public seeds avoid 10 ms maintenance timeouts without stalling dataplane processing.
+- Reuse heap-pinned Linux `recvmmsg` scratch descriptors with per-slot `iovec` safety verification and prefix-validated raw `sockaddr` parsing, eliminating 32 KiB per-call stack setup overhead.
+- Include upstream control socket, Nostr discovery, Noise counter, Ethernet, and Tor control hardening (`151680324`).
+
 - Backport selected fixes from `jmcorgan/fips` reviewed through `26641a9b6`
   (previous interoperability pin `79ee9c2c9`). Tor control connections use
   SAFECOOKIE and bound a complete reply by time and bytes. Unix control
