@@ -3023,7 +3023,7 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-core"
-version = "0.4.128"
+version = "0.4.129"
 dependencies = [
  "async-wsocket",
  "base64",
@@ -3072,14 +3072,14 @@ dependencies = [
 
 [[package]]
 name = "nvpn-fips-endpoint"
-version = "0.4.128"
+version = "0.4.129"
 dependencies = [
  "nvpn-fips-core",
 ]
 
 [[package]]
 name = "nvpn-fips-identity"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "bech32",
  "hex",

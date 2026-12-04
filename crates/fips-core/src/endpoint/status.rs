@@ -143,7 +143,7 @@ impl From<NodeEndpointPeer> for FipsEndpointPeer {
     fn from(peer: NodeEndpointPeer) -> Self {
         Self {
             npub: peer.npub,
-            identity: peer.identity,
+            identity: peer.identity.canonical(),
             node_addr: peer.node_addr,
             connected: peer.connected,
             transport_addr: peer.transport_addr,

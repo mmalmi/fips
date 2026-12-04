@@ -95,9 +95,9 @@ impl Identity {
         encode_pubkey_hex(&self.pubkey())
     }
 
-    /// Return the public [`PeerIdentity`] for this local node.
+    /// Return the canonical public [`PeerIdentity`] for this local node.
     pub fn peer_identity(&self) -> PeerIdentity {
-        PeerIdentity::from_pubkey_full(self.pubkey_full())
+        PeerIdentity::from_pubkey(self.pubkey())
     }
 
     /// Return the full public key (includes parity).

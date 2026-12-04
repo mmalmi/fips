@@ -281,7 +281,7 @@ impl FipsEndpointBuilder {
                 .ok_or(FipsEndpointError::HostBleAdapterConsumed)?;
             node.set_host_ble_io(io);
         }
-        let identity = PeerIdentity::from_pubkey_full(node.identity().pubkey_full());
+        let identity = node.identity().peer_identity();
         let npub = identity.npub();
         let node_addr = *identity.node_addr();
         let address = *identity.address();

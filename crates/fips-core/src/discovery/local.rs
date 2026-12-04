@@ -159,6 +159,7 @@ impl LocalInstanceAdvertisement {
         startup_epoch: [u8; 8],
         capabilities: Vec<LocalInstanceCapability>,
     ) -> Self {
+        let identity = identity.canonical();
         Self {
             npub: identity.npub(),
             identity,

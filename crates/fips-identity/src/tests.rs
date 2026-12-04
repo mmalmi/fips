@@ -242,30 +242,33 @@ fn test_peer_identity_from_npub() {
 
 #[test]
 fn test_peer_identity_binary_and_hex_roundtrip() {
-    let identity = Identity::generate();
-    let peer = identity.peer_identity();
-    let bytes = identity.pubkey_bytes();
-    let hex = identity.pubkey_hex();
+    for secret in [[1u8; 32], [2u8; 32], [73u8; 32]] {
+        let identity = Identity::from_secret_bytes(&secret).unwrap();
+        let peer = identity.peer_identity();
+        let bytes = identity.pubkey_bytes();
+        let hex = identity.pubkey_hex();
 
-    assert_eq!(hex.len(), 64);
-    assert_eq!(peer.pubkey_bytes(), bytes);
-    assert_eq!(peer.pubkey_hex(), hex);
+        assert_eq!(hex.len(), 64);
+        assert_eq!(peer.pubkey_bytes(), bytes);
+        assert_eq!(peer.pubkey_hex(), hex);
 
-    let from_bytes = PeerIdentity::from_bytes(&bytes).unwrap();
-    let from_slice = PeerIdentity::from_slice(&bytes).unwrap();
-    let from_hex = PeerIdentity::from_hex(&hex).unwrap();
-    let from_str_hex = PeerIdentity::from_pubkey_str(&hex).unwrap();
-    let from_str_npub = PeerIdentity::from_pubkey_str(&identity.npub()).unwrap();
+        let from_bytes = PeerIdentity::from_bytes(&bytes).unwrap();
+        let from_slice = PeerIdentity::from_slice(&bytes).unwrap();
+        let from_hex = PeerIdentity::from_hex(&hex).unwrap();
+        let from_str_hex = PeerIdentity::from_pubkey_str(&hex).unwrap();
+        let from_str_npub = PeerIdentity::from_pubkey_str(&identity.npub()).unwrap();
 
-    assert_eq!(from_bytes, peer.canonical());
-    assert_eq!(from_slice, peer.canonical());
-    assert_eq!(from_hex, peer.canonical());
-    assert_eq!(from_str_hex, peer.canonical());
-    assert_eq!(from_str_npub, peer.canonical());
-    assert!(matches!(
-        PeerIdentity::from_slice(&bytes[..16]),
-        Err(IdentityError::InvalidPubkeyLength(16))
-    ));
+        assert_eq!(from_bytes, peer);
+        assert_eq!(from_slice, peer);
+        assert_eq!(from_hex, peer);
+        assert_eq!(from_str_hex, peer);
+        assert_eq!(from_str_npub, peer);
+        assert_eq!(peer.canonical(), peer);
+        assert!(matches!(
+            PeerIdentity::from_slice(&bytes[..16]),
+            Err(IdentityError::InvalidPubkeyLength(16))
+        ));
+    }
     assert!(PeerIdentity::from_hex("not-hex").is_err());
 }
 
