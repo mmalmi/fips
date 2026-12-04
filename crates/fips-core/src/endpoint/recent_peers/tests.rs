@@ -7,8 +7,11 @@ fn npub() -> String {
 }
 
 fn endpoint_peer(npub: String, transport: &str, addr: &str) -> FipsEndpointPeer {
+    let identity = PeerIdentity::from_pubkey_str(&npub)
+        .unwrap_or_else(|_| Identity::generate().peer_identity());
     NodeEndpointPeer {
         npub,
+        identity,
         node_addr: crate::NodeAddr::from_bytes([7; 16]),
         connected: true,
         transport_addr: Some(addr.to_string()),

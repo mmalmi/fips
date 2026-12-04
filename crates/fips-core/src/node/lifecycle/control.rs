@@ -24,7 +24,7 @@ impl Node {
         };
 
         // Pre-seed identity cache (same as initiate_peer_connections does)
-        if let Ok(identity) = PeerIdentity::from_npub(npub) {
+        if let Ok(identity) = PeerIdentity::from_pubkey_str(npub) {
             self.peer_aliases
                 .insert(*identity.node_addr(), identity.short_npub());
             self.register_identity(*identity.node_addr(), identity.pubkey_full());
@@ -52,8 +52,8 @@ impl Node {
     ///
     /// Notifies the peer, removes it locally, and suppresses auto-reconnect.
     pub(crate) async fn api_disconnect(&mut self, npub: &str) -> Result<serde_json::Value, String> {
-        let peer_identity =
-            PeerIdentity::from_npub(npub).map_err(|e| format!("invalid npub '{npub}': {e}"))?;
+        let peer_identity = PeerIdentity::from_pubkey_str(npub)
+            .map_err(|e| format!("invalid peer key '{npub}': {e}"))?;
         let node_addr = *peer_identity.node_addr();
 
         if !self.peers.contains_key(&node_addr) {

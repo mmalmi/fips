@@ -538,13 +538,14 @@ impl Node {
             return true;
         }
 
-        let configured_npubs = self
+        let configured_addrs = self
             .config
             .peers()
             .iter()
-            .map(|peer| peer.npub.clone())
+            .filter_map(|peer| PeerIdentity::from_pubkey_str(&peer.npub).ok())
+            .map(|identity| *identity.node_addr())
             .collect::<HashSet<_>>();
-        self.open_discovery_enqueue_budget(&configured_npubs) > 0
+        self.open_discovery_enqueue_budget(&configured_addrs) > 0
     }
 
     /// Like `outbound_admission_check`, but for racing a better path to a

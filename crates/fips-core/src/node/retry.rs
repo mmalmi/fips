@@ -102,6 +102,7 @@ impl PendingRouteRetries {
         self.entries.iter()
     }
 
+    #[cfg(test)]
     pub(in crate::node) fn values(&self) -> impl Iterator<Item = &RetryState> {
         self.entries.values()
     }
@@ -684,7 +685,7 @@ impl Node {
             .config
             .auto_connect_peers()
             .filter_map(|pc| {
-                PeerIdentity::from_npub(&pc.npub)
+                PeerIdentity::from_pubkey_str(&pc.npub)
                     .ok()
                     .map(|identity| (pc, identity))
             })

@@ -172,7 +172,8 @@ impl PeerAddress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerConfig {
-    /// The peer's Nostr public key in npub (bech32) or hex format.
+    /// The peer's Nostr public key in npub (bech32) or 64-character hex format.
+    #[serde(alias = "pubkey")]
     pub npub: String,
 
     /// Human-readable alias for the peer (optional).
@@ -220,6 +221,32 @@ impl Default for PeerConfig {
 }
 
 impl PeerConfig {
+    /// Create a peer config from a binary [`crate::PeerIdentity`] using canonical lowercase hex.
+    pub fn for_peer(peer: crate::PeerIdentity) -> Self {
+        Self {
+            npub: peer.pubkey_hex(),
+            alias: None,
+            addresses: Vec::new(),
+            connect_policy: ConnectPolicy::default(),
+            auto_reconnect: default_auto_reconnect(),
+            discovery_fallback_transit: default_discovery_fallback_transit(),
+        }
+    }
+
+    /// Create a peer config from a binary [`crate::PeerIdentity`] with a single address.
+    pub fn for_peer_with_address(
+        peer: crate::PeerIdentity,
+        transport: impl Into<String>,
+        addr: impl Into<String>,
+    ) -> Self {
+        Self::for_peer(peer).with_address(PeerAddress::new(transport, addr))
+    }
+
+    /// Parse this peer config's identity from either 64-character hex or bech32 npub.
+    pub fn peer_identity(&self) -> Result<crate::PeerIdentity, crate::IdentityError> {
+        crate::PeerIdentity::from_pubkey_str(&self.npub)
+    }
+
     /// Create a new peer config with a single address.
     pub fn new(
         npub: impl Into<String>,

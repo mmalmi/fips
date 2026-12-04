@@ -1,5 +1,5 @@
-use crate::NodeAddr;
 use crate::node::{NodeEndpointPeer, NodeEndpointRelayStatus};
+use crate::{NodeAddr, PeerIdentity};
 use std::net::SocketAddr;
 
 /// Registered WebSocket connections and pre-upgrade capacity rejections.
@@ -42,9 +42,11 @@ pub struct FipsEndpointRoutingStatus {
 /// Authenticated FIPS peer state visible to an embedded application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FipsEndpointPeer {
-    /// Peer Nostr public key.
+    /// Peer Nostr public key (bech32 npub, for display/compat).
     pub npub: String,
-    /// Peer FIPS node address, derived from the public key and stable across npub encodings.
+    /// Authenticated peer identity (binary x-only public key and derived addresses).
+    pub identity: PeerIdentity,
+    /// Peer FIPS node address, derived from the public key and stable across encodings.
     pub node_addr: NodeAddr,
     /// Whether an authenticated link-layer peer is currently active.
     pub connected: bool,
@@ -97,6 +99,16 @@ pub struct FipsEndpointPeer {
 }
 
 impl FipsEndpointPeer {
+    /// Peer 32-byte x-only public key.
+    pub fn pubkey_bytes(&self) -> [u8; 32] {
+        self.identity.pubkey_bytes()
+    }
+
+    /// Peer 64-character lowercase hex x-only public key.
+    pub fn pubkey_hex(&self) -> String {
+        self.identity.pubkey_hex()
+    }
+
     /// Return a safe UDP restart candidate from this authenticated snapshot.
     ///
     /// A candidate is exposed only while the peer is connected over UDP and
@@ -131,6 +143,7 @@ impl From<NodeEndpointPeer> for FipsEndpointPeer {
     fn from(peer: NodeEndpointPeer) -> Self {
         Self {
             npub: peer.npub,
+            identity: peer.identity,
             node_addr: peer.node_addr,
             connected: peer.connected,
             transport_addr: peer.transport_addr,

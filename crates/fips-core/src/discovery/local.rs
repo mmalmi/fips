@@ -14,6 +14,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
+use crate::PeerIdentity;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -146,11 +147,36 @@ fn is_zero_priority(priority: &i16) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalInstanceAdvertisement {
     pub npub: String,
+    pub identity: PeerIdentity,
     pub startup_epoch: [u8; 8],
     pub capabilities: Vec<LocalInstanceCapability>,
 }
 
 impl LocalInstanceAdvertisement {
+    /// Construct an advertisement from a binary peer identity.
+    pub fn for_peer(
+        identity: PeerIdentity,
+        startup_epoch: [u8; 8],
+        capabilities: Vec<LocalInstanceCapability>,
+    ) -> Self {
+        Self {
+            npub: identity.npub(),
+            identity,
+            startup_epoch,
+            capabilities,
+        }
+    }
+
+    /// Provider's 32-byte x-only public key.
+    pub fn pubkey_bytes(&self) -> [u8; 32] {
+        self.identity.pubkey_bytes()
+    }
+
+    /// Provider's 64-character lowercase hex x-only public key.
+    pub fn pubkey_hex(&self) -> String {
+        self.identity.pubkey_hex()
+    }
+
     /// Return this provider's preferred advert for one capability name.
     pub fn capability(&self, name: &str) -> Option<&LocalInstanceCapability> {
         self.capabilities
@@ -172,7 +198,7 @@ impl LocalInstanceAdvertisement {
 /// cannot erase the record installed after that process restarted.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct LocalCapabilityDirectory {
-    providers: Arc<RwLock<BTreeMap<String, LocalInstanceAdvertisement>>>,
+    providers: Arc<RwLock<BTreeMap<[u8; 32], LocalInstanceAdvertisement>>>,
     listener_changes: Arc<tokio::sync::Notify>,
 }
 
@@ -193,11 +219,11 @@ impl LocalCapabilityDirectory {
     }
 
     /// Atomically replace the complete authenticated provider snapshot.
-    /// When input repeats an npub, its last record wins.
+    /// When input repeats a peer identity, its last record wins.
     pub(crate) fn replace(&self, providers: impl IntoIterator<Item = LocalInstanceAdvertisement>) {
         let mut replacement = BTreeMap::new();
         for provider in providers {
-            replacement.insert(provider.npub.clone(), provider);
+            replacement.insert(provider.identity.pubkey_bytes(), provider);
         }
         *self.write() = replacement;
         self.notify_listener_change();
@@ -208,12 +234,16 @@ impl LocalCapabilityDirectory {
         &self,
         provider: LocalInstanceAdvertisement,
     ) -> Option<LocalInstanceAdvertisement> {
-        let previous = self.write().insert(provider.npub.clone(), provider);
+        let previous = self
+            .write()
+            .insert(provider.identity.pubkey_bytes(), provider);
         self.notify_listener_change();
         previous
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, LocalInstanceAdvertisement>> {
+    fn read(
+        &self,
+    ) -> std::sync::RwLockReadGuard<'_, BTreeMap<[u8; 32], LocalInstanceAdvertisement>> {
         self.providers
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -221,7 +251,7 @@ impl LocalCapabilityDirectory {
 
     fn write(
         &self,
-    ) -> std::sync::RwLockWriteGuard<'_, BTreeMap<String, LocalInstanceAdvertisement>> {
+    ) -> std::sync::RwLockWriteGuard<'_, BTreeMap<[u8; 32], LocalInstanceAdvertisement>> {
         self.providers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

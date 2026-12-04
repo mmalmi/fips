@@ -69,11 +69,13 @@ impl ConfiguredPeerLookup {
         let mut peer_configs = HashMap::with_capacity(config.peers().len());
         let mut peer_addrs_by_npub = HashMap::with_capacity(config.peers().len());
         for peer in config.peers() {
-            let Ok(identity) = PeerIdentity::from_npub(&peer.npub) else {
+            let Ok(identity) = PeerIdentity::from_pubkey_str(&peer.npub) else {
                 continue;
             };
             let node_addr = *identity.node_addr();
             peer_addrs_by_npub.insert(peer.npub.clone(), node_addr);
+            peer_addrs_by_npub.insert(identity.pubkey_hex(), node_addr);
+            peer_addrs_by_npub.insert(identity.npub(), node_addr);
             peer_configs.insert(node_addr, peer.clone());
         }
         Self {

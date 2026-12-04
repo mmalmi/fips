@@ -210,6 +210,7 @@ pub fn show_peers(node: &Node) -> Value {
 
             let mut peer_json = json!({
                 "node_addr": addr_hex,
+                "pubkey": peer.identity().pubkey_hex(),
                 "npub": peer.npub(),
                 "display_name": node.peer_display_name(&node_addr),
                 "ipv6_addr": format!("{}", peer.address()),

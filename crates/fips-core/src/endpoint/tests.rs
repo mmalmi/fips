@@ -33,8 +33,10 @@ fn endpoint_batch(remote: PeerIdentity, payloads: Vec<Vec<u8>>) -> NodeEndpointD
 
 #[test]
 fn endpoint_peer_conversion_preserves_rekey_state() {
+    let peer_identity = crate::Identity::generate().peer_identity();
     let peer = FipsEndpointPeer::from(NodeEndpointPeer {
-        npub: "npub1peer".to_string(),
+        npub: peer_identity.npub(),
+        identity: peer_identity,
         node_addr: NodeAddr::from_bytes([7; 16]),
         connected: true,
         transport_addr: Some("127.0.0.1:9000".to_string()),
@@ -466,4 +468,38 @@ async fn run_endpoint_host_ble_platform(
         }
     }
     shutdown_commands
+}
+
+#[tokio::test]
+async fn endpoint_binary_and_hex_program_apis_work_without_npub_strings() {
+    let local = crate::Identity::generate();
+    let remote = crate::Identity::generate().peer_identity();
+    let denied = crate::Identity::generate().peer_identity();
+
+    let mut config = Config::new();
+    config.node.identity = IdentityConfig {
+        nsec: Some(crate::encode_nsec(&local.keypair().secret_key())),
+        persistent: false,
+    };
+    config.node.peer_admission = crate::config::PeerAdmissionConfig::with_denied_peers(false, [denied]);
+    let endpoint = FipsEndpoint::builder().config(config).bind().await.unwrap();
+
+    assert_eq!(endpoint.identity().pubkey_bytes(), local.pubkey_bytes());
+    assert_eq!(endpoint.pubkey_bytes(), local.pubkey_bytes());
+    assert_eq!(endpoint.pubkey_hex(), local.pubkey_hex());
+
+    let peer_cfg = crate::config::PeerConfig::for_peer(remote);
+    assert_eq!(peer_cfg.npub, remote.pubkey_hex());
+    assert_eq!(peer_cfg.peer_identity().unwrap(), remote.canonical());
+
+    let outcome = endpoint.update_peers(vec![peer_cfg]).await.unwrap();
+    assert_eq!(outcome.added, 1);
+
+    let peers = endpoint.peers().await.unwrap();
+    if let Some(found) = peers.iter().find(|p| p.identity.pubkey_bytes() == remote.pubkey_bytes()) {
+        assert_eq!(found.pubkey_bytes(), remote.pubkey_bytes());
+        assert_eq!(found.pubkey_hex(), remote.pubkey_hex());
+    }
+
+    endpoint.shutdown().await.unwrap();
 }

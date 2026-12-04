@@ -3,7 +3,7 @@
 use secp256k1::{Parity, PublicKey, XOnlyPublicKey};
 use std::fmt;
 
-use super::encoding::{decode_npub, encode_npub};
+use super::encoding::{decode_npub, decode_pubkey_hex, decode_pubkey_str, encode_npub, encode_pubkey_hex};
 use super::{FipsAddress, IdentityError, NodeAddr, sha256};
 
 /// A known peer's identity (public key only, no signing capability).
@@ -57,15 +57,71 @@ impl PeerIdentity {
         }
     }
 
+    /// Create a PeerIdentity from a 32-byte x-only public key.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Result<Self, IdentityError> {
+        let pubkey = XOnlyPublicKey::from_slice(bytes)?;
+        Ok(Self::from_pubkey(pubkey))
+    }
+
+    /// Create a PeerIdentity from a byte slice (must be 32 bytes).
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, IdentityError> {
+        if bytes.len() != 32 {
+            return Err(IdentityError::InvalidPubkeyLength(bytes.len()));
+        }
+        let pubkey = XOnlyPublicKey::from_slice(bytes)?;
+        Ok(Self::from_pubkey(pubkey))
+    }
+
+    /// Create a PeerIdentity from a 64-character hex x-only public key.
+    pub fn from_hex(hex: &str) -> Result<Self, IdentityError> {
+        let pubkey = decode_pubkey_hex(hex)?;
+        Ok(Self::from_pubkey(pubkey))
+    }
+
+    /// Create a PeerIdentity from either 64-character hex or a bech32 npub string.
+    pub fn from_pubkey_str(s: &str) -> Result<Self, IdentityError> {
+        let pubkey = decode_pubkey_str(s)?;
+        Ok(Self::from_pubkey(pubkey))
+    }
+
     /// Create a PeerIdentity from a bech32-encoded npub string.
     pub fn from_npub(npub: &str) -> Result<Self, IdentityError> {
         let pubkey = decode_npub(npub)?;
         Ok(Self::from_pubkey(pubkey))
     }
 
+    /// Return this peer identity normalized to canonical even-parity form.
+    ///
+    /// Two identities representing the same x-only key with different parity
+    /// yield equal values after normalization, without allocating or parsing
+    /// strings.
+    pub fn canonical(&self) -> Self {
+        let full = self.pubkey_full();
+        if full.serialize()[0] == 3 {
+            Self::from_pubkey_full(full.negate(&super::SECP))
+        } else {
+            Self {
+                pubkey: self.pubkey,
+                pubkey_full: Some(full),
+                node_addr: self.node_addr,
+                address: self.address,
+            }
+        }
+    }
+
     /// Return the x-only public key.
     pub fn pubkey(&self) -> XOnlyPublicKey {
         self.pubkey
+    }
+
+    /// Return the 32-byte x-only public key.
+    pub fn pubkey_bytes(&self) -> [u8; 32] {
+        self.pubkey.serialize()
+    }
+
+    /// Return the public key as a 64-character lowercase hex string.
+    pub fn pubkey_hex(&self) -> String {
+        encode_pubkey_hex(&self.pubkey)
     }
 
     /// Return the full public key for ECDH operations.

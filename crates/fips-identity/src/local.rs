@@ -5,8 +5,8 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 use super::auth::{AuthResponse, auth_challenge_digest};
-use super::encoding::{decode_secret, encode_npub};
-use super::{FipsAddress, IdentityError, NodeAddr, sha256};
+use super::encoding::{decode_secret, encode_npub, encode_pubkey_hex};
+use super::{FipsAddress, IdentityError, NodeAddr, PeerIdentity, sha256};
 
 /// A FIPS node identity consisting of a keypair and derived identifiers.
 ///
@@ -83,6 +83,21 @@ impl Identity {
     /// Return the x-only public key.
     pub fn pubkey(&self) -> XOnlyPublicKey {
         self.keypair.x_only_public_key().0
+    }
+
+    /// Return the 32-byte x-only public key.
+    pub fn pubkey_bytes(&self) -> [u8; 32] {
+        self.pubkey().serialize()
+    }
+
+    /// Return the public key as a 64-character lowercase hex string.
+    pub fn pubkey_hex(&self) -> String {
+        encode_pubkey_hex(&self.pubkey())
+    }
+
+    /// Return the public [`PeerIdentity`] for this local node.
+    pub fn peer_identity(&self) -> PeerIdentity {
+        PeerIdentity::from_pubkey_full(self.pubkey_full())
     }
 
     /// Return the full public key (includes parity).

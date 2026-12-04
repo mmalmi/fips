@@ -138,7 +138,7 @@ impl Node {
             );
             return false;
         }
-        let Ok(peer_identity) = PeerIdentity::from_npub(&peer_config.npub) else {
+        let Ok(peer_identity) = PeerIdentity::from_pubkey_str(&peer_config.npub) else {
             return false;
         };
         if self.find_next_hop(peer_identity.node_addr()).is_none() {
@@ -177,7 +177,7 @@ impl Node {
         self.configured_peers
             .peer_addr_for_npub(&peer_config.npub)
             .is_some()
-            || PeerIdentity::from_npub(&peer_config.npub).is_ok_and(|identity| {
+            || PeerIdentity::from_pubkey_str(&peer_config.npub).is_ok_and(|identity| {
                 self.peers.contains_key(identity.node_addr())
                     && self.dataplane_has_fsp_owner(identity.node_addr())
             })
@@ -510,15 +510,16 @@ impl Node {
                     && transport.accept_connections()
             });
 
-        let configured_npubs = self
+        let configured_addrs = self
             .config
             .peers()
             .iter()
-            .map(|peer| peer.npub.clone())
+            .filter_map(|peer| PeerIdentity::from_pubkey_str(&peer.npub).ok())
+            .map(|identity| *identity.node_addr())
             .collect::<HashSet<_>>();
         let now_ms = Self::now_ms();
         let now_secs = now_ms / 1000;
-        let mut enqueue_budget = self.open_discovery_enqueue_budget(&configured_npubs);
+        let mut enqueue_budget = self.open_discovery_enqueue_budget(&configured_addrs);
         if allow_ambient_outbound && enqueue_budget == 0 {
             debug!(
                 caller = %caller,
@@ -577,7 +578,9 @@ impl Node {
                 continue;
             }
 
-            if configured_npubs.contains(&npub) {
+            if let Ok(identity) = PeerIdentity::from_pubkey_str(&npub)
+                && configured_addrs.contains(identity.node_addr())
+            {
                 // Configured peers don't go through the open-discovery
                 // enqueue path — their `PeerConfig` is already in
                 // `self.config.peers()`, so the regular retry queue is
@@ -597,25 +600,23 @@ impl Node {
                 // connection` → `try_peer_addresses`) then refetches
                 // the advert and dials it — no behavioral change
                 // beyond schedule timing.
-                if let Ok(identity) = PeerIdentity::from_npub(&npub) {
-                    let configured_addr = *identity.node_addr();
-                    if bootstrap.cooldown_until_peer(identity, now_ms).is_some() {
-                        skipped_cooldown = skipped_cooldown.saturating_add(1);
-                        skipped_configured = skipped_configured.saturating_add(1);
-                        continue;
-                    }
-                    if let Some(state) = self.retry_pending.get_mut(&configured_addr)
-                        && state.peer_config.auto_reconnect
-                        && state.retry_after_ms > now_ms
-                    {
-                        state.retry_after_ms = now_ms;
-                        debug!(
-                            caller = %caller,
-                            peer = %self.peer_display_name(&configured_addr),
-                            advert_age_secs = now_secs.saturating_sub(created_at_secs),
-                            "Expediting configured-peer retry after fresh overlay advert"
-                        );
-                    }
+                let configured_addr = *identity.node_addr();
+                if bootstrap.cooldown_until_peer(identity, now_ms).is_some() {
+                    skipped_cooldown = skipped_cooldown.saturating_add(1);
+                    skipped_configured = skipped_configured.saturating_add(1);
+                    continue;
+                }
+                if let Some(state) = self.retry_pending.get_mut(&configured_addr)
+                    && state.peer_config.auto_reconnect
+                    && state.retry_after_ms > now_ms
+                {
+                    state.retry_after_ms = now_ms;
+                    debug!(
+                        caller = %caller,
+                        peer = %self.peer_display_name(&configured_addr),
+                        advert_age_secs = now_secs.saturating_sub(created_at_secs),
+                        "Expediting configured-peer retry after fresh overlay advert"
+                    );
                 }
                 skipped_configured = skipped_configured.saturating_add(1);
                 continue;
@@ -831,17 +832,17 @@ impl Node {
 
     pub(in crate::node) fn open_discovery_enqueue_budget(
         &self,
-        configured_npubs: &HashSet<String>,
+        configured_addrs: &HashSet<NodeAddr>,
     ) -> usize {
         let current_open_discovery_active = self
             .peers
-            .values()
-            .filter(|peer| !configured_npubs.contains(&peer.npub()))
+            .keys()
+            .filter(|node_addr| !configured_addrs.contains(*node_addr))
             .count();
         let current_open_discovery_pending = self
             .retry_pending
-            .values()
-            .filter(|state| !configured_npubs.contains(&state.peer_config.npub))
+            .iter()
+            .filter(|(node_addr, _)| !configured_addrs.contains(*node_addr))
             .count();
 
         let cap_remaining = self

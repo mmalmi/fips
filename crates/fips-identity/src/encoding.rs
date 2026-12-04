@@ -33,6 +33,31 @@ pub fn decode_npub(npub: &str) -> Result<XOnlyPublicKey, IdentityError> {
     Ok(pubkey)
 }
 
+/// Encode an x-only public key as a 64-character lowercase hex string.
+pub fn encode_pubkey_hex(pubkey: &XOnlyPublicKey) -> String {
+    hex::encode(pubkey.serialize())
+}
+
+/// Decode a 64-character hex string to an x-only public key.
+pub fn decode_pubkey_hex(hex_str: &str) -> Result<XOnlyPublicKey, IdentityError> {
+    let bytes = hex::decode(hex_str)?;
+    if bytes.len() != 32 {
+        return Err(IdentityError::InvalidPubkeyLength(bytes.len()));
+    }
+    Ok(XOnlyPublicKey::from_slice(&bytes)?)
+}
+
+/// Decode a public key from either 64-character hex or bech32 `npub1...` format.
+pub fn decode_pubkey_str(s: &str) -> Result<XOnlyPublicKey, IdentityError> {
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        decode_pubkey_hex(s)
+    } else if s.starts_with("npub1") || s.starts_with("NPUB1") {
+        decode_npub(s)
+    } else {
+        decode_pubkey_hex(s)
+    }
+}
+
 /// Encode a secret key as a bech32 nsec string (NIP-19).
 pub fn encode_nsec(secret_key: &SecretKey) -> String {
     let mut secret_bytes = secret_key.secret_bytes();

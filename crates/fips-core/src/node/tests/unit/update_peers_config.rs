@@ -474,7 +474,10 @@ async fn refresh_peer_paths_redials_active_peer_on_same_known_candidate() {
     node.config.peers = vec![peer.clone()];
     refresh_configured_peer_cache_for_test(&mut node);
 
-    let refreshed = node.refresh_peer_paths(vec![peer.npub]).await.unwrap();
+    let refreshed = node
+        .refresh_peer_paths(vec![peer_full.peer_identity()])
+        .await
+        .unwrap();
 
     assert_eq!(refreshed, 1);
     assert_eq!(node.peer_count(), 1, "current peer should stay live");
@@ -561,7 +564,7 @@ async fn refresh_peer_paths_rediscovers_stale_established_fallback_session() {
 
     let baseline = node.stats().discovery.req_initiated;
     let refreshed = node
-        .refresh_peer_paths(vec![remote_config.npub])
+        .refresh_peer_paths(vec![remote.peer_identity()])
         .await
         .unwrap();
 
@@ -629,7 +632,10 @@ async fn refresh_peer_paths_continues_after_an_unreachable_peer() {
     node.config.peers = vec![unreachable.clone(), reachable.clone()];
 
     let refreshed = node
-        .refresh_peer_paths(vec![unreachable.npub, reachable.npub])
+        .refresh_peer_paths(vec![
+            unreachable_full.peer_identity(),
+            reachable_full.peer_identity(),
+        ])
         .await
         .unwrap();
 

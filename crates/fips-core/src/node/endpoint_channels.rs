@@ -324,7 +324,7 @@ pub(crate) enum NodeEndpointControlCommand {
         response_tx: tokio::sync::oneshot::Sender<Result<(), NodeError>>,
     },
     RefreshPeerPaths {
-        npubs: Vec<String>,
+        peers: Vec<PeerIdentity>,
         response_tx: tokio::sync::oneshot::Sender<Result<usize, NodeError>>,
     },
     RebindNetworkTransports {

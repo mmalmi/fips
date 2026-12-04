@@ -1,6 +1,6 @@
 [package]
 name = "nvpn-fips-identity"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 description = "Nostr VPN FIPS identity, npub, node address, and address primitives"
 license = "MIT"

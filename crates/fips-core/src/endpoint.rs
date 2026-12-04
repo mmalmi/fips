@@ -301,7 +301,22 @@ impl FipsEndpoint {
         .map_err(|_| FipsEndpointError::Timeout { operation })?
     }
 
-    /// Local endpoint npub.
+    /// Local endpoint identity (binary x-only public key and derived addresses).
+    pub fn identity(&self) -> PeerIdentity {
+        self.identity
+    }
+
+    /// Local endpoint 32-byte x-only public key.
+    pub fn pubkey_bytes(&self) -> [u8; 32] {
+        self.identity.pubkey_bytes()
+    }
+
+    /// Local endpoint 64-character lowercase hex x-only public key.
+    pub fn pubkey_hex(&self) -> String {
+        self.identity.pubkey_hex()
+    }
+
+    /// Local endpoint npub (bech32, for user-facing display/config).
     pub fn npub(&self) -> &str {
         &self.npub
     }
@@ -803,9 +818,8 @@ impl FipsEndpoint {
         &self,
         peers: Vec<PeerIdentity>,
     ) -> Result<usize, FipsEndpointError> {
-        let npubs = peers.into_iter().map(|peer| peer.npub()).collect();
         self.control("peer path refresh", |response_tx| {
-            NodeEndpointControlCommand::RefreshPeerPaths { npubs, response_tx }
+            NodeEndpointControlCommand::RefreshPeerPaths { peers, response_tx }
         })
         .await?
         .map_err(FipsEndpointError::Node)

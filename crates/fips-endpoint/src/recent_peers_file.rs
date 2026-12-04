@@ -22,6 +22,20 @@ pub struct RecentPeersFileStore {
 }
 
 impl RecentPeersFileStore {
+    /// Bind a file path to one typed local peer identity and application scope.
+    pub fn new_for_peer(
+        path: impl Into<PathBuf>,
+        expected_local: crate::PeerIdentity,
+        expected_scope: impl Into<String>,
+    ) -> Self {
+        let expected = RecentPeers::new_for_peer(expected_local, expected_scope);
+        Self {
+            path: path.into(),
+            expected_local_npub: expected.local_npub,
+            expected_scope: expected.scope,
+        }
+    }
+
     /// Bind a file path to one local identity and application scope.
     pub fn new(
         path: impl Into<PathBuf>,

@@ -107,6 +107,25 @@ pub enum RecentPeersError {
 }
 
 impl RecentPeers {
+    /// Create an empty version-1 cache for one local peer identity and app scope.
+    pub fn new_for_peer(local: PeerIdentity, scope: impl Into<String>) -> Self {
+        Self {
+            version: RECENT_PEERS_VERSION,
+            local_npub: local.npub(),
+            scope: scope.into(),
+            peers: BTreeMap::new(),
+        }
+    }
+
+    /// Strictly decode and validate a cache for the expected peer identity and scope.
+    pub fn from_json_for_peer(
+        json: &str,
+        expected_local: PeerIdentity,
+        expected_scope: &str,
+    ) -> Result<Self, RecentPeersError> {
+        Self::from_json(json, &expected_local.npub(), expected_scope)
+    }
+
     /// Create an empty version-1 cache for one local identity and app scope.
     pub fn new(
         local_npub: impl Into<String>,
@@ -380,14 +399,8 @@ fn validate_peer(npub: &str, peer: &RecentPeer) -> Result<(), RecentPeersError> 
 }
 
 fn peer_config_canonical_npub(value: &str) -> Option<String> {
-    if let Ok(identity) = PeerIdentity::from_npub(value) {
-        return Some(identity.npub());
-    }
-
-    value
-        .parse::<secp256k1::XOnlyPublicKey>()
+    PeerIdentity::from_pubkey_str(value)
         .ok()
-        .map(PeerIdentity::from_pubkey)
         .map(|identity| identity.npub())
 }
 

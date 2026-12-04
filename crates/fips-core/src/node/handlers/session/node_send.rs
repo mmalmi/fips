@@ -199,8 +199,8 @@ impl Node {
                 let result = self.update_peer_admission(policy).await;
                 let _ = response_tx.send(result);
             }
-            NodeEndpointControlCommand::RefreshPeerPaths { npubs, response_tx } => {
-                let result = self.refresh_peer_paths(npubs).await;
+            NodeEndpointControlCommand::RefreshPeerPaths { peers, response_tx } => {
+                let result = self.refresh_peer_paths(peers).await;
                 let _ = response_tx.send(result);
             }
             NodeEndpointControlCommand::RebindNetworkTransports {
@@ -335,6 +335,7 @@ impl Node {
                                 <= self.session_direct_path_exclusive_trust_timeout_ms();
                         NodeEndpointPeer {
                             npub,
+                            identity: *peer.identity(),
                             node_addr: *peer.node_addr(),
                             connected,
                             transport_addr: peer.current_addr().map(|addr| addr.to_string()),
@@ -370,12 +371,18 @@ impl Node {
                     .collect::<Vec<_>>();
 
                 for (node_addr, retry_state) in pending_peers {
-                    let npub = retry_state.peer_config.npub.clone();
+                    let Ok(identity) =
+                        crate::PeerIdentity::from_pubkey_str(&retry_state.peer_config.npub)
+                    else {
+                        continue;
+                    };
+                    let npub = identity.npub();
                     let nostr_state = nostr_failure_state.get(&npub);
                     let nostr_traversal_cooldown_until_ms =
                         nostr_state.and_then(|state| state.cooldown_until_ms);
                     peers.push(NodeEndpointPeer {
                         npub,
+                        identity,
                         node_addr: *node_addr,
                         connected: false,
                         transport_addr: None,

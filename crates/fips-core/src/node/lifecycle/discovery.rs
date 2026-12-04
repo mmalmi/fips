@@ -394,7 +394,7 @@ impl Node {
                     peer_config,
                     reason,
                 } => {
-                    let peer_identity = match PeerIdentity::from_npub(&peer_config.npub) {
+                    let peer_identity = match PeerIdentity::from_pubkey_str(&peer_config.npub) {
                         Ok(identity) => identity,
                         Err(_) => continue,
                     };

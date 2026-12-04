@@ -41,7 +41,8 @@ mod test_allocations;
 // Re-export identity types
 pub use fips_identity::{
     AuthChallenge, AuthResponse, FipsAddress, Identity, IdentityError, NodeAddr, PeerIdentity,
-    decode_npub, decode_nsec, decode_secret, encode_npub, encode_nsec,
+    decode_npub, decode_nsec, decode_pubkey_hex, decode_pubkey_str, decode_secret, encode_npub,
+    encode_nsec, encode_pubkey_hex,
 };
 
 // Re-export config types

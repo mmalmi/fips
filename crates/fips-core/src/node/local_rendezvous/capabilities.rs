@@ -9,11 +9,11 @@ impl LocalRendezvous {
         identity: &Identity,
         epoch: [u8; 8],
     ) -> LocalInstanceAdvertisement {
-        LocalInstanceAdvertisement {
-            npub: identity.npub(),
-            startup_epoch: epoch,
-            capabilities: self.capabilities.clone(),
-        }
+        LocalInstanceAdvertisement::for_peer(
+            identity.peer_identity(),
+            epoch,
+            self.capabilities.clone(),
+        )
     }
 }
 
@@ -71,10 +71,10 @@ impl Node {
         addr: &NodeAddr,
     ) -> (Vec<SocketAddr>, bool) {
         let adverts = self.local_rendezvous.directory.snapshot();
-        let Some(provider) = adverts.iter().find(|provider| {
-            PeerIdentity::from_npub(&provider.npub)
-                .is_ok_and(|identity| identity.node_addr() == addr)
-        }) else {
+        let Some(provider) = adverts
+            .iter()
+            .find(|provider| provider.identity.node_addr() == addr)
+        else {
             return (Vec::new(), false);
         };
         let Some(anchor) = self.local_rendezvous.anchor_peer else {
@@ -254,10 +254,12 @@ impl Node {
             .local_rendezvous
             .providers
             .values()
-            .map(|provider| LocalInstanceAdvertisement {
-                npub: provider.identity.npub(),
-                startup_epoch: provider.startup_epoch,
-                capabilities: provider.capabilities.clone(),
+            .map(|provider| {
+                LocalInstanceAdvertisement::for_peer(
+                    provider.identity,
+                    provider.startup_epoch,
+                    provider.capabilities.clone(),
+                )
             })
             .collect::<Vec<_>>();
         adverts.push(
@@ -411,10 +413,12 @@ impl Node {
                         XOnlyPublicKey::from_slice(&provider.pubkey)
                             .ok()
                             .map(PeerIdentity::from_pubkey)
-                            .map(|identity| LocalInstanceAdvertisement {
-                                npub: identity.npub(),
-                                startup_epoch: provider.process_epoch,
-                                capabilities: provider.capabilities,
+                            .map(|identity| {
+                                LocalInstanceAdvertisement::for_peer(
+                                    identity,
+                                    provider.process_epoch,
+                                    provider.capabilities,
+                                )
                             })
                     })
                     .collect::<Vec<_>>();
