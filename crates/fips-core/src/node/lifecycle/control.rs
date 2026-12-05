@@ -106,6 +106,27 @@ impl Node {
             }
         })?;
         let peer_node_addr = *peer_identity.node_addr();
+        if self.peer_candidate_slots(&peer_node_addr) == 0
+            || self.outbound_handshake_slots() == 0
+            || self.outbound_link_slots() == 0
+        {
+            self.reclaim_inflight_candidate_for_traversal(&peer_node_addr);
+        }
+        if self.peer_candidate_slots(&peer_node_addr) == 0 {
+            return Err(NodeError::HandshakeFailed(
+                "Peer candidate capacity reached".into(),
+            ));
+        }
+        if self.outbound_handshake_slots() == 0 {
+            return Err(NodeError::MaxConnectionsExceeded {
+                max: self.max_connections,
+            });
+        }
+        if self.outbound_link_slots() == 0 {
+            return Err(NodeError::MaxLinksExceeded {
+                max: self.max_links,
+            });
+        }
         if self.peers.contains_key(&peer_node_addr) {
             debug!(
                 peer_npub = %traversal.peer_npub,

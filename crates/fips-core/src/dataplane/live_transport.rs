@@ -53,6 +53,11 @@ impl DataplaneTransportPayloadBatch {
     }
 
     fn clear(&mut self) {
+        PacketBuffer::recycle_iter(
+            self.records
+                .iter_mut()
+                .map(|record| &mut record.output_mut().payload),
+        );
         self.records.clear();
         self.items.clear();
     }
@@ -114,6 +119,13 @@ impl DataplaneTransportPayloadRecord {
         match self {
             Self::Whole(output) => output,
             Self::DirectFspSegments(segments) => &segments.output,
+        }
+    }
+
+    fn output_mut(&mut self) -> &mut PacketOutput {
+        match self {
+            Self::Whole(output) => output,
+            Self::DirectFspSegments(segments) => &mut segments.output,
         }
     }
 
@@ -393,6 +405,7 @@ async fn send_dataplane_transport_groups(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_dataplane_transport_groups_into(
     transports: &HashMap<TransportId, TransportHandle>,
     groups: impl IntoIterator<Item = DataplaneTransportPlanGroup>,

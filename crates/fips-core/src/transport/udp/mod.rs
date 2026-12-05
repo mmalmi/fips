@@ -65,13 +65,6 @@ const LINUX_UDP_RCVBUF_ERRORS_POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// and the current measured bottleneck is pre-`PacketRx` dequeue backlog, so a
 /// wider receive batch reduces syscall/channel-item churn without changing the
 /// priority/bulk lane contract at the packet channel boundary.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android",
-    test
-))]
 pub(crate) const UDP_RECV_BATCH_SIZE: usize = 128;
 
 #[cfg(target_os = "linux")]

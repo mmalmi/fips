@@ -362,21 +362,9 @@ impl Node {
             return false;
         };
 
-        self.unregister_handshake_candidate(link_id);
-        let Some(conn) = self.peers.remove_connection(&link_id) else {
+        if !self.reclaim_inflight_candidate_link(link_id, victim_transport_id, &victim_addr) {
             return false;
-        };
-        if let Some(idx) = conn.our_index()
-            && let Some(transport_id) = conn.transport_id()
-        {
-            self.pending_outbound.remove(&(transport_id, idx.as_u32()));
-            let _ = self.index_allocator.free(idx);
         }
-        self.remove_link(&link_id);
-        if let Some(winner) = self.active_link_for_carrier(victim_transport_id, &victim_addr) {
-            self.restore_link_address(winner);
-        }
-        self.cleanup_bootstrap_transport_if_unused(victim_transport_id);
 
         debug!(
             peer = %self.peer_display_name(peer_node_addr),
@@ -390,6 +378,113 @@ impl Node {
             "Reclaimed lower-priority in-flight candidate slot for configured direct path"
         );
 
+        true
+    }
+
+    pub(in crate::node) fn has_inflight_bootstrap_connection(
+        &self,
+        peer_node_addr: &NodeAddr,
+    ) -> bool {
+        self.peers.connection_values().any(|conn| {
+            conn.is_outbound()
+                && conn
+                    .expected_identity()
+                    .is_some_and(|id| id.node_addr() == peer_node_addr)
+                && conn
+                    .transport_id()
+                    .is_some_and(|tid| self.bootstrap_transports.contains(&tid))
+        })
+    }
+
+    /// Reclaim one unanswered outbound non-bootstrap candidate slot for
+    /// `peer_node_addr` so a freshly punched NAT traversal socket is not
+    /// dropped behind stale probes (without evicting an in-flight traversal).
+    pub(super) fn reclaim_inflight_candidate_for_traversal(
+        &mut self,
+        peer_node_addr: &NodeAddr,
+    ) -> bool {
+        const UNKNOWN_PATH_PRIORITY: u16 = u8::MAX as u16 + 1;
+
+        let victim = self
+            .peers
+            .connection_iter()
+            .filter_map(|(link_id, conn)| {
+                if !conn.is_outbound() {
+                    return None;
+                }
+                let identity = conn.expected_identity()?;
+                if identity.node_addr() != peer_node_addr {
+                    return None;
+                }
+                let transport_id = conn.transport_id()?;
+                if self.bootstrap_transports.contains(&transport_id) {
+                    return None;
+                }
+                let remote_addr = conn.source_addr()?;
+                let priority = self
+                    .configured_path_priority(peer_node_addr, transport_id, remote_addr)
+                    .or_else(|| {
+                        self.active_peer_current_path_priority(
+                            peer_node_addr,
+                            transport_id,
+                            remote_addr,
+                        )
+                    })
+                    .map(u16::from)
+                    .unwrap_or(UNKNOWN_PATH_PRIORITY);
+                Some((
+                    *link_id,
+                    priority,
+                    conn.started_at(),
+                    transport_id,
+                    remote_addr.clone(),
+                ))
+            })
+            .max_by_key(|(_, priority, started_at, _, _)| {
+                (*priority, std::cmp::Reverse(*started_at))
+            });
+
+        let Some((link_id, victim_priority, _, victim_transport_id, victim_addr)) = victim else {
+            return false;
+        };
+
+        if !self.reclaim_inflight_candidate_link(link_id, victim_transport_id, &victim_addr) {
+            return false;
+        }
+
+        debug!(
+            peer = %self.peer_display_name(peer_node_addr),
+            victim_link_id = %link_id,
+            victim_transport_id = %victim_transport_id,
+            victim_addr = %victim_addr,
+            victim_priority,
+            "Reclaimed unanswered in-flight candidate slot for established NAT traversal"
+        );
+
+        true
+    }
+
+    fn reclaim_inflight_candidate_link(
+        &mut self,
+        link_id: LinkId,
+        victim_transport_id: TransportId,
+        victim_addr: &TransportAddr,
+    ) -> bool {
+        self.unregister_handshake_candidate(link_id);
+        let Some(conn) = self.peers.remove_connection(&link_id) else {
+            return false;
+        };
+        if let Some(idx) = conn.our_index()
+            && let Some(transport_id) = conn.transport_id()
+        {
+            self.pending_outbound.remove(&(transport_id, idx.as_u32()));
+            let _ = self.index_allocator.free(idx);
+        }
+        self.remove_link(&link_id);
+        if let Some(winner) = self.active_link_for_carrier(victim_transport_id, victim_addr) {
+            self.restore_link_address(winner);
+        }
+        self.cleanup_bootstrap_transport_if_unused(victim_transport_id);
         true
     }
 

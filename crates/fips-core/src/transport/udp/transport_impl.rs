@@ -154,12 +154,6 @@ async fn udp_receive_loop(
     debug!(transport_id = %transport_id, "UDP receive loop starting");
     let mut recv_error_backoff = UdpReceiveErrorBackoff::default();
 
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android"
-    ))]
     fn cached_transport_addr(
         cache: &mut Vec<(SocketAddr, TransportAddr)>,
         remote_addr: SocketAddr,
@@ -477,43 +471,83 @@ async fn udp_receive_loop(
         target_os = "android"
     )))]
     {
-        let mut buf = vec![0u8; mtu as usize + 100];
+        let recv_batch_size = UDP_RECV_BATCH_SIZE.min(64);
+        let buf_size = mtu as usize + 100;
+        let mut addr_cache: Vec<(SocketAddr, TransportAddr)> = Vec::new();
+        let mut data = packet_tx.recv_buffer(buf_size);
 
         loop {
-            match socket.recv_from(&mut buf).await {
-                Ok((len, remote_addr, kernel_drops, _gro_segment_size)) => {
+            data.clear();
+            if data.capacity() < buf_size {
+                data.reserve(buf_size);
+            }
+            let recv_result = {
+                let _t = crate::perf_profile::Timer::start(crate::perf_profile::Stage::UdpRecv);
+                socket.recv_buf_from(&mut data).await
+            };
+            match recv_result {
+                Ok(first) => {
                     recv_error_backoff.received_packet();
-                    stats.record_recv(len);
-                    stats.set_kernel_drops(kernel_drops as u64);
+                    let timestamp_ms = crate::time::now_ms();
+                    let trace_enqueued_at = crate::perf_profile::stamp();
+                    let mut packets = packet_tx.packet_batch(recv_batch_size);
+                    let mut current = first;
+                    let mut count = 0usize;
+                    loop {
+                        let (len, remote_addr) = current;
+                        stats.record_recv(len);
+                        if is_punch_packet(&data[..len]) {
+                            trace!(
+                                transport_id = %transport_id,
+                                remote_addr = %remote_addr,
+                                bytes = len,
+                                "Dropping stray punch probe/ack on UDP transport"
+                            );
+                        } else {
+                            let owned =
+                                std::mem::replace(&mut data, packet_tx.recv_buffer(buf_size));
+                            let addr = cached_transport_addr(&mut addr_cache, remote_addr);
+                            let packet = ReceivedPacket::with_trace_timestamp(
+                                transport_id,
+                                addr,
+                                packet_tx.packet_buffer(owned),
+                                timestamp_ms,
+                                trace_enqueued_at,
+                            );
+                            trace!(
+                                transport_id = %transport_id,
+                                remote_addr = %remote_addr,
+                                bytes = len,
+                                "UDP packet received"
+                            );
+                            packets.push(packet);
+                            count += 1;
+                        }
 
-                    if is_punch_packet(&buf[..len]) {
-                        trace!(
-                            transport_id = %transport_id,
-                            remote_addr = %remote_addr,
-                            bytes = len,
-                            "Dropping stray punch probe/ack on UDP transport"
-                        );
+                        if count >= recv_batch_size {
+                            break;
+                        }
+                        data.clear();
+                        if data.capacity() < buf_size {
+                            data.reserve(buf_size);
+                        }
+                        match socket.try_recv_buf_from(&mut data) {
+                            Ok(next) => current = next,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(error) => {
+                                stats.record_recv_error();
+                                warn!(
+                                    transport_id = %transport_id,
+                                    error = %error,
+                                    "UDP receive burst error"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if packets.is_empty() {
                         continue;
                     }
-
-                    let data = buf[..len].to_vec();
-                    let addr = TransportAddr::from_socket_addr(remote_addr);
-                    let packet = ReceivedPacket::with_timestamp(
-                        transport_id,
-                        addr,
-                        super::PacketBuffer::new(data),
-                        crate::time::now_ms(),
-                    );
-
-                    trace!(
-                        transport_id = %transport_id,
-                        remote_addr = %remote_addr,
-                        bytes = len,
-                        "UDP packet received"
-                    );
-
-                    let mut packets = packet_tx.packet_batch(1);
-                    packets.push(packet);
                     packet_tx.try_fast_ingress_packet_batch(&mut packets);
                     if packets.is_empty() {
                         continue;

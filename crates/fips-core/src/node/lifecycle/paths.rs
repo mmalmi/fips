@@ -61,14 +61,17 @@ impl Node {
             && self
                 .session_direct_degradation
                 .has_pending_validation(&peer_node_addr);
-        let bootstrap_direct_refresh_needed =
-            allow_same_path_refresh && self.active_peer_uses_bootstrap_transport(&peer_node_addr);
+        let healthy_bootstrap_udp = self.active_peer_has_fresh_bootstrap_udp(&peer_node_addr);
+        let bootstrap_direct_refresh_needed = allow_same_path_refresh
+            && self.active_peer_uses_bootstrap_transport(&peer_node_addr)
+            && !healthy_bootstrap_udp;
         // A rebound socket cannot make a stale public endpoint reachable
         // through endpoint-dependent NAT. Learned hints can all name the old
-        // mapping or expire while a bootstrap path stays active, so they are
-        // probes rather than prerequisites. Negotiate a fresh direct route
-        // over the preserved authenticated session in parallel with concrete
-        // address probes and rekey recovery.
+        // mapping or expire while a non-UDP/stale bootstrap path stays active,
+        // so negotiate a fresh direct route in parallel with concrete address
+        // probes and rekey recovery. Once an adopted NAT-traversed UDP path is
+        // already healthy, fresh, and un-degraded, do not churn another hole
+        // punch while opportunistically probing static configured endpoints.
         let traversal_started = if direct_path_refresh_needed || bootstrap_direct_refresh_needed {
             self.request_nostr_bootstrap(peer_config).await
         } else {
@@ -161,7 +164,12 @@ impl Node {
         }
 
         match self
-            .attempt_peer_address_list(peer_config, peer_identity, true, &alternatives)
+            .attempt_peer_address_list(
+                peer_config,
+                peer_identity,
+                !healthy_bootstrap_udp,
+                &alternatives,
+            )
             .await
         {
             Ok(()) => Ok(true),
@@ -449,6 +457,38 @@ impl Node {
             .get(peer_node_addr)
             .and_then(|peer| peer.transport_id())
             .is_some_and(|transport_id| self.bootstrap_transports.contains(&transport_id))
+    }
+
+    pub(in crate::node) fn active_peer_has_healthy_bootstrap_udp(
+        &self,
+        peer_node_addr: &NodeAddr,
+    ) -> bool {
+        let Some(peer) = self.peers.get(peer_node_addr) else {
+            return false;
+        };
+        if !peer.is_healthy() || !peer.can_send() {
+            return false;
+        }
+        let Some(transport_id) = peer.transport_id() else {
+            return false;
+        };
+        if !self.bootstrap_transports.contains(&transport_id) {
+            return false;
+        }
+        self.transports
+            .get(&transport_id)
+            .is_some_and(|transport| transport.transport_type().name == "udp")
+    }
+
+    pub(in crate::node) fn active_peer_has_fresh_bootstrap_udp(
+        &self,
+        peer_node_addr: &NodeAddr,
+    ) -> bool {
+        self.active_peer_has_healthy_bootstrap_udp(peer_node_addr)
+            && self.active_peer_has_fresh_link_liveness(peer_node_addr)
+            && !self
+                .session_direct_degradation
+                .has_pending_validation(peer_node_addr)
     }
 
     pub(in crate::node) fn active_peer_uses_websocket(&self, peer_node_addr: &NodeAddr) -> bool {

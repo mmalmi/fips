@@ -814,12 +814,17 @@ impl Node {
                     continue;
                 }
 
+                let calm_healthy_direct_udp_upgrade = self.peers.contains_key(&node_addr)
+                    && self.active_peer_has_fresh_bootstrap_udp(&node_addr);
+
                 debug!(
                     peer = %self.peer_display_name(&node_addr),
                     "Attempting direct-path retry while fallback peer remains active"
                 );
 
-                if let Some(bootstrap) = self.nostr_discovery.clone() {
+                if !calm_healthy_direct_udp_upgrade
+                    && let Some(bootstrap) = self.nostr_discovery.clone()
+                {
                     bootstrap
                         .request_advert_stale_check(peer_config.npub.clone())
                         .await;
@@ -840,7 +845,19 @@ impl Node {
 
                 match refresh_result {
                     Ok(true) => {
-                        if has_concrete_direct_candidate {
+                        if !self.peers.contains_key(&node_addr)
+                            && self.has_inflight_bootstrap_connection(&node_addr)
+                        {
+                            let hs_timeout_ms =
+                                self.config.node.rate_limit.handshake_timeout_secs * 1000;
+                            if let Some(state) = self.retry_pending.get_mut(&node_addr) {
+                                state.retry_after_ms = now_ms.saturating_add(hs_timeout_ms);
+                            }
+                            debug!(
+                                peer = %self.peer_display_name(&node_addr),
+                                "Adopted NAT traversal handshake in flight; waiting handshake timeout before re-probing"
+                            );
+                        } else if has_concrete_direct_candidate && !calm_healthy_direct_udp_upgrade {
                             self.schedule_active_direct_refresh_retry(node_addr, now_ms);
                             debug!(
                                 peer = %self.peer_display_name(&node_addr),
@@ -871,20 +888,23 @@ impl Node {
                             error = %e,
                             "Direct-path retry initiation failed while fallback peer remains active"
                         );
-                        if (matches!(e, NodeError::NoTransportForType(_))
-                            || e.is_local_route_unavailable())
+                        if !calm_healthy_direct_udp_upgrade
+                            && (matches!(e, NodeError::NoTransportForType(_))
+                                || e.is_local_route_unavailable())
                             && let Some(bootstrap) = self.nostr_discovery.clone()
                         {
                             bootstrap
                                 .request_advert_stale_check(peer_config.npub.clone())
                                 .await;
                         }
-                        if e.is_local_route_unavailable() {
-                            self.schedule_local_route_retry(node_addr, now_ms);
-                        } else if matches!(e, NodeError::NoTransportForType(_)) {
+                        if calm_healthy_direct_udp_upgrade
+                            || matches!(e, NodeError::NoTransportForType(_))
+                        {
                             self.schedule_active_direct_refresh_no_transport_cooldown(
                                 node_addr, now_ms,
                             );
+                        } else if e.is_local_route_unavailable() {
+                            self.schedule_local_route_retry(node_addr, now_ms);
                         } else {
                             self.schedule_active_direct_refresh_retry(node_addr, now_ms);
                         }

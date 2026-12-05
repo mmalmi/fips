@@ -320,6 +320,7 @@ impl FipsEndpointBuilder {
             delivered_packets: Arc::new(Mutex::new(packet_io.inbound_rx)),
             endpoint_control_tx,
             endpoint_data_batches,
+            outbound_buffer_pool: crate::transport::PacketBufferPool::new(),
             inbound_endpoint_tx: endpoint_data_io.event_tx,
             inbound_endpoint_rx: Arc::new(Mutex::new(EndpointReceiveState::new(
                 endpoint_data_io.event_rx,

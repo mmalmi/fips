@@ -126,15 +126,16 @@ pub(crate) struct EndpointDataPayload {
     service_carrier: Option<crate::endpoint::ServiceCarrierDiagnostics>,
 }
 
-const FSP_ENDPOINT_OUTBOUND_HEADROOM: usize =
+pub(crate) const FSP_ENDPOINT_OUTBOUND_HEADROOM: usize =
     crate::node::wire::ESTABLISHED_HEADER_SIZE
         + std::mem::size_of::<u32>()
         + crate::protocol::SESSION_DATAGRAM_HEADER_SIZE
         + crate::node::session_wire::FSP_HEADER_SIZE
         + crate::node::session_wire::FSP_INNER_HEADER_SIZE;
-const FSP_ENDPOINT_OUTBOUND_TAILROOM: usize = crate::noise::TAG_SIZE * 2;
+pub(crate) const FSP_ENDPOINT_OUTBOUND_TAILROOM: usize = crate::noise::TAG_SIZE * 2;
 
 impl EndpointDataPayload {
+    #[cfg(test)]
     pub(crate) fn from_packet_payload(payload: Vec<u8>) -> Option<Self> {
         (payload.len() <= crate::node::session_wire::fsp_endpoint_data_max_body_len()).then(|| {
             Self {
@@ -146,6 +147,33 @@ impl EndpointDataPayload {
                 ),
                 service_carrier: None,
             }
+        })
+    }
+
+    pub(crate) fn from_packet_payload_pooled(
+        payload: Vec<u8>,
+        pool: &crate::transport::PacketBufferPool,
+    ) -> Option<Self> {
+        (payload.len() <= crate::node::session_wire::fsp_endpoint_data_max_body_len()).then(|| {
+            let mut body = pool.take_with_headroom(
+                FSP_ENDPOINT_OUTBOUND_HEADROOM,
+                payload.len(),
+                FSP_ENDPOINT_OUTBOUND_TAILROOM,
+            );
+            body.extend_from_slice(&payload);
+            Self {
+                msg_type: crate::protocol::SessionMessageType::EndpointData.to_byte(),
+                body,
+                service_carrier: None,
+            }
+        })
+    }
+
+    pub(crate) fn from_packet_buffer(body: crate::transport::PacketBuffer) -> Option<Self> {
+        (body.len() <= crate::node::session_wire::fsp_endpoint_data_max_body_len()).then(|| Self {
+            msg_type: crate::protocol::SessionMessageType::EndpointData.to_byte(),
+            body,
+            service_carrier: None,
         })
     }
 

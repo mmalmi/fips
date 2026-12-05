@@ -302,6 +302,7 @@ struct CryptoOwnerRunQueue {
     bulk: VecDeque<PreparedCryptoOwnerRun>,
     background: VecDeque<PreparedCryptoOwnerRun>,
     priority_packets_with_bulk_waiting: usize,
+    sleeping_waiters: usize,
     closed: bool,
 }
 
@@ -319,67 +320,95 @@ impl CryptoWorkerQueue {
         }
     }
 
+    #[cfg(test)]
     fn push(&self, run: PreparedCryptoOwnerRun) {
-        let lane = run.slot.lane();
-        let mut runs = self.runs.lock().expect("AEAD worker queue poisoned");
-        assert!(!runs.closed, "AEAD worker queue closed");
-        match lane {
-            Lane::Priority => runs.priority.push_back(run),
-            Lane::Bulk => runs.bulk.push_back(run),
-            Lane::Background => runs.background.push_back(run),
+        self.push_batch(&mut vec![run]);
+    }
+
+    fn push_batch(&self, batch: &mut Vec<PreparedCryptoOwnerRun>) {
+        let count = batch.len();
+        if count == 0 {
+            return;
         }
-        drop(runs);
-        self.available.notify_one();
+        let waiters = {
+            let mut runs = self.runs.lock().expect("AEAD worker queue poisoned");
+            assert!(!runs.closed, "AEAD worker queue closed");
+            for run in batch.drain(..) {
+                match run.slot.lane() {
+                    Lane::Priority => runs.priority.push_back(run),
+                    Lane::Bulk => runs.bulk.push_back(run),
+                    Lane::Background => runs.background.push_back(run),
+                }
+            }
+            runs.sleeping_waiters
+        };
+        let wake = count.min(waiters);
+        if wake == 0 {
+            return;
+        }
+        if wake >= waiters && waiters > 1 {
+            self.available.notify_all();
+        } else {
+            for _ in 0..wake {
+                self.available.notify_one();
+            }
+        }
+    }
+
+    fn pop_locked(runs: &mut CryptoOwnerRunQueue) -> Option<PreparedCryptoOwnerRun> {
+        let run = if runs.bulk.is_empty() {
+            runs.priority_packets_with_bulk_waiting = 0;
+            runs.priority.pop_front()
+        } else if runs.priority.is_empty()
+            || runs.priority_packets_with_bulk_waiting >= DATAPLANE_AEAD_WORKER_FAIRNESS_PACKETS
+        {
+            runs.priority_packets_with_bulk_waiting = 0;
+            runs.bulk.pop_front()
+        } else {
+            let run = runs.priority.pop_front();
+            if let Some(run) = &run {
+                runs.priority_packets_with_bulk_waiting = runs
+                    .priority_packets_with_bulk_waiting
+                    .saturating_add(run.slot.len());
+            }
+            run
+        }
+        .or_else(|| runs.background.pop_front())?;
+        // Retirement is ordered per owner. Finish the one earlier free
+        // dependency before higher-class work, even under sustained load.
+        if run.slot.lane() != Lane::Background
+            && let Some(index) = runs.background.iter().position(|earlier| {
+                earlier.slot.owner() == run.slot.owner()
+                    && earlier.slot.generation() == run.slot.generation()
+                    && earlier.slot.first_order().0 < run.slot.first_order().0
+            })
+        {
+            let dependency = runs.background.remove(index);
+            match run.slot.lane() {
+                Lane::Priority => runs.priority.push_front(run),
+                Lane::Bulk => runs.bulk.push_front(run),
+                Lane::Background => unreachable!(),
+            }
+            return dependency;
+        }
+        Some(run)
     }
 
     fn pop(&self) -> Option<PreparedCryptoOwnerRun> {
         let mut runs = self.runs.lock().expect("AEAD worker queue poisoned");
         loop {
-            let run = if runs.bulk.is_empty() {
-                runs.priority_packets_with_bulk_waiting = 0;
-                runs.priority.pop_front()
-            } else if runs.priority.is_empty()
-                || runs.priority_packets_with_bulk_waiting
-                    >= DATAPLANE_AEAD_WORKER_FAIRNESS_PACKETS
-            {
-                runs.priority_packets_with_bulk_waiting = 0;
-                runs.bulk.pop_front()
-            } else {
-                let run = runs.priority.pop_front();
-                if let Some(run) = &run {
-                    runs.priority_packets_with_bulk_waiting = runs
-                        .priority_packets_with_bulk_waiting
-                        .saturating_add(run.slot.len());
-                }
-                run
-            }.or_else(|| runs.background.pop_front());
-            if let Some(run) = run {
-                // Retirement is ordered per owner. Finish the one earlier free
-                // dependency before higher-class work, even under sustained load.
-                if run.slot.lane() != Lane::Background
-                    && let Some(index) = runs.background.iter().position(|earlier| {
-                        earlier.slot.owner() == run.slot.owner()
-                            && earlier.slot.generation() == run.slot.generation()
-                            && earlier.slot.first_order().0 < run.slot.first_order().0
-                    })
-                {
-                    let dependency = runs.background.remove(index);
-                    match run.slot.lane() {
-                        Lane::Priority => runs.priority.push_front(run),
-                        Lane::Bulk => runs.bulk.push_front(run),
-                        Lane::Background => unreachable!(),
-                    }
-                    return dependency;
-                }
+            if let Some(run) = Self::pop_locked(&mut runs) {
                 return Some(run);
             }
             if runs.closed {
                 return None;
             }
+            runs.sleeping_waiters = runs.sleeping_waiters.saturating_add(1);
             runs = self
                 .available
                 .wait(runs)
                 .expect("AEAD worker queue poisoned");
+            runs.sleeping_waiters = runs.sleeping_waiters.saturating_sub(1);
         }
     }
 
@@ -494,6 +523,7 @@ pub(crate) struct DataplaneAeadWorkerPool {
     counters: DataplaneAeadWorkerCounters,
     max_in_flight: usize,
     inline_packet_remaining: usize,
+    pending_offload: Vec<PreparedCryptoOwnerRun>,
     #[cfg(test)]
     held_submissions: Option<Vec<PreparedCryptoOwnerRun>>,
 }
@@ -521,6 +551,7 @@ impl DataplaneAeadWorkerPool {
             counters: DataplaneAeadWorkerCounters::new(),
             max_in_flight: max_in_flight.max(1),
             inline_packet_remaining: 0,
+            pending_offload: Vec::new(),
             #[cfg(test)]
             held_submissions: None,
         }
@@ -601,18 +632,22 @@ impl DataplaneAeadWorkerPool {
         }
     }
 
-    fn submit_owner_run(&mut self, run: PreparedCryptoOwnerRun) {
-        #[cfg(test)]
-        if let Some(held) = &mut self.held_submissions {
-            held.push(run);
+    fn flush_offload_runs(&mut self) {
+        if self.pending_offload.is_empty() {
             return;
         }
-        let run_len = run.slot.len();
+        #[cfg(test)]
+        if let Some(held) = &mut self.held_submissions {
+            held.append(&mut self.pending_offload);
+            return;
+        }
+        for run in &self.pending_offload {
+            crate::perf_profile::record_dataplane_aead_prepared_job(run.slot.len());
+        }
         self.native_executor
             .get_or_insert_with(acquire_native_executor)
             .worker_queue
-            .push(run);
-        crate::perf_profile::record_dataplane_aead_prepared_job(run_len);
+            .push_batch(&mut self.pending_offload);
     }
 
     #[cfg(test)]
@@ -622,9 +657,9 @@ impl DataplaneAeadWorkerPool {
 
     #[cfg(test)]
     fn release_submissions(&mut self) {
-        for run in self.held_submissions.take().expect("submissions held") {
-            self.submit_owner_run(run);
-        }
+        let held = self.held_submissions.take().expect("submissions held");
+        self.pending_offload.extend(held);
+        self.flush_offload_runs();
     }
 
     fn submit_prepared_chunk(
@@ -638,6 +673,7 @@ impl DataplaneAeadWorkerPool {
         // while any offloaded run immediately stops further inline execution.
         let mut pool_idle = self.counters.in_flight.load(Relaxed) == 0;
         let mut completed_inline = false;
+        self.pending_offload.clear();
         for prepared in prepared.drain(..) {
             let (mut run, cipher) = prepared.into_parts();
             let inline = pool_idle && self.inline_packet_remaining != 0 && run.is_small_packet();
@@ -658,9 +694,10 @@ impl DataplaneAeadWorkerPool {
                 crate::perf_profile::record_dataplane_aead_prepared_job(1);
             } else {
                 pool_idle = false;
-                self.submit_owner_run(run);
+                self.pending_offload.push(run);
             }
         }
+        self.flush_offload_runs();
         completed_inline
     }
 }

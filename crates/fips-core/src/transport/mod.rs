@@ -31,6 +31,7 @@ mod tests;
 
 pub use handle::TransportHandle;
 pub(crate) use packet_channel::PacketFastIngressSink;
+pub(crate) use packet_channel::PacketBufferPool;
 pub use packet_channel::{PacketBuffer, PacketRx, PacketTx, ReceivedPacket, packet_channel};
 pub(crate) use resolve::resolve_socket_addr;
 

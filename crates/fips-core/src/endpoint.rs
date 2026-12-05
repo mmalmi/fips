@@ -221,11 +221,27 @@ fn apply_default_scoped_discovery(config: &mut Config, scope: &str) {
 
 fn endpoint_data_payloads_from_vecs(
     payloads: Vec<Vec<u8>>,
+    pool: &crate::transport::PacketBufferPool,
 ) -> Result<Vec<EndpointDataPayload>, FipsEndpointError> {
     let mut converted = Vec::with_capacity(payloads.len());
     for payload in payloads {
         let len = payload.len();
-        let Some(payload) = EndpointDataPayload::from_packet_payload(payload) else {
+        let Some(payload) = EndpointDataPayload::from_packet_payload_pooled(payload, pool) else {
+            let max = crate::node::session_wire::fsp_endpoint_data_max_body_len();
+            return Err(FipsEndpointError::EndpointDataTooLarge { len, max });
+        };
+        converted.push(payload);
+    }
+    Ok(converted)
+}
+
+fn endpoint_data_payloads_from_buffers(
+    payloads: Vec<FipsEndpointData>,
+) -> Result<Vec<EndpointDataPayload>, FipsEndpointError> {
+    let mut converted = Vec::with_capacity(payloads.len());
+    for payload in payloads {
+        let len = payload.len();
+        let Some(payload) = EndpointDataPayload::from_packet_buffer(payload) else {
             let max = crate::node::session_wire::fsp_endpoint_data_max_body_len();
             return Err(FipsEndpointError::EndpointDataTooLarge { len, max });
         };
@@ -249,6 +265,7 @@ pub struct FipsEndpoint {
     delivered_packets: Arc<Mutex<mpsc::Receiver<NodeDeliveredPacket>>>,
     endpoint_control_tx: mpsc::Sender<NodeEndpointControlCommand>,
     endpoint_data_batches: EndpointDataBatchTx,
+    outbound_buffer_pool: crate::transport::PacketBufferPool,
     /// In-process loopback sender for local peer sends. It injects an event into
     /// the same queue without going through the wire/encrypt path. The node's
     /// rx_loop also sends into this channel directly (it holds a clone of this
@@ -597,7 +614,37 @@ impl FipsEndpoint {
         remote: PeerIdentity,
         payloads: Vec<Vec<u8>>,
     ) -> Result<(), FipsEndpointError> {
-        let payloads = endpoint_data_payloads_from_vecs(payloads)?;
+        let payloads = endpoint_data_payloads_from_vecs(payloads, &self.outbound_buffer_pool)?;
+        if *remote.node_addr() == self.node_addr {
+            for payload in payloads {
+                self.send_loopback(payload)?;
+            }
+            return Ok(());
+        }
+
+        self.send_endpoint_data_batch(remote, payloads)
+    }
+
+    /// Allocate a pooled outbound payload buffer with FIPS dataplane headroom
+    /// and AEAD tailroom already reserved, so callers can write or read packets
+    /// directly into the buffer and send via [`Self::blocking_send_data_batch_to_peer`]
+    /// without extra copies or heap allocations.
+    pub fn alloc_send_buffer(&self, payload_capacity: usize) -> FipsEndpointData {
+        self.outbound_buffer_pool.take_with_headroom(
+            crate::node::FSP_ENDPOINT_OUTBOUND_HEADROOM,
+            payload_capacity,
+            crate::node::FSP_ENDPOINT_OUTBOUND_TAILROOM,
+        )
+    }
+
+    /// Synchronous blocking batch send of pre-owned [`FipsEndpointData`] buffers
+    /// (typically allocated with [`Self::alloc_send_buffer`]) to one resolved peer.
+    pub fn blocking_send_data_batch_to_peer(
+        &self,
+        remote: PeerIdentity,
+        payloads: Vec<FipsEndpointData>,
+    ) -> Result<(), FipsEndpointError> {
+        let payloads = endpoint_data_payloads_from_buffers(payloads)?;
         if *remote.node_addr() == self.node_addr {
             for payload in payloads {
                 self.send_loopback(payload)?;

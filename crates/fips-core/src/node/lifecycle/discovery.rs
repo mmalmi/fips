@@ -367,10 +367,12 @@ impl Node {
                         .active_peer_uses_websocket(peer_identity.node_addr())
                         && (self.active_peer_has_fresh_endpoint_data_liveness(
                             peer_identity.node_addr(),
-                        ) || (!self
-                            .active_peer_uses_bootstrap_transport(peer_identity.node_addr())
-                            && self
-                                .active_peer_has_fresh_link_liveness(peer_identity.node_addr())));
+                        ) || self
+                            .active_peer_has_fresh_bootstrap_udp(peer_identity.node_addr())
+                            || (!self
+                                .active_peer_uses_bootstrap_transport(peer_identity.node_addr())
+                                && self
+                                    .active_peer_has_fresh_link_liveness(peer_identity.node_addr())));
                     if active_refresh && fresh_active_path {
                         debug!(
                             peer_npub = %peer_npub,
