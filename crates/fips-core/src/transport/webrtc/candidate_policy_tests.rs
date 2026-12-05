@@ -841,3 +841,110 @@ async fn failure_diagnostic_captures_local_description_candidate_progress() {
     close_peer_connection_bounded(peer).await;
     assert!(resources.wait_for_quiescence(Duration::from_secs(3)).await);
 }
+
+#[test]
+fn system_candidate_policy_caches_api_until_invalidated_or_expired() {
+    let policy = CandidateAddressPolicy::system().with_cache_ttl(Duration::from_millis(40));
+    let cloned = policy.clone();
+
+    let first = policy.build_api().expect("first cached WebRTC API");
+    let second = cloned.build_api().expect("cached WebRTC API via clone");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "cloned policy should reuse cached system API within TTL"
+    );
+
+    policy.invalidate_cached_api();
+    let after_invalidate = policy
+        .build_api()
+        .expect("rebuilt WebRTC API after invalidate");
+    assert!(
+        !Arc::ptr_eq(&first, &after_invalidate),
+        "explicit invalidation must rebuild the cached system API"
+    );
+
+    std::thread::sleep(Duration::from_millis(55));
+    let after_ttl = policy
+        .build_api()
+        .expect("rebuilt WebRTC API after TTL expiry");
+    assert!(
+        !Arc::ptr_eq(&after_invalidate, &after_ttl),
+        "expired system API cache must refresh host candidate interfaces"
+    );
+}
+
+#[tokio::test]
+async fn webrtc_runtime_reuses_dtls_certificate_per_transport() {
+    let first_id = crate::Identity::generate();
+    let second_id = crate::Identity::generate();
+    let (tx1, _rx1) = crate::packet_channel(1);
+    let (tx2, _rx2) = crate::packet_channel(1);
+
+    let mut transport_a = WebRtcTransport::new(
+        TransportId::new(701),
+        None,
+        WebRtcConfig::default(),
+        tx1,
+        &first_id,
+        &NostrDiscoveryConfig::default(),
+    )
+    .expect("first WebRTC transport");
+    transport_a
+        .use_canonical_loopback_candidate_profile()
+        .expect("loopback profile");
+
+    let mut transport_b = WebRtcTransport::new(
+        TransportId::new(702),
+        None,
+        WebRtcConfig::default(),
+        tx2,
+        &second_id,
+        &NostrDiscoveryConfig::default(),
+    )
+    .expect("second WebRTC transport");
+    transport_b
+        .use_canonical_loopback_candidate_profile()
+        .expect("loopback profile");
+
+    let pc_a1 = transport_a
+        .runtime()
+        .new_peer_connection()
+        .await
+        .expect("first peer connection on transport A");
+    let pc_a2 = transport_a
+        .runtime()
+        .new_peer_connection()
+        .await
+        .expect("second peer connection on transport A");
+    let pc_b1 = transport_b
+        .runtime()
+        .new_peer_connection()
+        .await
+        .expect("first peer connection on transport B");
+
+    let fingerprint_of = |sdp: &str| {
+        sdp.lines()
+            .find(|line| line.starts_with("a=fingerprint:"))
+            .map(str::to_owned)
+            .expect("SDP fingerprint line")
+    };
+    pc_a1.create_data_channel("dc", None).await.expect("dc A1");
+    pc_a2.create_data_channel("dc", None).await.expect("dc A2");
+    pc_b1.create_data_channel("dc", None).await.expect("dc B1");
+    let fp_a1 = fingerprint_of(&pc_a1.create_offer(None).await.expect("offer A1").sdp);
+    let fp_a2 = fingerprint_of(&pc_a2.create_offer(None).await.expect("offer A2").sdp);
+    let fp_b1 = fingerprint_of(&pc_b1.create_offer(None).await.expect("offer B1").sdp);
+
+    assert_eq!(
+        fp_a1, fp_a2,
+        "peer connections on the same transport should reuse its cached DTLS certificate"
+    );
+    assert_ne!(
+        fp_a1, fp_b1,
+        "separate transports must never share DTLS certificates"
+    );
+
+    pc_a1.close().await.expect("close A1");
+    pc_a2.close().await.expect("close A2");
+    pc_b1.close().await.expect("close B1");
+}

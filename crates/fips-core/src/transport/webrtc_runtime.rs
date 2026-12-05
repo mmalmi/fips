@@ -3,6 +3,7 @@ struct WebRtcRuntime {
     transport_id: TransportId,
     config: WebRtcConfig,
     candidate_policy: CandidateAddressPolicy,
+    dtls_certificate: DtlsCertificateCache,
     mdns_resolver: SharedMdnsResolver,
     packet_tx: PacketTx,
     pool: ConnectionPool,

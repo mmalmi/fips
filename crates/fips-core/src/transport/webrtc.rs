@@ -18,6 +18,7 @@ use ::webrtc::data_channel::data_channel_init::RTCDataChannelInit;
 use ::webrtc::data_channel::data_channel_message::DataChannelMessage;
 use ::webrtc::ice_transport::ice_server::RTCIceServer;
 use ::webrtc::peer_connection::RTCPeerConnection;
+use ::webrtc::peer_connection::certificate::RTCCertificate;
 use ::webrtc::peer_connection::configuration::RTCConfiguration;
 use ::webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use ::webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
@@ -28,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, trace, warn};
@@ -37,6 +38,8 @@ const SIGNAL_TTL_MS: u64 = 60_000;
 const WEBRTC_READY_FRAME: &[u8] = &[0xff, 0x46, 0x57, 0x52, 0x31]; // FWR1
 const WEBRTC_READY_FALLBACK_MS: u64 = 250;
 const WEBRTC_IO_TIMEOUT: Duration = Duration::from_secs(1);
+const WEBRTC_DTLS_CERT_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const WEBRTC_DTLS_CERT_VALIDITY: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_WEBRTC_SIGNAL_TASKS: usize = 32;
 const MAX_WEBRTC_SEEN_SESSIONS: usize = 1024;
 const MAX_WEBRTC_SDP_LENGTH: usize = 48 * 1024;
@@ -182,6 +185,13 @@ impl WebRtcSessionOwners {
     }
 }
 
+struct CachedDtlsCertificate {
+    certificate: RTCCertificate,
+    created_at: Instant,
+}
+
+type DtlsCertificateCache = Arc<StdMutex<Option<CachedDtlsCertificate>>>;
+
 /// WebRTC transport for FIPS.
 pub struct WebRtcTransport {
     transport_id: TransportId,
@@ -191,6 +201,7 @@ pub struct WebRtcTransport {
     #[cfg(test)]
     api: Arc<::webrtc::api::API>,
     candidate_policy: CandidateAddressPolicy,
+    dtls_certificate: DtlsCertificateCache,
     mdns_resolver: SharedMdnsResolver,
     packet_tx: PacketTx,
     pool: ConnectionPool,
@@ -275,6 +286,7 @@ impl WebRtcTransport {
             #[cfg(test)]
             api,
             candidate_policy,
+            dtls_certificate: Arc::new(StdMutex::new(None)),
             mdns_resolver,
             packet_tx,
             pool: Arc::new(Mutex::new(HashMap::new())),
@@ -301,11 +313,18 @@ impl WebRtcTransport {
         self.name.as_deref()
     }
 
+    /// Drop any cached system candidate-address API generation after a host
+    /// network change so subsequent dials enumerate updated interfaces immediately.
+    pub(crate) fn invalidate_candidate_api_cache(&self) {
+        self.candidate_policy.invalidate_cached_api();
+    }
+
     fn runtime(&self) -> WebRtcRuntime {
         WebRtcRuntime {
             transport_id: self.transport_id,
             config: self.config.clone(),
             candidate_policy: self.candidate_policy.clone(),
+            dtls_certificate: Arc::clone(&self.dtls_certificate),
             mdns_resolver: self.mdns_resolver.clone(),
             packet_tx: self.packet_tx.clone(),
             pool: Arc::clone(&self.pool),
@@ -467,23 +486,44 @@ impl WebRtcTransport {
         addr: &TransportAddr,
         data: &[u8],
     ) -> Result<usize, TransportError> {
-        let addr = canonical_webrtc_addr(addr)?;
-        if data.len() > self.config.mtu() as usize {
-            return Err(TransportError::MtuExceeded {
-                packet_size: data.len(),
-                mtu: self.config.mtu(),
-            });
-        }
-        let data_channel = {
+        let fast_hit = if is_canonical_webrtc_hex(addr) {
             let pool = self.pool.lock().await;
-            pool.get(&addr).map(|conn| Arc::clone(&conn.data_channel))
-        }
-        .ok_or_else(|| TransportError::SendFailed(format!("no WebRTC connection to {addr}")))?;
+            pool.get(addr).map(|conn| Arc::clone(&conn.data_channel))
+        } else {
+            None
+        };
+        let (canonical_owned, data_channel) = if let Some(data_channel) = fast_hit {
+            if data.len() > self.config.mtu() as usize {
+                return Err(TransportError::MtuExceeded {
+                    packet_size: data.len(),
+                    mtu: self.config.mtu(),
+                });
+            }
+            (None, data_channel)
+        } else {
+            let canonical = canonical_webrtc_addr(addr)?;
+            if data.len() > self.config.mtu() as usize {
+                return Err(TransportError::MtuExceeded {
+                    packet_size: data.len(),
+                    mtu: self.config.mtu(),
+                });
+            }
+            let data_channel = {
+                let pool = self.pool.lock().await;
+                pool.get(&canonical)
+                    .map(|conn| Arc::clone(&conn.data_channel))
+            }
+            .ok_or_else(|| {
+                TransportError::SendFailed(format!("no WebRTC connection to {canonical}"))
+            })?;
+            (Some(canonical), data_channel)
+        };
+        let target_addr = canonical_owned.as_ref().unwrap_or(addr);
 
         bounded_webrtc_send(
             WEBRTC_IO_TIMEOUT,
             data_channel.send(&Bytes::copy_from_slice(data)),
-            || self.close_connection_async(&addr),
+            || self.close_connection_async(target_addr),
         )
         .await
     }

@@ -7,6 +7,7 @@ use std::sync::atomic::{
 const DATAPLANE_AEAD_WORKER_FAIRNESS_PACKETS: usize = 8;
 const DATAPLANE_AEAD_JOB_PACKETS: usize =
     crate::node::FIPS_ENDPOINT_DIRECT_PACKET_RUN_MAX_PACKETS;
+const DATAPLANE_AEAD_IDLE_WORKER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) struct PreparedCryptoRun {
     run: CryptoOwnerRun,
@@ -303,7 +304,15 @@ struct CryptoOwnerRunQueue {
     background: VecDeque<PreparedCryptoOwnerRun>,
     priority_packets_with_bulk_waiting: usize,
     sleeping_waiters: usize,
+    active_workers: usize,
+    max_workers: usize,
     closed: bool,
+}
+
+impl CryptoOwnerRunQueue {
+    fn queued_len(&self) -> usize {
+        self.priority.len() + self.bulk.len() + self.background.len()
+    }
 }
 
 #[derive(Debug)]
@@ -313,24 +322,53 @@ struct CryptoWorkerQueue {
 }
 
 impl CryptoWorkerQueue {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::new_with_max_workers(1)
+    }
+
+    fn new_with_max_workers(max_workers: usize) -> Self {
         Self {
-            runs: Mutex::new(CryptoOwnerRunQueue::default()),
+            runs: Mutex::new(CryptoOwnerRunQueue {
+                max_workers: max_workers.max(1),
+                ..CryptoOwnerRunQueue::default()
+            }),
             available: Condvar::new(),
         }
     }
 
-    #[cfg(test)]
-    fn push(&self, run: PreparedCryptoOwnerRun) {
-        self.push_batch(&mut vec![run]);
+    fn reserve_initial_worker(&self) {
+        let mut runs = self.runs.lock().expect("AEAD worker queue poisoned");
+        runs.active_workers = runs.active_workers.saturating_add(1);
     }
 
-    fn push_batch(&self, batch: &mut Vec<PreparedCryptoOwnerRun>) {
-        let count = batch.len();
+    fn release_unspawned_workers(&self, count: usize) {
         if count == 0 {
             return;
         }
-        let waiters = {
+        let mut runs = self.runs.lock().expect("AEAD worker queue poisoned");
+        runs.active_workers = runs.active_workers.saturating_sub(count);
+    }
+
+    #[cfg(test)]
+    fn active_workers(&self) -> usize {
+        self.runs
+            .lock()
+            .expect("AEAD worker queue poisoned")
+            .active_workers
+    }
+
+    #[cfg(test)]
+    fn push(&self, run: PreparedCryptoOwnerRun) {
+        let _ = self.push_batch(&mut vec![run]);
+    }
+
+    fn push_batch(&self, batch: &mut Vec<PreparedCryptoOwnerRun>) -> usize {
+        let count = batch.len();
+        if count == 0 {
+            return 0;
+        }
+        let (waiters, spawn_count) = {
             let mut runs = self.runs.lock().expect("AEAD worker queue poisoned");
             assert!(!runs.closed, "AEAD worker queue closed");
             for run in batch.drain(..) {
@@ -340,19 +378,27 @@ impl CryptoWorkerQueue {
                     Lane::Background => runs.background.push_back(run),
                 }
             }
-            runs.sleeping_waiters
+            let waiters = runs.sleeping_waiters;
+            let deficit = runs.queued_len().saturating_sub(waiters);
+            let spawn_count = if runs.active_workers == 0 {
+                deficit.max(1).min(runs.max_workers)
+            } else {
+                deficit.min(runs.max_workers.saturating_sub(runs.active_workers))
+            };
+            runs.active_workers = runs.active_workers.saturating_add(spawn_count);
+            (waiters, spawn_count)
         };
         let wake = count.min(waiters);
-        if wake == 0 {
-            return;
-        }
-        if wake >= waiters && waiters > 1 {
-            self.available.notify_all();
-        } else {
-            for _ in 0..wake {
-                self.available.notify_one();
+        if wake > 0 {
+            if wake >= waiters && waiters > 1 {
+                self.available.notify_all();
+            } else {
+                for _ in 0..wake {
+                    self.available.notify_one();
+                }
             }
         }
+        spawn_count
     }
 
     fn pop_locked(runs: &mut CryptoOwnerRunQueue) -> Option<PreparedCryptoOwnerRun> {
@@ -394,21 +440,47 @@ impl CryptoWorkerQueue {
         Some(run)
     }
 
+    #[cfg(test)]
     fn pop(&self) -> Option<PreparedCryptoOwnerRun> {
+        self.pop_with_timeout(None)
+    }
+
+    fn pop_with_timeout(
+        &self,
+        idle_timeout: Option<std::time::Duration>,
+    ) -> Option<PreparedCryptoOwnerRun> {
         let mut runs = self.runs.lock().expect("AEAD worker queue poisoned");
         loop {
             if let Some(run) = Self::pop_locked(&mut runs) {
                 return Some(run);
             }
             if runs.closed {
+                runs.active_workers = runs.active_workers.saturating_sub(1);
                 return None;
             }
             runs.sleeping_waiters = runs.sleeping_waiters.saturating_add(1);
-            runs = self
-                .available
-                .wait(runs)
-                .expect("AEAD worker queue poisoned");
+            let timed_out = match idle_timeout {
+                Some(timeout) => {
+                    let (guard, wait_result) = self
+                        .available
+                        .wait_timeout(runs, timeout)
+                        .expect("AEAD worker queue poisoned");
+                    runs = guard;
+                    wait_result.timed_out()
+                }
+                None => {
+                    runs = self
+                        .available
+                        .wait(runs)
+                        .expect("AEAD worker queue poisoned");
+                    false
+                }
+            };
             runs.sleeping_waiters = runs.sleeping_waiters.saturating_sub(1);
+            if timed_out && runs.queued_len() == 0 && !runs.closed && runs.active_workers > 1 {
+                runs.active_workers -= 1;
+                return None;
+            }
         }
     }
 
@@ -420,47 +492,156 @@ impl CryptoWorkerQueue {
     }
 }
 
+#[derive(Debug, Default)]
+struct NativeWorkerHandles {
+    next_id: u64,
+    handles: Vec<(u64, std::thread::JoinHandle<()>)>,
+}
+
 #[derive(Debug)]
 struct NativeExecutor {
     worker_queue: Arc<CryptoWorkerQueue>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+    workers: Mutex<NativeWorkerHandles>,
+    finished_ids: Arc<Mutex<Vec<u64>>>,
+    idle_timeout: std::time::Duration,
 }
 
 impl NativeExecutor {
     fn try_new() -> std::io::Result<Self> {
-        let worker_queue = Arc::new(CryptoWorkerQueue::new());
-        let worker_count = dataplane_aead_worker_count();
-        let mut workers = Vec::with_capacity(worker_count);
-        for index in 0..worker_count {
-            let queue = Arc::clone(&worker_queue);
-            let worker = std::thread::Builder::new()
-                .name(format!("fips-aead-{index}"))
-                .spawn(move || {
-                    // A popped ordered run cannot be reconstructed after a panic.
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run_crypto_worker(queue)
-                    }))
-                    .is_err()
-                    {
-                        std::process::abort();
-                    }
-                });
-            match worker {
-                Ok(worker) => workers.push(worker),
-                Err(error) => {
-                    worker_queue.close();
-                    for worker in workers {
-                        let _ = worker.join();
-                    }
-                    return Err(error);
-                }
+        Self::try_new_with_config(
+            dataplane_aead_worker_count(),
+            DATAPLANE_AEAD_IDLE_WORKER_TIMEOUT,
+        )
+    }
+
+    fn try_new_with_config(
+        max_workers: usize,
+        idle_timeout: std::time::Duration,
+    ) -> std::io::Result<Self> {
+        let worker_queue = Arc::new(CryptoWorkerQueue::new_with_max_workers(max_workers));
+        let finished_ids = Arc::new(Mutex::new(Vec::new()));
+        // Start with one core worker so idle/lightweight clients do not spawn
+        // available_parallelism()-1 OS threads upfront; overflow workers scale
+        // up on demand up to max_workers and exit after idle_timeout.
+        worker_queue.reserve_initial_worker();
+        let core_worker = match Self::spawn_worker_thread(
+            0,
+            Arc::clone(&worker_queue),
+            None,
+            Arc::clone(&finished_ids),
+        ) {
+            Ok(worker) => worker,
+            Err(error) => {
+                worker_queue.release_unspawned_workers(1);
+                return Err(error);
             }
-        }
+        };
 
         Ok(Self {
             worker_queue,
-            workers,
+            workers: Mutex::new(NativeWorkerHandles {
+                next_id: 1,
+                handles: vec![(0, core_worker)],
+            }),
+            finished_ids,
+            idle_timeout,
         })
+    }
+
+    fn spawn_worker_thread(
+        worker_id: u64,
+        queue: Arc<CryptoWorkerQueue>,
+        idle_timeout: Option<std::time::Duration>,
+        finished_ids: Arc<Mutex<Vec<u64>>>,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name(format!("fips-aead-{worker_id}"))
+            .spawn(move || {
+                // A popped ordered run cannot be reconstructed after a panic.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_crypto_worker(queue, idle_timeout)
+                }))
+                .is_err()
+                {
+                    std::process::abort();
+                }
+                if let Ok(mut finished) = finished_ids.lock() {
+                    finished.push(worker_id);
+                }
+            })
+    }
+
+    fn reap_finished_workers(&self) {
+        let finished = {
+            let mut ids = self
+                .finished_ids
+                .lock()
+                .expect("AEAD finished worker list poisoned");
+            if ids.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *ids)
+        };
+        let to_join: Vec<_> = {
+            let mut workers = self.workers.lock().expect("AEAD worker handles poisoned");
+            let mut extracted = Vec::with_capacity(finished.len());
+            let mut i = 0;
+            while i < workers.handles.len() {
+                if finished.contains(&workers.handles[i].0) {
+                    extracted.push(workers.handles.swap_remove(i).1);
+                } else {
+                    i += 1;
+                }
+            }
+            extracted
+        };
+        for handle in to_join {
+            let _ = handle.join();
+        }
+    }
+
+    fn spawn_overflow_workers(&self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.reap_finished_workers();
+        let mut spawned = 0usize;
+        let mut new_handles = Vec::with_capacity(count);
+        let first_id = {
+            let mut workers = self.workers.lock().expect("AEAD worker handles poisoned");
+            let id = workers.next_id;
+            workers.next_id = workers.next_id.wrapping_add(count as u64);
+            id
+        };
+        for offset in 0..count {
+            let worker_id = first_id.wrapping_add(offset as u64);
+            match Self::spawn_worker_thread(
+                worker_id,
+                Arc::clone(&self.worker_queue),
+                Some(self.idle_timeout),
+                Arc::clone(&self.finished_ids),
+            ) {
+                Ok(handle) => {
+                    new_handles.push((worker_id, handle));
+                    spawned += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        if !new_handles.is_empty() {
+            let mut workers = self.workers.lock().expect("AEAD worker handles poisoned");
+            workers.handles.extend(new_handles);
+        }
+        if spawned < count {
+            self.worker_queue.release_unspawned_workers(count - spawned);
+        }
+    }
+
+    fn push_batch(&self, batch: &mut Vec<PreparedCryptoOwnerRun>) {
+        let spawn_count = self.worker_queue.push_batch(batch);
+        if spawn_count > 0 {
+            self.spawn_overflow_workers(spawn_count);
+        }
     }
 }
 
@@ -499,12 +680,32 @@ impl Drop for NativeExecutor {
     fn drop(&mut self) {
         let (registry, released) = &*NATIVE_EXECUTOR;
         let mut registered = registry.lock().expect("native AEAD registry poisoned");
-        debug_assert!(registered
+        let is_global = registered
             .as_ref()
-            .is_some_and(|executor| std::ptr::eq(executor.as_ptr(), self)));
+            .is_some_and(|executor| std::ptr::eq(executor.as_ptr(), self));
+        if !is_global {
+            drop(registered);
+            self.worker_queue.close();
+            let handles = {
+                let mut workers = self.workers.lock().expect("AEAD worker handles poisoned");
+                std::mem::take(&mut workers.handles)
+            };
+            let mut worker_failed = false;
+            for (_, worker) in handles {
+                worker_failed |= worker.join().is_err();
+            }
+            if worker_failed && !std::thread::panicking() {
+                panic!("dataplane AEAD worker failed");
+            }
+            return;
+        }
         self.worker_queue.close();
+        let handles = {
+            let mut workers = self.workers.lock().expect("AEAD worker handles poisoned");
+            std::mem::take(&mut workers.handles)
+        };
         let mut worker_failed = false;
-        for worker in self.workers.drain(..) {
+        for (_, worker) in handles {
             worker_failed |= worker.join().is_err();
         }
         *registered = None;
@@ -646,7 +847,6 @@ impl DataplaneAeadWorkerPool {
         }
         self.native_executor
             .get_or_insert_with(acquire_native_executor)
-            .worker_queue
             .push_batch(&mut self.pending_offload);
     }
 
@@ -702,8 +902,11 @@ impl DataplaneAeadWorkerPool {
     }
 }
 
-fn run_crypto_worker(queue: Arc<CryptoWorkerQueue>) {
-    while let Some(prepared) = queue.pop() {
+fn run_crypto_worker(
+    queue: Arc<CryptoWorkerQueue>,
+    idle_timeout: Option<std::time::Duration>,
+) {
+    while let Some(prepared) = queue.pop_with_timeout(idle_timeout) {
         crate::perf_profile::record_since(
             crate::perf_profile::Stage::DataplaneAeadWorkerQueueWait,
             prepared.queued_at,

@@ -404,6 +404,11 @@ impl Node {
                         }),
                     )
                 }
+                #[cfg(feature = "webrtc-transport")]
+                crate::transport::TransportHandle::WebRtc(webrtc) => {
+                    webrtc.invalidate_candidate_api_cache();
+                    continue;
+                }
                 _ => continue,
             };
 

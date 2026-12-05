@@ -15,13 +15,23 @@ use if_addrs::IfOperStatus;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+const SYSTEM_API_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CachedSystemApi {
+    api: Arc<::webrtc::api::API>,
+    built_at: Instant,
+}
 
 #[derive(Clone)]
 pub(super) struct CandidateAddressPolicy {
     source: CandidateAddressSource,
     profile: CandidateNetworkProfile,
     host_network: Option<Arc<dyn crate::host_network::HostNetwork>>,
+    system_api_cache: Option<Arc<StdMutex<Option<CachedSystemApi>>>>,
+    cache_ttl: Duration,
 }
 
 #[derive(Clone)]
@@ -55,6 +65,20 @@ impl CandidateAddressPolicy {
             source: CandidateAddressSource::System,
             profile: CandidateNetworkProfile::Production,
             host_network: None,
+            system_api_cache: Some(Arc::new(StdMutex::new(None))),
+            cache_ttl: SYSTEM_API_CACHE_TTL,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
+    }
+
+    pub(super) fn invalidate_cached_api(&self) {
+        if let Some(cache) = &self.system_api_cache {
+            *cache.lock().expect("WebRTC candidate API cache") = None;
         }
     }
 
@@ -64,6 +88,8 @@ impl CandidateAddressPolicy {
             source: CandidateAddressSource::Fixed(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]),
             profile: CandidateNetworkProfile::LoopbackUdp4,
             host_network: None,
+            system_api_cache: None,
+            cache_ttl: Duration::ZERO,
         }
     }
 
@@ -86,6 +112,8 @@ impl CandidateAddressPolicy {
             ),
             profile: CandidateNetworkProfile::Production,
             host_network: None,
+            system_api_cache: None,
+            cache_ttl: Duration::ZERO,
         }
     }
 
@@ -110,6 +138,8 @@ impl CandidateAddressPolicy {
             ),
             profile: CandidateNetworkProfile::Production,
             host_network: None,
+            system_api_cache: None,
+            cache_ttl: Duration::ZERO,
         }
     }
 
@@ -118,10 +148,19 @@ impl CandidateAddressPolicy {
         network: Option<Arc<dyn crate::host_network::HostNetwork>>,
     ) -> Self {
         self.host_network = network;
+        self.invalidate_cached_api();
         self
     }
 
     pub(super) fn build_api(&self) -> Result<Arc<::webrtc::api::API>, TransportError> {
+        if let Some(cache) = &self.system_api_cache {
+            let guard = cache.lock().expect("WebRTC candidate API cache");
+            if let Some(cached) = guard.as_ref()
+                && cached.built_at.elapsed() < self.cache_ttl
+            {
+                return Ok(Arc::clone(&cached.api));
+            }
+        }
         let network = self
             .host_network
             .as_ref()
@@ -130,7 +169,14 @@ impl CandidateAddressPolicy {
             .map_err(|error| {
                 TransportError::StartFailed(format!("protect WebRTC network: {error}"))
             })?;
-        self.build_api_inner(network)
+        let api = self.build_api_inner(network)?;
+        if let Some(cache) = &self.system_api_cache {
+            *cache.lock().expect("WebRTC candidate API cache") = Some(CachedSystemApi {
+                api: Arc::clone(&api),
+                built_at: Instant::now(),
+            });
+        }
+        Ok(api)
     }
 
     #[cfg(test)]
