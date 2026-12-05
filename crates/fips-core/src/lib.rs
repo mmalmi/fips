@@ -3,6 +3,8 @@
 //! A distributed, decentralized network routing protocol for mesh nodes
 //! connecting over arbitrary transports.
 
+#![recursion_limit = "256"]
+
 pub mod bloom;
 pub mod cache;
 pub mod config;
