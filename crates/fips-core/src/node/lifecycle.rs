@@ -19,7 +19,9 @@ use crate::upper::tun::{
 };
 use crate::{NodeAddr, PeerIdentity};
 use secp256k1::PublicKey;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::thread;
 use std::time::Duration;

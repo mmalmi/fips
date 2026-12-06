@@ -61,25 +61,30 @@ impl<'a> IntoIterator for &'a SessionRegistry {
 #[derive(Debug, Default)]
 pub(in crate::node) struct ConfiguredPeerLookup {
     peer_configs: HashMap<NodeAddr, PeerConfig>,
+    peer_identities: HashMap<NodeAddr, (PeerIdentity, String)>,
     peer_addrs_by_npub: HashMap<String, NodeAddr>,
 }
 
 impl ConfiguredPeerLookup {
     pub(in crate::node) fn from_config(config: &Config) -> Self {
         let mut peer_configs = HashMap::with_capacity(config.peers().len());
+        let mut peer_identities = HashMap::with_capacity(config.peers().len());
         let mut peer_addrs_by_npub = HashMap::with_capacity(config.peers().len());
         for peer in config.peers() {
             let Ok(identity) = PeerIdentity::from_pubkey_str(&peer.npub) else {
                 continue;
             };
             let node_addr = *identity.node_addr();
+            let canonical_npub = identity.npub();
             peer_addrs_by_npub.insert(peer.npub.clone(), node_addr);
             peer_addrs_by_npub.insert(identity.pubkey_hex(), node_addr);
-            peer_addrs_by_npub.insert(identity.npub(), node_addr);
+            peer_addrs_by_npub.insert(canonical_npub.clone(), node_addr);
+            peer_identities.insert(node_addr, (identity, canonical_npub));
             peer_configs.insert(node_addr, peer.clone());
         }
         Self {
             peer_configs,
+            peer_identities,
             peer_addrs_by_npub,
         }
     }
@@ -88,11 +93,24 @@ impl ConfiguredPeerLookup {
         self.peer_configs.is_empty()
     }
 
+    pub(in crate::node) fn contains(&self, peer_addr: &NodeAddr) -> bool {
+        self.peer_configs.contains_key(peer_addr)
+    }
+
     pub(in crate::node) fn peer_config(&self, peer_addr: &NodeAddr) -> Option<&PeerConfig> {
         if self.peer_configs.is_empty() {
             return None;
         }
         self.peer_configs.get(peer_addr)
+    }
+
+    pub(in crate::node) fn peer_identity(
+        &self,
+        peer_addr: &NodeAddr,
+    ) -> Option<(PeerIdentity, &str)> {
+        self.peer_identities
+            .get(peer_addr)
+            .map(|(identity, npub)| (*identity, npub.as_str()))
     }
 
     pub(in crate::node) fn peer_addr_for_npub(&self, npub: &str) -> Option<NodeAddr> {

@@ -1,6 +1,14 @@
 use super::*;
 
-type OpenDiscoveryCandidate = (String, Vec<OverlayEndpointAdvert>, u64);
+type OpenDiscoveryCandidate = ([u8; 32], String, Vec<OverlayEndpointAdvert>, u64);
+
+fn node_addr_from_pubkey_bytes(pubkey_bytes: &[u8; 32]) -> NodeAddr {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(pubkey_bytes);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    NodeAddr::from_bytes(bytes)
+}
 
 impl Node {
     pub(in crate::node) fn static_peer_addresses(
@@ -510,17 +518,64 @@ impl Node {
                     && transport.accept_connections()
             });
 
-        let configured_addrs = self
-            .config
-            .peers()
-            .iter()
-            .filter_map(|peer| PeerIdentity::from_pubkey_str(&peer.npub).ok())
-            .map(|identity| *identity.node_addr())
-            .collect::<HashSet<_>>();
         let now_ms = Self::now_ms();
         let now_secs = now_ms / 1000;
-        let mut enqueue_budget = self.open_discovery_enqueue_budget(&configured_addrs);
-        if allow_ambient_outbound && enqueue_budget == 0 {
+        if !allow_ambient_outbound {
+            // Only configured auto-reconnect peers waiting on a future retry
+            // can be expedited when ambient outbound discovery is disabled.
+            // Skip scanning/decoding ambient relay adverts entirely when none
+            // are waiting (the steady-state idle path for mobile clients and
+            // WebSocket listeners).
+            let expeditable: Vec<(NodeAddr, [u8; 32])> = self
+                .retry_pending
+                .iter()
+                .filter_map(|(node_addr, state)| {
+                    if !state.peer_config.auto_reconnect || state.retry_after_ms <= now_ms {
+                        return None;
+                    }
+                    let (identity, _) = self.configured_peers.peer_identity(node_addr)?;
+                    Some((*node_addr, identity.pubkey_bytes()))
+                })
+                .collect();
+            if expeditable.is_empty() {
+                return;
+            }
+            for (configured_addr, pubkey_bytes) in expeditable {
+                if bootstrap
+                    .cooldown_until_pubkey_bytes(pubkey_bytes, now_ms)
+                    .is_some()
+                {
+                    continue;
+                }
+                let Some((_, created_at_secs)) = bootstrap
+                    .cached_advert_endpoints_with_created_at_for_pubkey_bytes(pubkey_bytes)
+                    .await
+                else {
+                    continue;
+                };
+                if let Some(max_age) = max_age_secs
+                    && now_secs.saturating_sub(created_at_secs) > max_age
+                {
+                    continue;
+                }
+                if let Some(state) = self.retry_pending.get_mut(&configured_addr)
+                    && state.peer_config.auto_reconnect
+                    && state.retry_after_ms > now_ms
+                {
+                    state.retry_after_ms = now_ms;
+                    debug!(
+                        caller = %caller,
+                        peer = %self.peer_display_name(&configured_addr),
+                        advert_age_secs = now_secs.saturating_sub(created_at_secs),
+                        "Expediting configured-peer retry after fresh overlay advert"
+                    );
+                }
+            }
+            return;
+        }
+
+        let mut enqueue_budget = self.open_discovery_enqueue_budget_configured();
+        if enqueue_budget == 0 {
             debug!(
                 caller = %caller,
                 "open-discovery sweep: enqueue budget is 0, skipping"
@@ -528,18 +583,17 @@ impl Node {
             return;
         }
 
-        let mut candidates = bootstrap.cached_open_discovery_candidates(64).await;
-        if allow_ambient_outbound
-            && self
-                .config
-                .node
-                .discovery
-                .nostr
-                .open_discovery_trust_ratings_enabled
+        let mut candidates = bootstrap.cached_open_discovery_candidates_with_keys(64).await;
+        if self
+            .config
+            .node
+            .discovery
+            .nostr
+            .open_discovery_trust_ratings_enabled
         {
             let candidate_npubs = candidates
                 .iter()
-                .map(|(npub, _, _)| npub.clone())
+                .map(|(_, npub, _, _)| npub.clone())
                 .collect::<Vec<_>>();
             let trust_scores = bootstrap.trust_scores_for_npubs(&candidate_npubs).await;
             candidates = order_open_discovery_candidates(
@@ -561,13 +615,13 @@ impl Node {
         let mut skipped_connected = 0usize;
         let mut skipped_retry_pending = 0usize;
         let mut skipped_connecting = 0usize;
-        let mut skipped_ambient_outbound = 0usize;
+        let skipped_ambient_outbound = 0usize;
         let mut skipped_no_endpoints = 0usize;
         let mut skipped_invalid_npub = 0usize;
         let mut skipped_cooldown = 0usize;
 
-        for (npub, endpoints, created_at_secs) in candidates {
-            if allow_ambient_outbound && enqueue_budget == 0 {
+        for (pubkey_bytes, npub, endpoints, created_at_secs) in candidates {
+            if enqueue_budget == 0 {
                 break;
             }
 
@@ -578,9 +632,8 @@ impl Node {
                 continue;
             }
 
-            if let Ok(identity) = PeerIdentity::from_pubkey_str(&npub)
-                && configured_addrs.contains(identity.node_addr())
-            {
+            let node_addr = node_addr_from_pubkey_bytes(&pubkey_bytes);
+            if self.configured_peers.contains(&node_addr) {
                 // Configured peers don't go through the open-discovery
                 // enqueue path — their `PeerConfig` is already in
                 // `self.config.peers()`, so the regular retry queue is
@@ -600,20 +653,22 @@ impl Node {
                 // connection` → `try_peer_addresses`) then refetches
                 // the advert and dials it — no behavioral change
                 // beyond schedule timing.
-                let configured_addr = *identity.node_addr();
-                if bootstrap.cooldown_until_peer(identity, now_ms).is_some() {
+                if bootstrap
+                    .cooldown_until_pubkey_bytes(pubkey_bytes, now_ms)
+                    .is_some()
+                {
                     skipped_cooldown = skipped_cooldown.saturating_add(1);
                     skipped_configured = skipped_configured.saturating_add(1);
                     continue;
                 }
-                if let Some(state) = self.retry_pending.get_mut(&configured_addr)
+                if let Some(state) = self.retry_pending.get_mut(&node_addr)
                     && state.peer_config.auto_reconnect
                     && state.retry_after_ms > now_ms
                 {
                     state.retry_after_ms = now_ms;
                     debug!(
                         caller = %caller,
-                        peer = %self.peer_display_name(&configured_addr),
+                        peer = %self.peer_display_name(&node_addr),
                         advert_age_secs = now_secs.saturating_sub(created_at_secs),
                         "Expediting configured-peer retry after fresh overlay advert"
                     );
@@ -622,19 +677,6 @@ impl Node {
                 continue;
             }
 
-            if !allow_ambient_outbound {
-                skipped_ambient_outbound = skipped_ambient_outbound.saturating_add(1);
-                continue;
-            }
-
-            let peer_identity = match PeerIdentity::from_npub(&npub) {
-                Ok(identity) => identity,
-                Err(_) => {
-                    skipped_invalid_npub = skipped_invalid_npub.saturating_add(1);
-                    continue;
-                }
-            };
-            let node_addr = *peer_identity.node_addr();
             if node_addr == *self.identity.node_addr() {
                 skipped_self = skipped_self.saturating_add(1);
                 continue;
@@ -652,7 +694,7 @@ impl Node {
                 continue;
             }
             if bootstrap
-                .cooldown_until_peer(peer_identity, now_ms)
+                .cooldown_until_pubkey_bytes(pubkey_bytes, now_ms)
                 .is_some()
             {
                 skipped_cooldown = skipped_cooldown.saturating_add(1);
@@ -692,6 +734,14 @@ impl Node {
                 skipped_no_endpoints = skipped_no_endpoints.saturating_add(1);
                 continue;
             }
+
+            let peer_identity = match PeerIdentity::from_slice(&pubkey_bytes) {
+                Ok(identity) => identity,
+                Err(_) => {
+                    skipped_invalid_npub = skipped_invalid_npub.saturating_add(1);
+                    continue;
+                }
+            };
 
             if !self.application_admits_peer(&peer_identity)
                 || !self.peer_acl.acl().check(&peer_identity).allowed()
@@ -830,6 +880,31 @@ impl Node {
         connection_slots.min(peer_slots).min(link_slots)
     }
 
+    pub(in crate::node) fn open_discovery_enqueue_budget_configured(&self) -> usize {
+        let current_open_discovery_active = self
+            .peers
+            .keys()
+            .filter(|node_addr| !self.configured_peers.contains(node_addr))
+            .count();
+        let current_open_discovery_pending = self
+            .retry_pending
+            .iter()
+            .filter(|(node_addr, _)| !self.configured_peers.contains(node_addr))
+            .count();
+
+        let cap_remaining = self
+            .config
+            .node
+            .discovery
+            .nostr
+            .open_discovery_max_pending
+            .saturating_sub(current_open_discovery_active)
+            .saturating_sub(current_open_discovery_pending);
+
+        cap_remaining.min(self.available_outbound_slots())
+    }
+
+    #[cfg(test)]
     pub(in crate::node) fn open_discovery_enqueue_budget(
         &self,
         configured_addrs: &HashSet<NodeAddr>,

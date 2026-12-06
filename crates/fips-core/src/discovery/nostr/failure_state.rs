@@ -53,6 +53,14 @@ impl NostrPeerKey {
         Self(peer.pubkey().serialize())
     }
 
+    pub(super) fn from_bytes(bytes: [u8; PublicKey::LEN]) -> Self {
+        Self(bytes)
+    }
+
+    pub(super) fn as_bytes(self) -> [u8; PublicKey::LEN] {
+        self.0
+    }
+
     pub(super) fn npub(self) -> String {
         PublicKey::from_byte_array(self.0)
             .to_bech32()
@@ -62,7 +70,7 @@ impl NostrPeerKey {
 
 /// One peer's failure-tracking state.
 #[derive(Debug, Clone)]
-pub(super) struct PeerFailureRecord {
+pub(crate) struct PeerFailureRecord {
     /// Number of consecutive failures since the last success (or fresh
     /// advert that reset the streak).
     pub consecutive_failures: u32,

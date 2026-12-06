@@ -817,9 +817,13 @@ impl NostrDiscovery {
         self.failure_state.cooldown_until(peer, now_ms)
     }
 
-    pub(crate) fn cooldown_until_peer(&self, peer: PeerIdentity, now_ms: u64) -> Option<u64> {
+    pub(crate) fn cooldown_until_pubkey_bytes(
+        &self,
+        pubkey_bytes: [u8; 32],
+        now_ms: u64,
+    ) -> Option<u64> {
         self.failure_state
-            .cooldown_until(NostrPeerKey::from_peer_identity(peer), now_ms)
+            .cooldown_until(NostrPeerKey::from_bytes(pubkey_bytes), now_ms)
     }
 
     /// Record a fatal protocol mismatch (e.g. `Unknown FMP version` on a
@@ -858,14 +862,14 @@ impl NostrDiscovery {
             .collect()
     }
 
-    pub(crate) fn failure_state_snapshot_for(
+    pub(crate) fn failure_state_records_for(
         &self,
-        peers: impl Iterator<Item = PublicKey>,
-    ) -> Vec<NostrPeerFailureView> {
+        peers: impl Iterator<Item = [u8; 32]>,
+    ) -> HashMap<[u8; 32], PeerFailureRecord> {
         self.failure_state
-            .snapshot_for(peers.map(NostrPeerKey::from_public_key))
+            .snapshot_for(peers.map(NostrPeerKey::from_bytes))
             .into_iter()
-            .map(peer_failure_view)
+            .map(|(peer, record)| (peer.as_bytes(), record))
             .collect()
     }
 }

@@ -395,6 +395,15 @@ impl NostrDiscovery {
         peer_npub: &str,
     ) -> Option<(Vec<OverlayEndpointAdvert>, u64)> {
         let peer_key = NostrPeerKey::parse(peer_npub).ok()?;
+        self.cached_advert_endpoints_with_created_at_for_pubkey_bytes(peer_key.as_bytes())
+            .await
+    }
+
+    pub(crate) async fn cached_advert_endpoints_with_created_at_for_pubkey_bytes(
+        &self,
+        pubkey_bytes: [u8; 32],
+    ) -> Option<(Vec<OverlayEndpointAdvert>, u64)> {
+        let peer_key = NostrPeerKey::from_bytes(pubkey_bytes);
         self.prune_advert_cache().await;
         let now = now_ms();
         self.advert_cache
@@ -409,6 +418,17 @@ impl NostrDiscovery {
         &self,
         max: usize,
     ) -> Vec<(String, Vec<OverlayEndpointAdvert>, u64)> {
+        self.cached_open_discovery_candidates_with_keys(max)
+            .await
+            .into_iter()
+            .map(|(_, npub, endpoints, created_at)| (npub, endpoints, created_at))
+            .collect()
+    }
+
+    pub(crate) async fn cached_open_discovery_candidates_with_keys(
+        &self,
+        max: usize,
+    ) -> Vec<([u8; 32], String, Vec<OverlayEndpointAdvert>, u64)> {
         self.prune_advert_cache().await;
         let now = now_ms();
         let self_key = self.self_peer_key();
@@ -416,10 +436,10 @@ impl NostrDiscovery {
         cache
             .iter()
             .filter(|(peer_key, _)| **peer_key != self_key)
-            .map(|(_, entry)| entry)
-            .filter(|entry| entry.valid_until_ms > now)
-            .map(|entry| {
+            .filter(|(_, entry)| entry.valid_until_ms > now)
+            .map(|(peer_key, entry)| {
                 (
+                    peer_key.as_bytes(),
                     entry.author_npub.clone(),
                     entry.advert.endpoints.clone(),
                     entry.created_at,
