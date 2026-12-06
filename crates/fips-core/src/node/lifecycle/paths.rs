@@ -748,6 +748,35 @@ impl Node {
         candidate_transport_id: TransportId,
         candidate_addr: &TransportAddr,
     ) -> bool {
+        self.alternate_path_priority_allows_replace_mode(
+            peer_node_addr,
+            candidate_transport_id,
+            candidate_addr,
+            false,
+        )
+    }
+
+    pub(in crate::node) fn alternate_path_priority_allows_equal_or_better_replace(
+        &self,
+        peer_node_addr: &NodeAddr,
+        candidate_transport_id: TransportId,
+        candidate_addr: &TransportAddr,
+    ) -> bool {
+        self.alternate_path_priority_allows_replace_mode(
+            peer_node_addr,
+            candidate_transport_id,
+            candidate_addr,
+            true,
+        )
+    }
+
+    fn alternate_path_priority_allows_replace_mode(
+        &self,
+        peer_node_addr: &NodeAddr,
+        candidate_transport_id: TransportId,
+        candidate_addr: &TransportAddr,
+        allow_equal_priority: bool,
+    ) -> bool {
         const UNKNOWN_PATH_PRIORITY: u16 = u8::MAX as u16 + 1;
 
         let Some(peer) = self.peers.get(peer_node_addr) else {
@@ -779,7 +808,9 @@ impl Node {
             .map(u16::from)
             .unwrap_or(UNKNOWN_PATH_PRIORITY);
 
-        if candidate_priority < current_priority {
+        if candidate_priority < current_priority
+            || (allow_equal_priority && candidate_priority == current_priority)
+        {
             return true;
         }
 

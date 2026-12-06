@@ -157,12 +157,24 @@ impl Node {
                 && !connection_oriented_cross_connection
                 && (existing_peer.transport_id() != Some(transport_id)
                     || existing_peer.current_addr() != Some(&current_addr));
-            let authenticated_inbound_udp_roam = inbound_alternate_path
-                && existing_peer.transport_id() == Some(transport_id)
-                && existing_peer.idle_time(current_time_ms) >= AUTHENTICATED_UDP_ROAM_QUIET_MS
+            let same_udp_transport = existing_peer.transport_id() == Some(transport_id)
                 && self.transports.get(&transport_id).is_some_and(|transport| {
                     transport.transport_type() == &crate::transport::TransportType::UDP
                 });
+            let confirmed_inbound_udp_roam = inbound_alternate_path
+                && same_udp_transport
+                && remote_epoch.is_some()
+                && existing_peer.remote_epoch() == remote_epoch
+                && connection.confirms_refresh_of(existing_peer)
+                && self.alternate_path_priority_allows_equal_or_better_replace(
+                    &peer_node_addr,
+                    transport_id,
+                    &current_addr,
+                );
+            let authenticated_inbound_udp_roam = inbound_alternate_path
+                && same_udp_transport
+                && (existing_peer.idle_time(current_time_ms) >= AUTHENTICATED_UDP_ROAM_QUIET_MS
+                    || confirmed_inbound_udp_roam);
             let authenticated_inbound_connection_refresh = inbound_alternate_path
                 && existing_peer.transport_id() == Some(transport_id)
                 && self
