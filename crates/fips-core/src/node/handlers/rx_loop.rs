@@ -266,8 +266,10 @@ impl Node {
                         RX_LOOP_SLOW_MAINTENANCE_BUSY_TIMEOUT,
                     );
 
+                    let mut dataplane_io = dataplane_runtime.io();
                     let slow_timed_out = self.run_rx_loop_maintenance_tick(
                         maintenance_plan,
+                        &mut dataplane_io,
                     ).await;
                     maintenance_state.record_maintenance_result(
                         maintenance_plan.data_pressure(),
@@ -571,11 +573,13 @@ impl Node {
         io: &mut RxLoopDataplaneIo<'_>,
     ) -> (bool, RxLoopDataDrainStats) {
         let mut sending_filters = false;
+        let slice_deadline = Some(Instant::now() + RX_LOOP_ROUTING_ANNOUNCE_SLICE);
         let completed =
             rx_loop_fast_maintenance_within_budget(self.fast_maintenance_budget(), async {
-                self.send_pending_tree_announces().await;
+                self.send_pending_tree_announces_bounded(slice_deadline)
+                    .await;
                 sending_filters = true;
-                self.send_due_filter_announces().await;
+                self.send_due_filter_announces_bounded(slice_deadline).await;
             })
             .await;
         if !completed {
@@ -850,11 +854,31 @@ impl Node {
         drain.drained()
     }
 
-    async fn run_rx_loop_maintenance_tick(&mut self, plan: RxLoopMaintenancePlan) -> bool {
+    pub(in crate::node) async fn maybe_drain_rx_loop_maintenance_data(
+        &mut self,
+        io: &mut Option<&mut RxLoopDataplaneIo<'_>>,
+        last_drain: &mut Instant,
+    ) {
+        if last_drain.elapsed() < RX_LOOP_MAINTENANCE_DRAIN_INTERVAL {
+            return;
+        }
+        if let Some(io) = io.as_deref_mut() {
+            let _ = self
+                .drain_rx_loop_data_queues(io, LATENCY_PACKET_DRAIN_BUDGET)
+                .await;
+        }
+        *last_drain = Instant::now();
+    }
+
+    async fn run_rx_loop_maintenance_tick(
+        &mut self,
+        plan: RxLoopMaintenancePlan,
+        io: &mut RxLoopDataplaneIo<'_>,
+    ) -> bool {
         let fast_timeout = self.fast_maintenance_budget();
         if !rx_loop_fast_maintenance_within_budget(
             fast_timeout,
-            self.run_rx_loop_fast_maintenance_tick(),
+            self.run_rx_loop_fast_maintenance_tick(io),
         )
         .await
         {
@@ -900,26 +924,42 @@ impl Node {
         false
     }
 
-    async fn run_rx_loop_fast_maintenance_tick(&mut self) {
+    async fn run_rx_loop_fast_maintenance_tick(&mut self, io: &mut RxLoopDataplaneIo<'_>) {
+        let mut last_drain = Instant::now();
+        let mut io_opt = Some(io);
         self.check_timeouts().await;
+        self.maybe_drain_rx_loop_maintenance_data(&mut io_opt, &mut last_drain)
+            .await;
         let now_ms = Self::now_ms();
         // Link/session liveness must run before slower retry/discovery work:
         // under bulk send pressure a late heartbeat or MMP report is
         // indistinguishable from a dead direct path on the remote peer.
-        self.check_link_heartbeats().await;
+        self.check_link_heartbeats_with_io(io_opt.as_deref_mut())
+            .await;
+        last_drain = Instant::now();
         self.reload_peer_acl();
         self.resend_pending_handshakes(now_ms).await;
         self.resend_pending_rekeys(now_ms).await;
         self.resend_pending_session_handshakes(now_ms).await;
         self.resend_pending_session_msg3(now_ms).await;
         self.retry_pending_session_traffic().await;
+        self.maybe_drain_rx_loop_maintenance_data(&mut io_opt, &mut last_drain)
+            .await;
         self.purge_idle_sessions(now_ms);
         self.purge_expired_path_mtu(now_ms);
         self.purge_learned_routes(now_ms);
-        self.check_mmp_reports().await;
-        self.check_session_mmp_reports().await;
+        self.maybe_drain_rx_loop_maintenance_data(&mut io_opt, &mut last_drain)
+            .await;
+        self.check_mmp_reports_with_io(io_opt.as_deref_mut()).await;
+        self.check_session_mmp_reports_with_io(io_opt.as_deref_mut())
+            .await;
+        last_drain = Instant::now();
         self.check_rekey().await;
+        self.maybe_drain_rx_loop_maintenance_data(&mut io_opt, &mut last_drain)
+            .await;
         self.check_session_rekey().await;
+        self.maybe_drain_rx_loop_maintenance_data(&mut io_opt, &mut last_drain)
+            .await;
         self.poll_pending_connects().await;
         self.process_pending_retries(now_ms).await;
         self.poll_transport_discovery().await;

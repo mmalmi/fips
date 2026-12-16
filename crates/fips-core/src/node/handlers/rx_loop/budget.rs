@@ -30,6 +30,13 @@ pub(super) const RX_LOOP_BULK_SERVICE_MAX_ELAPSED: Duration = Duration::from_mil
 pub(super) const RX_LOOP_FAST_MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const RX_LOOP_SLOW_MAINTENANCE_IDLE_TIMEOUT: Duration = Duration::from_millis(100);
 pub(super) const RX_LOOP_SLOW_MAINTENANCE_BUSY_TIMEOUT: Duration = Duration::from_millis(10);
+/// Cooperative slice cap for fan-out routing announces (TreeAnnounce / FilterAnnounce)
+/// so a large peer table drains forwarded data packets between slices instead of
+/// stalling forwarding across hundreds of sequential link sends.
+pub(super) const RX_LOOP_ROUTING_ANNOUNCE_SLICE: Duration = Duration::from_millis(8);
+/// Interval between cooperative dataplane packet drains inside multi-peer
+/// maintenance send loops (heartbeats, MMP reports, session reports).
+pub(super) const RX_LOOP_MAINTENANCE_DRAIN_INTERVAL: Duration = Duration::from_millis(4);
 pub(super) const RX_LOOP_NOSTR_EVENT_TURN_BUDGET: Duration = Duration::from_millis(10);
 pub(super) const RX_LOOP_NOSTR_EVENT_TURN_INTERVAL: Duration = Duration::from_millis(5);
 pub(super) const RX_LOOP_RECENT_DATA_ACTIVITY_WINDOW: Duration = Duration::from_secs(2);

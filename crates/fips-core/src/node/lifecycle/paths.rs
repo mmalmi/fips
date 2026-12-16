@@ -501,6 +501,24 @@ impl Node {
             })
     }
 
+    pub(in crate::node) fn active_peer_uses_webrtc(&self, peer_node_addr: &NodeAddr) -> bool {
+        #[cfg(feature = "webrtc-transport")]
+        {
+            self.peers
+                .get(peer_node_addr)
+                .and_then(|peer| peer.transport_id())
+                .and_then(|transport_id| self.transports.get(&transport_id))
+                .is_some_and(|transport| {
+                    matches!(transport, crate::transport::TransportHandle::WebRtc(_))
+                })
+        }
+        #[cfg(not(feature = "webrtc-transport"))]
+        {
+            let _ = peer_node_addr;
+            false
+        }
+    }
+
     pub(in crate::node) fn active_peer_needs_same_path_refresh(
         &self,
         peer_node_addr: &NodeAddr,

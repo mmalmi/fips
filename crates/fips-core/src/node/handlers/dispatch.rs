@@ -423,16 +423,23 @@ impl Node {
         self.refresh_client_role();
 
         // Tree state cleanup
+        let removed_affected_bloom =
+            !self.is_leaf_only && self.is_tree_peer(node_addr) && peer.inbound_filter().is_some();
         let tree_changed = self.handle_peer_removal_tree_cleanup(node_addr);
         if tree_changed {
             // Mark all remaining peers for pending tree announce.
             self.mark_all_tree_announces_pending();
         }
 
-        // Bloom filter cleanup: clear state for removed peer, mark all remaining peers
+        // Bloom filter cleanup: clear state for removed peer, and only mark
+        // remaining peers whose outgoing filter actually changed.
         self.bloom_state.remove_peer_state(node_addr);
-        let remaining_peers: Vec<NodeAddr> = self.peers.keys().copied().collect();
-        self.bloom_state.mark_all_updates_needed(remaining_peers);
+        if tree_changed {
+            let remaining_peers: Vec<NodeAddr> = self.peers.keys().copied().collect();
+            self.bloom_state.mark_all_updates_needed(remaining_peers);
+        } else if removed_affected_bloom {
+            self.mark_changed_bloom_peers(node_addr);
+        }
 
         if preserve_end_to_end {
             // Rebuild after tree changes and release of the old direct MTU.

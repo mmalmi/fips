@@ -270,7 +270,15 @@ impl Node {
     ///
     /// Called when a link report is due and from maintenance ticks. Also emits
     /// periodic operator logs during the same collection pass.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::node) async fn check_mmp_reports(&mut self) {
+        self.check_mmp_reports_with_io(None).await;
+    }
+
+    pub(in crate::node) async fn check_mmp_reports_with_io(
+        &mut self,
+        mut io: Option<&mut crate::node::handlers::rx_loop::RxLoopDataplaneIo<'_>>,
+    ) {
         let batch = self.dataplane.collect_fmp_mmp_reports(Instant::now());
 
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -280,6 +288,7 @@ impl Node {
             }
         }
 
+        let mut last_drain = Instant::now();
         for report in batch.reports {
             let report_name = match report.kind {
                 crate::dataplane::DataplaneFmpMmpReportKind::Sender => "SenderReport",
@@ -291,6 +300,8 @@ impl Node {
             {
                 debug!(peer = %self.peer_display_name(&report.node_addr), error = %e, report = report_name, "Failed to send MMP report");
             }
+            self.maybe_drain_rx_loop_maintenance_data(&mut io, &mut last_drain)
+                .await;
         }
     }
 
@@ -349,7 +360,15 @@ impl Node {
     ///
     /// Called from the tick handler. Also emits periodic session MMP logs.
     /// Uses the collect-then-send pattern to avoid borrowing conflicts.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::node) async fn check_session_mmp_reports(&mut self) {
+        self.check_session_mmp_reports_with_io(None).await;
+    }
+
+    pub(in crate::node) async fn check_session_mmp_reports_with_io(
+        &mut self,
+        mut io: Option<&mut crate::node::handlers::rx_loop::RxLoopDataplaneIo<'_>>,
+    ) {
         let now = Instant::now();
         let batch = self.dataplane.collect_fsp_mmp_reports(now);
 
@@ -364,6 +383,7 @@ impl Node {
 
         // Send collected reports via session-layer encryption.
         // Track per-destination success/failure for backoff and log suppression.
+        let mut last_drain = Instant::now();
         for report in batch.reports {
             let success = match self
                 .send_session_msg(&report.dest_addr, report.msg_type, &report.encoded)
@@ -399,6 +419,8 @@ impl Node {
                     "Resumed session MMP reporting"
                 );
             }
+            self.maybe_drain_rx_loop_maintenance_data(&mut io, &mut last_drain)
+                .await;
         }
     }
 
@@ -542,8 +564,17 @@ impl Node {
     /// their bounded heartbeat window because stale candidate errors can be
     /// transient and should not make a mobile/NAT path flap at the fast-dead
     /// floor.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::node) async fn check_link_heartbeats(&mut self) {
+        self.check_link_heartbeats_with_io(None).await;
+    }
+
+    pub(in crate::node) async fn check_link_heartbeats_with_io(
+        &mut self,
+        mut io: Option<&mut crate::node::handlers::rx_loop::RxLoopDataplaneIo<'_>>,
+    ) {
         let now = Instant::now();
+        let mut last_drain = now;
         let heartbeat_interval = Duration::from_secs(self.config.node.heartbeat_interval_secs);
         let dead_timeout = Duration::from_secs(self.config.node.link_dead_timeout_secs);
         let fast_dead_timeout = Duration::from_secs(self.config.node.fast_link_dead_timeout_secs);
@@ -670,6 +701,18 @@ impl Node {
             }
         }
 
+        let dead_or_deferred_set: std::collections::HashSet<NodeAddr> = heartbeat_plan
+            .dead_peers
+            .iter()
+            .chain(heartbeat_plan.deferred_dead_peers.iter())
+            .map(|dead_peer| dead_peer.node_addr)
+            .collect();
+        let dead_set: std::collections::HashSet<NodeAddr> = heartbeat_plan
+            .dead_peers
+            .iter()
+            .map(|dead_peer| dead_peer.node_addr)
+            .collect();
+
         let quiet_traversal_peers: Vec<_> = self
             .peers
             .iter()
@@ -677,12 +720,7 @@ impl Node {
                 if !peer.is_healthy() || !peer.can_send() {
                     return None;
                 }
-                if heartbeat_plan
-                    .dead_peers
-                    .iter()
-                    .chain(heartbeat_plan.deferred_dead_peers.iter())
-                    .any(|dead_peer| dead_peer.node_addr == *node_addr)
-                {
+                if dead_or_deferred_set.contains(node_addr) {
                     return None;
                 }
                 let refresh_timeout = self.traversal_path_quiet_refresh_timeout(
@@ -742,12 +780,7 @@ impl Node {
                 if !peer.is_healthy() || !peer.can_send() {
                     return None;
                 }
-                if heartbeat_plan
-                    .dead_peers
-                    .iter()
-                    .chain(heartbeat_plan.deferred_dead_peers.iter())
-                    .any(|dead_peer| dead_peer.node_addr == *node_addr)
-                {
+                if dead_or_deferred_set.contains(node_addr) {
                     return None;
                 }
                 let automatic_fallback_without_direct_probe = self
@@ -810,6 +843,8 @@ impl Node {
                     now_ms,
                     dead_peer.effective_dead_timeout,
                 );
+                self.maybe_drain_rx_loop_maintenance_data(&mut io, &mut last_drain)
+                    .await;
                 continue;
             }
             self.record_link_dead_path_failure(&dead_peer.node_addr, now_ms)
@@ -857,15 +892,13 @@ impl Node {
             }
             self.maybe_initiate_direct_path_fallback_lookup(&dead_peer.node_addr)
                 .await;
+            self.maybe_drain_rx_loop_maintenance_data(&mut io, &mut last_drain)
+                .await;
         }
 
         // Send heartbeats (skip peers we just removed)
         for addr in heartbeat_plan.heartbeats {
-            if heartbeat_plan
-                .dead_peers
-                .iter()
-                .any(|dead_peer| dead_peer.node_addr == addr)
-            {
+            if dead_set.contains(&addr) {
                 continue;
             }
             match self
@@ -879,6 +912,8 @@ impl Node {
                     debug!(peer = %self.peer_display_name(&addr), error = %e, "Failed to send heartbeat");
                 }
             }
+            self.maybe_drain_rx_loop_maintenance_data(&mut io, &mut last_drain)
+                .await;
         }
     }
 }

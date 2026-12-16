@@ -24,10 +24,11 @@ impl Node {
     }
 
     pub(in crate::node) fn sync_dataplane_fmp_owner(&mut self, node_addr: &NodeAddr) -> bool {
+        let had_fmp_owner = self.dataplane_has_fmp_owner(node_addr);
         let Some(seed) = self.dataplane_fmp_owner_seed(node_addr) else {
             self.mark_dataplane_direct_fsp_sources_dirty();
             self.remove_dataplane_fmp_owner(node_addr);
-            self.refresh_dataplane_fsp_owner_routes_after_fmp_owner_update(node_addr);
+            self.refresh_dataplane_fsp_owner_routes_after_fmp_owner_update_scoped(node_addr, false);
             return false;
         };
 
@@ -45,7 +46,15 @@ impl Node {
             .is_ok();
         if synced {
             self.mark_dataplane_direct_fsp_sources_dirty();
-            self.refresh_dataplane_fsp_owner_routes_after_fmp_owner_update(node_addr);
+            let newly_can_transit = !had_fmp_owner
+                && self
+                    .peers
+                    .get(node_addr)
+                    .is_some_and(|peer| peer.can_send() && !peer.client_only);
+            self.refresh_dataplane_fsp_owner_routes_after_fmp_owner_update_scoped(
+                node_addr,
+                newly_can_transit,
+            );
             self.observe_dataplane_fmp_epoch(node_addr, "owner synchronized");
         }
         synced
@@ -268,9 +277,26 @@ impl Node {
         &mut self,
         next_hop_addr: &NodeAddr,
     ) -> usize {
+        let include_unresolved_transit = self.dataplane_has_fmp_owner(next_hop_addr)
+            && self
+                .peers
+                .get(next_hop_addr)
+                .is_some_and(|peer| peer.can_send() && !peer.client_only);
+        self.refresh_dataplane_fsp_owner_routes_after_fmp_owner_update_scoped(
+            next_hop_addr,
+            include_unresolved_transit,
+        )
+    }
+
+    pub(in crate::node) fn refresh_dataplane_fsp_owner_routes_after_fmp_owner_update_scoped(
+        &mut self,
+        next_hop_addr: &NodeAddr,
+        include_unresolved_transit: bool,
+    ) -> usize {
         let now_ms = Self::now_ms();
         let destinations = self.dataplane.fsp_owner_destinations_affected_by_fmp_update(
             next_hop_addr,
+            include_unresolved_transit,
             self.session_direct_degradation.active_destinations(now_ms),
         );
         let mut refreshed = 0usize;

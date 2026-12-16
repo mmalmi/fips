@@ -277,6 +277,23 @@ impl SessionReceiveBatchCommit {
                     src = %node.peer_display_name(&source_addr),
                     "Authenticated direct endpoint data restored direct payload routing"
                 );
+            } else if !node.source_routes.contains_key(&source_addr)
+                && node.dataplane.fsp_owner_next_hop(&source_addr) != Some(source_addr)
+                && node.dataplane_has_fmp_owner(&source_addr)
+                && !node.session_direct_path_degradation_active(&source_addr, now_ms)
+                && !node
+                    .session_direct_degradation
+                    .has_pending_validation(&source_addr)
+                && node
+                    .peers
+                    .get(&source_addr)
+                    .is_some_and(|peer| peer.is_healthy() && peer.can_send())
+                && node.refresh_dataplane_fsp_owner_routes_via(&source_addr, Some(source_addr))
+            {
+                debug!(
+                    src = %node.peer_display_name(&source_addr),
+                    "Authenticated direct endpoint data promoted asymmetric fallback route to direct"
+                );
             }
         }
 

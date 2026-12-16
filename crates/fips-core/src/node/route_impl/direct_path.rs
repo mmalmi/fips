@@ -182,9 +182,14 @@ impl Node {
         let direct_validation_pending =
             self.session_direct_degradation.has_pending_validation(dest);
         if direct_validation_pending || active_fallback_next_hop.is_some() {
-            let _ = self
-                .session_direct_degradation
-                .release_hold_for_validation(dest, now_ms);
+            if active_fallback_next_hop.is_some() {
+                self.session_direct_degradation
+                    .ensure_validation_staged(*dest, now_ms);
+            } else {
+                let _ = self
+                    .session_direct_degradation
+                    .release_hold_for_validation(dest, now_ms);
+            }
             let _ = self.refresh_dataplane_fsp_owner_routes_via(dest, Some(*dest));
             debug!(
                 peer = %self.peer_display_name(dest),
@@ -225,7 +230,8 @@ impl Node {
         // the staged direct payload is actually sent. Pending validation keeps
         // subsequent traffic on fallback until authenticated delivery feedback
         // or direct payload confirms the recovered path.
-        let authenticated_direct_udp = ((self.active_peer_current_udp_candidate(dest).is_some()
+        let authenticated_direct_carrier = ((self.active_peer_current_udp_candidate(dest).is_some()
+            || self.active_peer_uses_webrtc(dest)
             || self.promoted_path_matches_configured_static_peer(dest))
             && !self.active_peer_uses_bootstrap_transport(dest)
             && self
@@ -233,7 +239,7 @@ impl Node {
                 .get(dest)
                 .is_some_and(|peer| peer.is_healthy() && peer.can_send()))
             || self.active_peer_has_healthy_bootstrap_udp(dest);
-        if !authenticated_direct_udp {
+        if !authenticated_direct_carrier {
             return;
         }
 

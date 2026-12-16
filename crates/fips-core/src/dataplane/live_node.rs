@@ -242,11 +242,13 @@ impl DataplaneLiveNode {
     pub(crate) fn fsp_owner_destinations_affected_by_fmp_update(
         &self,
         next_hop_addr: &NodeAddr,
+        include_unresolved_transit: bool,
         extra_degraded: impl IntoIterator<Item = NodeAddr>,
     ) -> Vec<NodeAddr> {
+        let mut seen = std::collections::HashSet::new();
         let mut affected = Vec::new();
         let mut push_unique = |dest: NodeAddr| {
-            if !affected.contains(&dest) {
+            if seen.insert(dest) {
                 affected.push(dest);
             }
         };
@@ -255,19 +257,24 @@ impl DataplaneLiveNode {
                 push_unique(dest);
             }
         }
-        for &dest in &self.fsp_owners_without_next_hop {
-            push_unique(dest);
+        if self.fsp_owner_next_hops.contains_key(next_hop_addr) {
+            push_unique(*next_hop_addr);
         }
-        for hop in &self.fsp_next_hops_missing_fmp {
-            if let Some(dests) = self.fsp_owners_by_next_hop.get(hop) {
-                for &dest in dests {
-                    push_unique(dest);
+        if include_unresolved_transit {
+            for &dest in &self.fsp_owners_without_next_hop {
+                push_unique(dest);
+            }
+            for hop in &self.fsp_next_hops_missing_fmp {
+                if let Some(dests) = self.fsp_owners_by_next_hop.get(hop) {
+                    for &dest in dests {
+                        push_unique(dest);
+                    }
                 }
             }
-        }
-        for dest in extra_degraded {
-            if self.fsp_owner_next_hops.contains_key(&dest) {
-                push_unique(dest);
+            for dest in extra_degraded {
+                if self.fsp_owner_next_hops.contains_key(&dest) {
+                    push_unique(dest);
+                }
             }
         }
         affected

@@ -23,7 +23,7 @@ impl Node {
     ) -> (bool, RxLoopDataDrainStats) {
         let completed = rx_loop_fast_maintenance_within_budget(
             self.fast_maintenance_budget(),
-            self.check_mmp_reports(),
+            self.check_mmp_reports_with_io(Some(io)),
         )
         .await;
         // A successful slow batch can leave the next report already overdue.

@@ -350,18 +350,17 @@ impl Node {
                         "cross_connection_won_restart",
                     );
                     self.sync_promoted_handshake(&peer_node_addr, &mut connection, false)?;
-                    self.clear_session_direct_path_degraded_after_promotion(
-                        &peer_node_addr,
-                        current_time_ms,
-                    );
-                    self.clear_retry_unless_direct_refresh_needed(&peer_node_addr);
                     self.set_discovery_fallback_transit_allowed(
                         peer_node_addr,
                         discovery_fallback_transit_allowed,
                     );
                     self.register_identity(peer_node_addr, verified_identity.pubkey_full());
-
                     self.sync_dataplane_fmp_owner(&peer_node_addr);
+                    self.clear_session_direct_path_degraded_after_promotion(
+                        &peer_node_addr,
+                        current_time_ms,
+                    );
+                    self.clear_retry_unless_direct_refresh_needed(&peer_node_addr);
 
                     debug!(
                         peer = %self.peer_display_name(&peer_node_addr),
@@ -406,17 +405,17 @@ impl Node {
                         peer.set_preferred_send_addr(addr);
                     }
                     self.sync_promoted_handshake(&peer_node_addr, &mut connection, true)?;
-                    self.clear_session_direct_path_degraded_after_promotion(
-                        &peer_node_addr,
-                        current_time_ms,
-                    );
-                    self.clear_retry_unless_direct_refresh_needed(&peer_node_addr);
                     self.set_discovery_fallback_transit_allowed(
                         peer_node_addr,
                         discovery_fallback_transit_allowed,
                     );
                     self.register_identity(peer_node_addr, verified_identity.pubkey_full());
                     self.sync_dataplane_fmp_owner(&peer_node_addr);
+                    self.clear_session_direct_path_degraded_after_promotion(
+                        &peer_node_addr,
+                        current_time_ms,
+                    );
+                    self.clear_retry_unless_direct_refresh_needed(&peer_node_addr);
 
                     debug!(
                         peer = %self.peer_display_name(&peer_node_addr),
@@ -515,6 +514,16 @@ impl Node {
                 .insert_with_current_session_index(peer_node_addr, new_peer);
             self.log_active_peer_insert_result(&peer_node_addr, &inserted, "promoted");
             self.sync_promoted_handshake(&peer_node_addr, &mut connection, false)?;
+            self.set_discovery_fallback_transit_allowed(
+                peer_node_addr,
+                discovery_fallback_transit_allowed,
+            );
+            self.register_identity(peer_node_addr, verified_identity.pubkey_full());
+
+            // Eagerly hand the FMP recv state to the dataplane owner before
+            // staging direct-path validation so an established FSP session can
+            // upgrade off a fallback next hop immediately.
+            self.sync_dataplane_fmp_owner(&peer_node_addr);
             self.clear_session_direct_path_degraded_after_promotion(
                 &peer_node_addr,
                 current_time_ms,
@@ -527,16 +536,6 @@ impl Node {
             if let Some(retry) = self.retry_pending.get_mut(&peer_node_addr) {
                 retry.retry_after_ms = retry.retry_after_ms.min(current_time_ms);
             }
-            self.set_discovery_fallback_transit_allowed(
-                peer_node_addr,
-                discovery_fallback_transit_allowed,
-            );
-            self.register_identity(peer_node_addr, verified_identity.pubkey_full());
-
-            // Eagerly hand the FMP recv state to the dataplane owner.
-            // From this point on the owner is the authoritative
-            // FMP-replay-window writer for this peer.
-            self.sync_dataplane_fmp_owner(&peer_node_addr);
 
             self.seed_initial_neighbor_rotation_cursor(peer_node_addr);
 

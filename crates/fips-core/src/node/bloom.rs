@@ -248,9 +248,14 @@ impl Node {
 
     /// Dispatch only changed updates whose debounce and failed-send floor are
     /// due. Periodic refresh remains owned by the ordinary maintenance tick.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) async fn send_due_filter_announces(&mut self) {
+        self.send_due_filter_announces_bounded(None).await;
+    }
+
+    pub(super) async fn send_due_filter_announces_bounded(&mut self, deadline: Option<Instant>) {
         let ready = self.bloom_state.pending_peers_due(Self::now_ms());
-        self.send_filter_announces_to_peers_bounded(ready, None)
+        self.send_filter_announces_to_peers_bounded(ready, deadline)
             .await;
     }
 

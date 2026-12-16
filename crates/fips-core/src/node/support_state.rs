@@ -136,6 +136,11 @@ impl SessionDirectDegradation {
         true
     }
 
+    pub(in crate::node) fn ensure_validation_staged(&mut self, dest: NodeAddr, now_ms: u64) {
+        let entry = self.validations.entry(dest).or_default();
+        entry.degraded_until_ms = entry.degraded_until_ms.min(now_ms);
+    }
+
     pub(in crate::node) fn mark_degraded(
         &mut self,
         dest: NodeAddr,

@@ -351,13 +351,13 @@ impl Node {
                 );
                 self.links
                     .insert_addr((outbound_transport_id, outbound_addr.clone()), link_id);
+                self.register_identity(peer_node_addr, peer_identity.pubkey_full());
+                self.sync_dataplane_fmp_owner(&peer_node_addr);
                 self.clear_session_direct_path_degraded_after_promotion(
                     &peer_node_addr,
                     admitted_at_ms,
                 );
                 self.clear_retry_unless_direct_refresh_needed(&peer_node_addr);
-                self.register_identity(peer_node_addr, peer_identity.pubkey_full());
-                self.sync_dataplane_fmp_owner(&peer_node_addr);
 
                 if remote_epoch_changed {
                     self.reset_peer_routing_after_restart(&peer_node_addr);

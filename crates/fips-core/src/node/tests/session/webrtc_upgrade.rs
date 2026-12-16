@@ -40,6 +40,68 @@ fn outbound_creation_keeps_node_preparation_on_immediate_poll() {
     });
 }
 
+#[test]
+fn webrtc_fmp_recovery_stages_direct_payload_validation() {
+    run_large_stack_async_test("fips-webrtc-fmp-recovery-validation", || async {
+        let mut nodes = vec![make_dual_transport_node(fixed_identity(6, 0x03)).await];
+        let node = &mut nodes[0].node;
+        node.config.node.routing.mode = crate::config::RoutingMode::ReplyLearned;
+
+        let fallback = Identity::generate();
+        let fallback_addr = *fallback.node_addr();
+        let fallback_link = LinkId::new(10);
+        let (fallback_conn, fallback_identity) = make_completed_connection_for_identity(
+            node,
+            fallback_link,
+            TransportId::new(WEBSOCKET_TRANSPORT_NUMBER),
+            1_000,
+            &fallback,
+        );
+        node.add_connection(fallback_conn).unwrap();
+        node.promote_connection(fallback_link, fallback_identity, 2_000)
+            .unwrap();
+
+        let remote = Identity::generate();
+        let remote_addr = *remote.node_addr();
+        let webrtc_link = LinkId::new(11);
+        let (webrtc_conn, webrtc_identity) = make_completed_connection_for_identity(
+            node,
+            webrtc_link,
+            TransportId::new(WEBRTC_TRANSPORT_NUMBER),
+            2_500,
+            &remote,
+        );
+        node.add_connection(webrtc_conn).unwrap();
+        node.promote_connection(webrtc_link, webrtc_identity, 3_000)
+            .unwrap();
+        assert!(node.active_peer_uses_webrtc(&remote_addr));
+
+        install_established_session_with_mmp(node, &remote);
+        node.learn_reverse_route(remote_addr, fallback_addr);
+        assert!(node.sync_dataplane_fsp_owner_from_current_session_via(
+            &remote_addr,
+            Some(fallback_addr),
+            0,
+        ));
+        let now_ms = Node::now_ms();
+        seed_dataplane_fsp_data_sent_for_test(node, remote_addr, fallback_addr, now_ms);
+        node.mark_session_direct_path_degraded(remote_addr, now_ms);
+        assert_eq!(
+            node.dataplane.fsp_owner_next_hop(&remote_addr),
+            Some(fallback_addr)
+        );
+
+        node.make_direct_payload_eligible_for_validation_after_fmp_recovery(&remote_addr);
+
+        assert_eq!(
+            node.dataplane.fsp_owner_next_hop(&remote_addr),
+            Some(remote_addr),
+            "WebRTC FMP recovery must stage direct FSP validation just like UDP"
+        );
+        cleanup_nodes(&mut nodes).await;
+    });
+}
+
 async fn take_webrtc_signal(
     node: &mut Node,
 ) -> crate::transport::link_negotiation::OutboundLinkNegotiation {

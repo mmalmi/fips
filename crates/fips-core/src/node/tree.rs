@@ -309,9 +309,17 @@ impl Node {
     }
 
     /// Flush deferred updates without advancing periodic refresh or re-evaluation.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(in crate::node) async fn send_pending_tree_announces(&mut self) {
+        self.send_pending_tree_announces_bounded(None).await;
+    }
+
+    pub(in crate::node) async fn send_pending_tree_announces_bounded(
+        &mut self,
+        deadline: Option<std::time::Instant>,
+    ) {
         if Self::now_ms() >= self.tree_announce_retry_at_ms {
-            self.dispatch_tree_announces_bounded(false, None).await;
+            self.dispatch_tree_announces_bounded(false, deadline).await;
         }
     }
 

@@ -819,6 +819,131 @@ fn test_active_session_keeps_learned_fallback_next_hop_affinity() {
     );
 }
 
+#[test]
+fn promote_direct_peer_upgrades_active_fallback_fsp_session_immediately() {
+    let mut node = make_reply_learned_node_with_tree_peer();
+    let fallback_next_hop = *node.peer_ids().next().expect("fallback peer");
+    assert!(node.sync_dataplane_fmp_owner(&fallback_next_hop));
+
+    let remote = Identity::generate();
+    let remote_addr = *remote.node_addr();
+    let session = make_noise_session(node.identity(), &remote);
+    let same_epoch = session.remote_epoch();
+    let mut entry = crate::node::session::SessionEntry::new(
+        remote_addr,
+        remote.pubkey_full(),
+        EndToEndState::Established(session),
+        1000,
+        true,
+    );
+    entry.mark_established(1000);
+    entry.set_remote_supports_direct_fsp_transport(true);
+    node.sessions.insert(remote_addr, entry);
+    ensure_dataplane_fsp_owner_for_test(&mut node, remote_addr);
+    node.learn_reverse_route(remote_addr, fallback_next_hop);
+    assert!(node.sync_dataplane_fsp_owner_from_current_session_via(
+        &remote_addr,
+        Some(fallback_next_hop),
+        0,
+    ));
+    let now_ms = Node::now_ms();
+    seed_dataplane_fsp_data_sent_for_test(&mut node, remote_addr, fallback_next_hop, now_ms);
+    seed_dataplane_fsp_data_rx_for_test(&mut node, remote_addr, fallback_next_hop, now_ms);
+    assert_eq!(
+        node.dataplane.fsp_owner_next_hop(&remote_addr),
+        Some(fallback_next_hop)
+    );
+
+    // Promote a brand-new direct link to remote_addr with the same startup epoch
+    // while FSP traffic is active on fallback.
+    let direct_link = LinkId::new(77);
+    let direct_identity = PeerIdentity::from_pubkey_full(remote.pubkey_full());
+    let mut direct_conn = PeerConnection::outbound(direct_link, direct_identity, now_ms);
+    let msg1 = direct_conn
+        .start_handshake(node.identity.keypair(), node.startup_epoch, now_ms)
+        .unwrap();
+    let mut resp_conn = PeerConnection::inbound(LinkId::new(999), now_ms);
+    let msg2 = resp_conn
+        .receive_handshake_init(remote.keypair(), same_epoch, &msg1, now_ms)
+        .unwrap();
+    direct_conn.complete_handshake(&msg2, now_ms).unwrap();
+    let our_index = node.index_allocator.allocate().unwrap();
+    direct_conn.set_our_index(our_index);
+    direct_conn.set_their_index(SessionIndex::new(42));
+    direct_conn.set_transport_id(TransportId::new(77));
+    direct_conn.set_source_addr(TransportAddr::from_string("webrtc:remote"));
+    node.add_connection(direct_conn).unwrap();
+    node.promote_connection(direct_link, direct_identity, now_ms + 10)
+        .unwrap();
+
+    assert_eq!(
+        node.dataplane.fsp_owner_next_hop(&remote_addr),
+        Some(remote_addr),
+        "direct link promotion must register the direct FMP owner before staging direct FSP routing"
+    );
+    assert!(
+        node.session_direct_degradation
+            .has_pending_validation(&remote_addr),
+        "direct promotion over active fallback must stage validation so in-flight fallback packets cannot immediately revert it"
+    );
+    assert!(
+        !node.follow_authenticated_fallback_ingress_for_session_reply(
+            remote_addr,
+            fallback_next_hop,
+            now_ms + 20,
+        ),
+        "an in-flight fallback packet arriving right after direct promotion must not bounce the owner back to fallback"
+    );
+    assert_eq!(
+        node.dataplane.fsp_owner_next_hop(&remote_addr),
+        Some(remote_addr)
+    );
+}
+
+#[test]
+fn peer_removal_skips_unrelated_unresolved_fsp_owners_and_filterless_bloom_churn() {
+    let mut node = make_reply_learned_node_with_tree_peer();
+    let keep_peer = *node.peer_ids().next().expect("existing peer");
+    assert!(node.sync_dataplane_fmp_owner(&keep_peer));
+    node.bloom_state.record_update_sent(keep_peer, Node::now_ms());
+
+    // Add an unrelated unresolved FSP owner (no next hop).
+    let orphan_remote = Identity::generate();
+    let orphan_addr = *orphan_remote.node_addr();
+    install_established_session_with_mmp(&mut node, &orphan_remote);
+    let _ = node.sync_dataplane_fsp_owner_from_current_session(&orphan_addr, 0);
+    assert_eq!(node.dataplane.fsp_owner_next_hop(&orphan_addr), None);
+
+    // Promote a non-tree, filterless client-only peer and then remove it.
+    let transient = Identity::generate();
+    let transient_addr = *transient.node_addr();
+    let link = LinkId::new(88);
+    let (conn, identity) = make_completed_connection_for_identity(
+        &mut node,
+        link,
+        TransportId::new(1),
+        1_000,
+        &transient,
+    );
+    node.add_connection(conn).unwrap();
+    node.promote_connection(link, identity, 2_000).unwrap();
+    node.get_peer_mut(&transient_addr).unwrap().client_only = true;
+    node.bloom_state.record_update_sent(keep_peer, Node::now_ms());
+    assert!(!node.bloom_state.needs_update(&keep_peer));
+
+    node.remove_active_peer_inner(&transient_addr, false);
+
+    assert!(
+        !node.bloom_state.needs_update(&keep_peer),
+        "removing a filterless peer must not mark every remaining peer dirty for bloom fanout"
+    );
+    assert_eq!(
+        node.refresh_dataplane_fsp_owner_routes_after_fmp_owner_update(&transient_addr),
+        0,
+        "removing an FMP owner must not rescan unrelated unresolved FSP owners"
+    );
+}
+
 include!("route_metrics_loss.rs");
 include!("route_metrics_affinity.rs");
 
