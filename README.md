@@ -25,6 +25,13 @@ packet buffers and session state resident, batches I/O and cryptography, reuses
 packet storage, and avoids packet-by-packet queue hops, allocations, copies,
 and repeated lookups.
 
+Wire compatibility with the [original FIPS](https://github.com/jmcorgan/fips)
+daemon (`master`, current Noise IK/XK protocol) — covering multipath peering,
+direct and transit-routed FSP datagrams, and session rekey — is tested live in
+[`crates/fips-core/src/endpoint/tests/upstream.rs`](crates/fips-core/src/endpoint/tests/upstream.rs)
+using the pinned harness in
+[`scripts/upstream-interop/run.sh`](scripts/upstream-interop/run.sh).
+
 > FIPS is under active development. The protocol and APIs are not yet stable.
 > See [Status & Roadmap](#status--roadmap) below.
 
