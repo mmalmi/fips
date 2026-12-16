@@ -4,6 +4,24 @@
 # This script is executed by /etc/rc.d/S19sysctl on first boot and
 # then deleted by the UCI defaults mechanism.
 
+# checked_commit <config> <copy>: save the staged uci configuration <config>
+# and check that the file now holds it. On a full overlay uci commit can exit
+# 0 after writing a truncated or empty file and dropping the staged changes.
+# Returns 0 when saved, 1 when it could not be saved and is still staged, and
+# 2 when the file no longer holds it.
+checked_commit() {
+	local config="$1" copy="$2"
+	uci -q export "$config" > "$copy.staged" 2>/dev/null || return 1
+	[ -e "$copy" ] || cp "$copy.staged" "$copy" 2>/dev/null
+	uci commit "$config" || return 1
+	if uci -q export "$config" > "$copy.now" 2>/dev/null && cmp -s "$copy.staged" "$copy.now"; then
+		rm -f "$copy.staged" "$copy.now" "$copy"
+		return 0
+	fi
+	rm -f "$copy.staged" "$copy.now"
+	return 2
+}
+
 # ---------------------------------------------------------------------------
 # 1. Kernel modules
 # ---------------------------------------------------------------------------
@@ -54,7 +72,13 @@ if [ "$FOUND" = "0" ]; then
 	uci set "firewall.@include[-1].reload=1"
 fi
 
-uci commit firewall
+checked_commit firewall /tmp/fips-firewall.uci
+saved=$?
+if [ "$saved" = 2 ]; then
+	logger -t fips "uci commit firewall did not match staged config (full overlay?); restore from /tmp/fips-firewall.uci"
+elif [ "$saved" != 0 ]; then
+	logger -t fips "uci commit firewall failed; firewall changes remain staged"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. dnsmasq UCI registration
@@ -68,7 +92,13 @@ uci -q del_list dhcp.@dnsmasq[0].server="/fips/::1#5354" 2>/dev/null || true
 uci add_list dhcp.@dnsmasq[0].server="/fips/::1#5354"
 uci -q del_list dhcp.@dnsmasq[0].rebind_domain="fips" 2>/dev/null || true
 uci add_list dhcp.@dnsmasq[0].rebind_domain="fips"
-uci commit dhcp
+checked_commit dhcp /tmp/fips-dhcp.uci
+saved=$?
+if [ "$saved" = 2 ]; then
+	logger -t fips "uci commit dhcp did not match staged config (full overlay?); restore from /tmp/fips-dhcp.uci"
+elif [ "$saved" != 0 ]; then
+	logger -t fips "uci commit dhcp failed; .fips forwarding was not registered"
+fi
 
 # ---------------------------------------------------------------------------
 # 4. Gateway prerequisites

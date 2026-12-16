@@ -86,7 +86,9 @@ impl Node {
                 // Keep ownership until transport cleanup completes, just as
                 // for a rejected ready carrier. Shared paths remain owned.
                 self.retire_connection_preparation(link).await;
-                self.schedule_retry(peer, Self::now_ms());
+                if !self.dial_round_open(&peer, None) {
+                    self.schedule_retry(peer, Self::now_ms());
+                }
                 continue;
             }
             // DNS can reveal that this preparation duplicates an existing
@@ -125,7 +127,9 @@ impl Node {
                 let peer = *pending.peer_identity.node_addr();
                 self.retire_connection_preparation(link).await;
                 warn!(link_id = %link, %error, "Rejected prepared handshake before Noise allocation");
-                self.schedule_retry_after_error(peer, Self::now_ms(), &error);
+                if !self.dial_round_open(&peer, None) {
+                    self.schedule_retry_after_error(peer, Self::now_ms(), &error);
+                }
                 continue;
             }
             let pending = self.pending_connects.remove(i);
@@ -159,11 +163,10 @@ impl Node {
                     "Failed to start handshake after transport connect"
                 );
                 // start_handshake already retires failed Noise/link state.
-                self.schedule_retry_after_error(
-                    *pending.peer_identity.node_addr(),
-                    Self::now_ms(),
-                    &e,
-                );
+                let peer = *pending.peer_identity.node_addr();
+                if !self.dial_round_open(&peer, None) {
+                    self.schedule_retry_after_error(peer, Self::now_ms(), &e);
+                }
             }
         }
     }

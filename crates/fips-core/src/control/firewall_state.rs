@@ -31,6 +31,10 @@ impl FilterState {
 pub struct FilterClassifier {
     #[cfg(any(test, target_os = "linux"))]
     rules: Option<Vec<Rule>>,
+    /// Interfaces fw4's `input` chain hands to its `fips` zone, read only when
+    /// `inet fips` is absent. The zone's own rules are not inspected.
+    #[cfg(any(test, target_os = "linux"))]
+    zone: Vec<String>,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -81,16 +85,30 @@ impl FilterClassifier {
         Self {
             #[cfg(any(test, target_os = "linux"))]
             rules: None,
+            #[cfg(any(test, target_os = "linux"))]
+            zone: Vec::new(),
         }
     }
 
     #[cfg(target_os = "linux")]
     pub fn query() -> Self {
-        let Some(json) = run_nft_list() else {
-            return Self::no_firewall();
-        };
+        if let Some(json) = run_nft_list(&["table", "inet", "fips"]) {
+            return Self {
+                rules: Some(parse_inbound_rules(&json)),
+                zone: Vec::new(),
+            };
+        }
+        match run_nft_list(&["chain", "inet", "fw4", "input"]) {
+            Some(json) => Self::from_fw4(&json),
+            None => Self::no_firewall(),
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux"))]
+    fn from_fw4(json: &Value) -> Self {
         Self {
-            rules: Some(parse_inbound_rules(&json)),
+            rules: None,
+            zone: parse_fw4_fips_zone_ifaces(json),
         }
     }
 
@@ -102,7 +120,7 @@ impl FilterClassifier {
     pub fn is_active(&self) -> bool {
         #[cfg(any(test, target_os = "linux"))]
         {
-            self.rules.is_some()
+            self.rules.is_some() || !self.zone.is_empty()
         }
         #[cfg(not(any(test, target_os = "linux")))]
         {
@@ -119,8 +137,11 @@ impl FilterClassifier {
 
         #[cfg(any(test, target_os = "linux"))]
         {
-            let Some(rules) = &self.rules else {
-                return FilterState::NoFirewall;
+            let rules = match &self.rules {
+                None if self.zone.is_empty() => return FilterState::NoFirewall,
+                // fw4's fips zone filters the TUN by rules not read here.
+                None => return FilterState::Unknown,
+                Some(rules) => rules,
             };
 
             let mut saw_unknown_for_port = false;
@@ -193,11 +214,12 @@ fn rule_might_reference_port(rule: &Rule, proto: Proto, port: u16) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn run_nft_list() -> Option<Value> {
+fn run_nft_list(what: &[&str]) -> Option<Value> {
     use std::process::Command;
 
     let output = Command::new("nft")
-        .args(["-j", "list", "table", "inet", "fips"])
+        .args(["-j", "list"])
+        .args(what)
         .output()
         .ok()?;
 
@@ -206,6 +228,63 @@ fn run_nft_list() -> Option<Value> {
     }
 
     serde_json::from_slice::<Value>(&output.stdout).ok()
+}
+
+/// Interfaces fw4's `input` chain dispatches unconditionally to `input_fips`.
+///
+/// A rule with any further match, wildcard (`*`), or named set (`@name`) is not
+/// counted as covering the TUN cleanly.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_fw4_fips_zone_ifaces(json: &Value) -> Vec<String> {
+    let Some(entries) = json.get("nftables").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for rule in entries.iter().filter_map(|entry| entry.get("rule")) {
+        if rule.get("table").and_then(|v| v.as_str()) != Some("fw4")
+            || rule.get("chain").and_then(|v| v.as_str()) != Some("input")
+        {
+            continue;
+        }
+        let Some(exprs) = rule.get("expr").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let [first, second] = exprs.as_slice() else {
+            continue;
+        };
+        let target = second
+            .get("jump")
+            .and_then(|j| j.get("target"))
+            .and_then(|t| t.as_str());
+        let Some(m) = first.get("match") else {
+            continue;
+        };
+        let is_iifname = m
+            .get("left")
+            .and_then(|l| l.get("meta"))
+            .and_then(|meta| meta.get("key"))
+            .and_then(|k| k.as_str())
+            == Some("iifname");
+        if target != Some("input_fips")
+            || m.get("op").and_then(|v| v.as_str()) != Some("==")
+            || !is_iifname
+        {
+            continue;
+        }
+        let right = m.get("right").unwrap_or(&Value::Null);
+        let listed = match right.get("set").and_then(|v| v.as_array()) {
+            Some(set) => set.iter().collect::<Vec<_>>(),
+            None => vec![right],
+        };
+        names.extend(
+            listed
+                .into_iter()
+                .filter_map(|v| v.as_str())
+                .filter(|name| !name.contains('*') && !name.starts_with('@'))
+                .map(str::to_string),
+        );
+    }
+    names
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -342,6 +421,7 @@ mod tests {
         });
         FilterClassifier {
             rules: Some(parse_inbound_rules(&nft_json)),
+            zone: Vec::new(),
         }
     }
 
@@ -560,5 +640,106 @@ mod tests {
             ]
         ]));
         assert_eq!(classifier.classify(Proto::Tcp, 22), FilterState::Accept);
+    }
+
+    #[test]
+    fn fw4_fips_zone_reports_active_and_unknown_without_inet_fips_table() {
+        let fw4_json = json!({
+            "nftables": [
+                {"rule": {
+                    "family": "inet",
+                    "table": "fw4",
+                    "chain": "input",
+                    "expr": [
+                        {"match": {
+                            "op": "==",
+                            "left": {"meta": {"key": "iifname"}},
+                            "right": "fips0"
+                        }},
+                        {"jump": {"target": "input_fips"}}
+                    ]
+                }}
+            ]
+        });
+        let classifier = FilterClassifier::from_fw4(&fw4_json);
+        assert!(classifier.is_active());
+        assert_eq!(classifier.classify(Proto::Tcp, 22), FilterState::Unknown);
+        assert_eq!(classifier.classify(Proto::Udp, 5353), FilterState::Unknown);
+    }
+
+    #[test]
+    fn fw4_fips_zone_accepts_device_set_and_ignores_other_zones_or_extra_matches() {
+        let multi = json!({
+            "nftables": [
+                {"rule": {
+                    "family": "inet",
+                    "table": "fw4",
+                    "chain": "input",
+                    "expr": [
+                        {"match": {
+                            "op": "==",
+                            "left": {"meta": {"key": "iifname"}},
+                            "right": {"set": ["fips0", "fips1"]}
+                        }},
+                        {"jump": {"target": "input_fips"}}
+                    ]
+                }}
+            ]
+        });
+        let classifier = FilterClassifier::from_fw4(&multi);
+        assert!(classifier.is_active());
+        assert_eq!(classifier.zone, vec!["fips0", "fips1"]);
+
+        let ignored = json!({
+            "nftables": [
+                {"rule": {
+                    "family": "inet",
+                    "table": "fw4",
+                    "chain": "input",
+                    "expr": [
+                        {"match": {
+                            "op": "==",
+                            "left": {"meta": {"key": "iifname"}},
+                            "right": "br-lan"
+                        }},
+                        {"jump": {"target": "input_lan"}}
+                    ]
+                }},
+                {"rule": {
+                    "family": "inet",
+                    "table": "fw4",
+                    "chain": "input",
+                    "expr": [
+                        {"match": {
+                            "op": "==",
+                            "left": {"meta": {"key": "nfproto"}},
+                            "right": "ipv6"
+                        }},
+                        {"match": {
+                            "op": "==",
+                            "left": {"meta": {"key": "iifname"}},
+                            "right": "fips0"
+                        }},
+                        {"jump": {"target": "input_fips"}}
+                    ]
+                }},
+                {"rule": {
+                    "family": "inet",
+                    "table": "fw4",
+                    "chain": "input",
+                    "expr": [
+                        {"match": {
+                            "op": "==",
+                            "left": {"meta": {"key": "iifname"}},
+                            "right": "fips*"
+                        }},
+                        {"jump": {"target": "input_fips"}}
+                    ]
+                }}
+            ]
+        });
+        let classifier = FilterClassifier::from_fw4(&ignored);
+        assert!(!classifier.is_active());
+        assert_eq!(classifier.classify(Proto::Tcp, 22), FilterState::NoFirewall);
     }
 }

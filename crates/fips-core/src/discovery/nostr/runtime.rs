@@ -140,6 +140,21 @@ fn endpoint_summary(endpoints: &[OverlayEndpointAdvert]) -> String {
 }
 
 fn is_unroutable_direct_advert_ip(ip: std::net::IpAddr) -> bool {
+    if let std::net::IpAddr::V6(v6) = ip {
+        let s = v6.segments();
+        let compatible = s[..6] == [0; 6];
+        let translated = s[..4] == [0; 4] && s[4] == 0xffff && s[5] == 0;
+        if compatible || translated {
+            return true;
+        }
+        let nat64 = s[..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+        if let Some(v4) = v6.to_ipv4_mapped().or(nat64.then(|| {
+            let o = v6.octets();
+            std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15])
+        })) {
+            return is_unroutable_direct_advert_ip(std::net::IpAddr::V4(v4));
+        }
+    }
     match ip.to_canonical() {
         std::net::IpAddr::V4(v4) => {
             v4.octets()[0] == 0
@@ -186,13 +201,15 @@ fn numeric_label(label: &str) -> bool {
 /// label. A host that ends in a number is an IPv4 address in another
 /// spelling (`127.1`, `2130706433`, `0x7f000001`, `010.0.0.1`), which the
 /// system resolver turns into an address without asking DNS, so it is
-/// refused rather than judged.
+/// refused rather than judged. A bracketed host with a zone index is
+/// refused, whatever the index.
 fn dial_host(host: &str) -> bool {
     let host = host.trim();
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        return inner
-            .parse::<std::net::Ipv6Addr>()
-            .is_ok_and(|ip| !is_unroutable_direct_advert_ip(ip.into()));
+        return !inner.contains('%')
+            && inner
+                .parse::<std::net::Ipv6Addr>()
+                .is_ok_and(|ip| !is_unroutable_direct_advert_ip(ip.into()));
     }
     if host.contains(['[', ']']) {
         return false;
@@ -239,9 +256,12 @@ pub(super) fn endpoint_advert_is_publicly_usable(endpoint: &OverlayEndpointAdver
                 let Some((host, port)) = addr.rsplit_once(':') else {
                     return false;
                 };
-                return port.parse::<u16>().is_ok_and(|p| p != 0) && dial_host(host);
+                return port.trim().parse::<u16>().is_ok_and(|p| p != 0) && dial_host(host);
             };
-            socket_addr.port() != 0 && !is_unroutable_direct_advert_ip(socket_addr.ip())
+            // Judge the zone from the text: the parser reads `%0` as scope id 0,
+            // the same value an unzoned address carries.
+            let zoned = addr.contains('%');
+            socket_addr.port() != 0 && !zoned && !is_unroutable_direct_advert_ip(socket_addr.ip())
         }
         super::types::OverlayTransportKind::Tor => {
             addr.len() <= 256

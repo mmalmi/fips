@@ -12,7 +12,7 @@ volume=$3
 docker volume inspect "$volume" >/dev/null
 logs=$(cd "$4" && pwd)
 fork=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
-[ "$(git -C "$upstream" rev-parse HEAD)" = 79ee9c2c90b683a37bfd80ac3102c06ed35d3aa8 ]
+[ "$(git -C "$upstream" rev-parse HEAD)" = 63bdafe6383fbb05bd7f065483ac04083e2b84c3 ]
 [ -z "$(git -C "$upstream" status --porcelain)" ]
 exec docker run --rm --name fips-upstream-interop-build \
     --cpus=2 --memory=6g --memory-swap=6g --pids-limit=512 \

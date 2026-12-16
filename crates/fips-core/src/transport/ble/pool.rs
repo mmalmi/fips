@@ -5,6 +5,7 @@
 //! peers over dynamically discovered ones.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use tokio::task::JoinHandle;
 
@@ -48,9 +49,44 @@ impl<S> Drop for BleConnection<S> {
     }
 }
 
+/// Each pooled link's effective MTU, readable without the pool's async lock.
+///
+/// The pool sits behind an async lock that `send_async` holds across its L2CAP
+/// write, so a synchronous reader that only tried that lock would miss a
+/// pooled link during a slow write and fall back to the configured MTU.
+/// `ConnectionPool` keeps this map updated across every insertion, eviction,
+/// and removal behind a short-held synchronous mutex.
+#[derive(Clone, Default)]
+pub(crate) struct LinkMtus(Arc<Mutex<HashMap<TransportAddr, u16>>>);
+
+impl LinkMtus {
+    pub(crate) fn get(&self, addr: &TransportAddr) -> Option<u16> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(addr)
+            .copied()
+    }
+
+    fn insert(&self, addr: TransportAddr, mtu: u16) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(addr, mtu);
+    }
+
+    fn remove(&self, addr: &TransportAddr) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(addr);
+    }
+}
+
 /// Connection pool managing BLE connections with priority eviction.
 pub struct ConnectionPool<S> {
     connections: HashMap<TransportAddr, BleConnection<S>>,
+    mtus: LinkMtus,
     max_connections: usize,
 }
 
@@ -59,8 +95,14 @@ impl<S> ConnectionPool<S> {
     pub fn new(max_connections: usize) -> Self {
         Self {
             connections: HashMap::new(),
+            mtus: LinkMtus::default(),
             max_connections,
         }
+    }
+
+    /// Share a synchronous read handle to the pooled links' effective MTUs.
+    pub(crate) fn mtus(&self) -> LinkMtus {
+        self.mtus.clone()
     }
 
     /// Get the number of active connections.
@@ -124,27 +166,34 @@ impl<S> ConnectionPool<S> {
     ) -> Result<Option<TransportAddr>, TransportError> {
         use std::collections::hash_map::Entry;
 
+        let effective_mtu = conn.effective_mtu();
+
         // Already connected — replace
         if let Entry::Occupied(mut e) = self.connections.entry(addr.clone()) {
             e.insert(conn);
+            self.mtus.insert(addr, effective_mtu);
             return Ok(None);
         }
 
         // Room available
         if !self.is_full() {
-            self.connections.insert(addr, conn);
+            self.connections.insert(addr.clone(), conn);
+            self.mtus.insert(addr, effective_mtu);
             return Ok(None);
         }
 
         // Pool full — try eviction
         let evicted = self.find_eviction_candidate(conn.is_static)?;
         self.connections.remove(&evicted);
-        self.connections.insert(addr, conn);
+        self.mtus.remove(&evicted);
+        self.connections.insert(addr.clone(), conn);
+        self.mtus.insert(addr, effective_mtu);
         Ok(Some(evicted))
     }
 
     /// Remove a connection by address.
     pub fn remove(&mut self, addr: &TransportAddr) -> Option<BleConnection<S>> {
+        self.mtus.remove(addr);
         self.connections.remove(addr)
     }
 

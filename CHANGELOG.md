@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Backport selected fixes from `jmcorgan/fips` reviewed through `63bdafe63`:
+  - Reject IPv6 zone indices (including `%0`) and unroutable embedded-IPv4 forms (`::/96`, `::ffff:0:0:0/96`, `64:ff9b::/96`) in Nostr discovery adverts.
+  - Keep a lock-free BLE `link_mtu` map alongside `ConnectionPool` so active L2CAP writes do not cause `link_mtu` to fall back to the 2048 B default.
+  - Count multi-address outbound handshake attempts once per dial round rather than once per leg.
+  - Filter gateway conntrack dumps to the configured virtual IP pool prefix and replace `rustables` (`bindgen`/`libclang`) with a direct nftables netlink encoder.
+  - Recognize OpenWrt `fw4` `input_fips` zones in `firewall_state`, mount `/run` as tmpfs when absent in the OpenWrt init script, and guard `uci commit` against full overlays in `90-fips-setup`.
+  - Update locked crates for security advisories (`serde_json`, `url`, `rustls-webpki`, `lru`, `rustix`, `pin-project-lite`, `negentropy`) and refresh the pinned upstream interoperability harness to `63bdafe63`.
+
 ## [0.4.127] - 2026-12-04
 
 - Optimize high-peer seed dataplane and control-plane hot paths: inline small-packet AEAD (`<= 512 B`, up to 8 inline per idle chunk), exact FMP/FSP headroom framing, O(1) `Dataplane::has_runnable_work` and lock-free `DeferredRawIngressCache`, per-shard MMP deadlines, single-pass `min_fsp_rx_ages_by_next_hop`, and reverse-indexed FSP owner route updates.

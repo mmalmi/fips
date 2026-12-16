@@ -2,7 +2,8 @@
 use super::*;
 use std::{
     fs::File,
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
@@ -15,24 +16,180 @@ impl Drop for Process {
     }
 }
 
+/// Write an upstream `fips.key` (mode `0600`) beside its config file.
+/// Upstream v0.6.0+ no longer reads inline `node.identity.nsec` in YAML.
+fn write_upstream_key(dir: &Path, secret_hex: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    let key_path = dir.join("fips.key");
+    std::fs::write(&key_path, format!("{secret_hex}\n")).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires FIPS_UPSTREAM_BIN and FIPS_INTEROP_LOG_DIR (works on macOS and Linux)"]
+async fn fork_endpoints_route_and_rekey_through_upstream_multipath_daemon() {
+    let daemon_path = std::env::var_os("FIPS_UPSTREAM_BIN").expect("upstream daemon path");
+    let logs =
+        PathBuf::from(std::env::var_os("FIPS_INTEROP_LOG_DIR").expect("retained log directory"))
+            .join("fork-pair-via-upstream");
+    std::fs::create_dir_all(&logs).unwrap();
+    // Keep Unix socket paths well under macOS's 104-byte SUN_LEN limit
+    // (upstream also binds `<stem>-ipv6tun.<ext>` beside the control socket).
+    let directory = tempfile::Builder::new()
+        .prefix("fu-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let router_dir = directory.path().join("r");
+    write_upstream_key(&router_dir, &"25".repeat(32));
+    let control = router_dir.join("c.sock");
+    let router_identity = crate::Identity::from_secret_str(&"25".repeat(32)).unwrap();
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let router_address = socket.local_addr().unwrap();
+    drop(socket);
+    let config_path = router_dir.join("fips.yaml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "node:\n  path:\n    enabled: true\n  identity:\n    persistent: true\n  control:\n    enabled: true\n    socket_path: '{}'\n  rendezvous:\n    nostr:\n      enabled: false\n    lan:\n      enabled: false\ntun:\n  enabled: false\ndns:\n  enabled: false\ntransports:\n  udp:\n    bind_addr: '{}'\n    mtu: 1472\n",
+            control.display(),
+            router_address,
+        ),
+    )
+    .unwrap();
+    let log = File::create(logs.join("upstream-router.log")).unwrap();
+    let mut daemon = Process(
+        Command::new(&daemon_path)
+            .arg("--config")
+            .arg(&config_path)
+            .env("RUST_LOG", "debug")
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !control.exists() {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "upstream daemon exited; inspect retained log"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("upstream control startup");
+
+    let make_endpoint = |secret_byte: &str, after_messages: u64| {
+        let cfg: Config = serde_yaml::from_str(&format!(
+            "node:\n  rekey:\n    after_messages: {after_messages}\n  identity:\n    nsec: '{}'\n  discovery:\n    nostr:\n      enabled: false\n    lan:\n      enabled: false\n    local:\n      enabled: false\ntransports:\n  udp:\n    bind_addr: '127.0.0.1:0'\n    mtu: 1472\npeers:\n  - npub: '{}'\n    addresses:\n      - transport: udp\n        addr: '{}'\n",
+            secret_byte.repeat(32),
+            router_identity.npub(),
+            router_address,
+        ))
+        .unwrap();
+        async move {
+            FipsEndpoint::builder()
+                .config(cfg)
+                .without_system_tun()
+                .bind()
+                .await
+                .unwrap()
+        }
+    };
+
+    let ep_a = make_endpoint("35", 16).await;
+    let ep_b = make_endpoint("36", 65536).await;
+    ep_a.register_service(4701).await.unwrap();
+    ep_b.register_service(4702).await.unwrap();
+
+    for ep in [&ep_a, &ep_b] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !ep
+                .peers()
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.npub == router_identity.npub() && p.connected)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fork endpoint link handshake with upstream multipath daemon");
+    }
+
+    let peer_b = PeerIdentity::from_npub(&ep_b.npub()).unwrap();
+    let peer_a = PeerIdentity::from_npub(&ep_a.npub()).unwrap();
+    for sequence in 0u16..32 {
+        let payload = format!("fork-pair-via-upstream {sequence}").into_bytes();
+        ep_a.send_datagram(peer_b, 4701, 4702, payload.clone())
+            .await
+            .unwrap();
+        let mut at_b = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            ep_b.recv_service_datagram_batch_into(&mut at_b, 1),
+        )
+        .await
+        .expect("upstream transit A->B timed out")
+        .unwrap();
+        assert_eq!(at_b.len(), 1);
+        assert_eq!(at_b[0].source_peer, peer_a);
+        assert_eq!(at_b[0].data.as_slice(), payload);
+
+        ep_b.send_datagram(peer_a, 4702, 4701, payload.clone())
+            .await
+            .unwrap();
+        let mut at_a = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            ep_a.recv_service_datagram_batch_into(&mut at_a, 1),
+        )
+        .await
+        .expect("upstream transit B->A timed out")
+        .unwrap();
+        assert_eq!(at_a.len(), 1);
+        assert_eq!(at_a[0].source_peer, peer_b);
+        assert_eq!(at_a[0].data.as_slice(), payload);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    assert!(
+        !ep_a
+            .peers()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.npub == ep_b.npub() && p.connected),
+        "endpoints must remain routed through the unmodified upstream daemon"
+    );
+    ep_a.shutdown().await.unwrap();
+    ep_b.shutdown().await.unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[tokio::test]
 #[ignore = "requires FIPS_UPSTREAM_BIN, FIPS_UPSTREAM_ECHO and FIPS_INTEROP_LOG_DIR"]
 async fn upstream_udp_service_round_trip() {
     run_interop(false, false, false).await;
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[tokio::test]
 #[ignore = "requires pinned upstream daemon, echo, client and retained logs"]
 async fn upstream_initiates_and_rekeys_with_multipath_enabled() {
     run_interop(true, true, false).await;
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 #[tokio::test]
 #[ignore = "requires pinned upstream daemon, echo and retained logs"]
 async fn upstream_routes_service_datagrams_and_rekey() {
     run_interop(false, false, true).await;
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 async fn run_interop(upstream_initiates: bool, multipath: bool, routed: bool) {
     let daemon_path = std::env::var_os("FIPS_UPSTREAM_BIN").expect("upstream daemon path");
     let echo = std::env::var_os("FIPS_UPSTREAM_ECHO").expect("upstream native echo path");
@@ -46,20 +203,25 @@ async fn run_interop(upstream_initiates: bool, multipath: bool, routed: bool) {
                 "fork-initiates"
             });
     std::fs::create_dir_all(&logs).unwrap();
-    let directory = tempfile::tempdir().unwrap();
-    let api = directory.path().join("api.sock");
-    let control = directory.path().join("control.sock");
+    let directory = tempfile::Builder::new()
+        .prefix("fu-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let daemon_dir = directory.path().join("d");
+    write_upstream_key(&daemon_dir, &"21".repeat(32));
+    let api = daemon_dir.join("a.sock");
+    let control = daemon_dir.join("c.sock");
     let identity = crate::Identity::from_secret_str(&"21".repeat(32)).unwrap();
     let peer = PeerIdentity::from_pubkey_full(identity.pubkey_full());
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let address = socket.local_addr().unwrap();
     drop(socket);
-    let config_path = directory.path().join("upstream.yaml");
+    let config_path = daemon_dir.join("fips.yaml");
     let upstream_trigger = if upstream_initiates { 16 } else { 65536 };
     let fork_trigger = if upstream_initiates { 65536 } else { 16 };
     std::fs::write(&config_path, format!(
-        "node:\n  rekey:\n    after_messages: {upstream_trigger}\n  path:\n    enabled: {multipath}\n  identity:\n    nsec: '{}'\n  control:\n    socket_path: '{}'\n  native_api:\n    enabled: true\n    socket_path: '{}'\n  rendezvous:\n    nostr:\n      enabled: false\n    lan:\n      enabled: false\ntun:\n  enabled: false\ndns:\n  enabled: false\ntransports:\n  udp:\n    bind_addr: '{}'\n    mtu: 1472\n",
-        "21".repeat(32), control.display(), api.display(), address,
+        "node:\n  rekey:\n    after_messages: {upstream_trigger}\n  path:\n    enabled: {multipath}\n  identity:\n    persistent: true\n  control:\n    socket_path: '{}'\n  native_api:\n    enabled: true\n    socket_path: '{}'\n  rendezvous:\n    nostr:\n      enabled: false\n    lan:\n      enabled: false\ntun:\n  enabled: false\ndns:\n  enabled: false\ntransports:\n  udp:\n    bind_addr: '{}'\n    mtu: 1472\n",
+        control.display(), api.display(), address,
     )).unwrap();
     let log = File::create(logs.join("upstream-daemon.log")).unwrap();
     let mut daemon = Process(
@@ -112,16 +274,18 @@ async fn run_interop(upstream_initiates: bool, multipath: bool, routed: bool) {
     .expect("upstream service startup");
     let mut router = None;
     let (neighbor_npub, neighbor_address) = if routed {
+        let router_dir = directory.path().join("r");
+        write_upstream_key(&router_dir, &"22".repeat(32));
         let router_identity = crate::Identity::from_secret_str(&"22".repeat(32)).unwrap();
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let router_address = socket.local_addr().unwrap();
         drop(socket);
-        let router_api = directory.path().join("router-api.sock");
-        let router_control = directory.path().join("router-control.sock");
-        let router_config = directory.path().join("router.yaml");
+        let router_api = router_dir.join("a.sock");
+        let router_control = router_dir.join("c.sock");
+        let router_config = router_dir.join("fips.yaml");
         std::fs::write(&router_config, format!(
-            "node:\n  identity:\n    nsec: '{}'\n  control:\n    socket_path: '{}'\n  native_api:\n    enabled: true\n    socket_path: '{}'\n  rendezvous:\n    nostr:\n      enabled: false\n    lan:\n      enabled: false\ntun:\n  enabled: false\ndns:\n  enabled: false\ntransports:\n  udp:\n    bind_addr: '{}'\n    mtu: 1472\npeers:\n  - npub: '{}'\n    addresses:\n      - transport: udp\n        addr: '{}'\n",
-            "22".repeat(32), router_control.display(), router_api.display(),
+            "node:\n  identity:\n    persistent: true\n  control:\n    socket_path: '{}'\n  native_api:\n    enabled: true\n    socket_path: '{}'\n  rendezvous:\n    nostr:\n      enabled: false\n    lan:\n      enabled: false\ntun:\n  enabled: false\ndns:\n  enabled: false\ntransports:\n  udp:\n    bind_addr: '{}'\n    mtu: 1472\npeers:\n  - npub: '{}'\n    addresses:\n      - transport: udp\n        addr: '{}'\n",
+            router_control.display(), router_api.display(),
             router_address, identity.npub(), address,
         )).unwrap();
         let log = File::create(logs.join("upstream-router.log")).unwrap();
@@ -152,7 +316,7 @@ async fn run_interop(upstream_initiates: bool, multipath: bool, routed: bool) {
         (identity.npub(), address)
     };
     let config: Config = serde_yaml::from_str(&format!(
-        "node:\n  rekey:\n    after_messages: {fork_trigger}\n  identity:\n    nsec: '{}'\n  discovery:\n    nostr:\n      enabled: false\n    local:\n      enabled: false\ntransports:\n  udp:\n    bind_addr: '127.0.0.1:0'\n    mtu: 1472\npeers:\n  - npub: '{}'\n    addresses:\n      - transport: udp\n        addr: '{}'\n",
+        "node:\n  rekey:\n    after_messages: {fork_trigger}\n  identity:\n    nsec: '{}'\n  discovery:\n    nostr:\n      enabled: false\n    lan:\n      enabled: false\n    local:\n      enabled: false\ntransports:\n  udp:\n    bind_addr: '127.0.0.1:0'\n    mtu: 1472\npeers:\n  - npub: '{}'\n    addresses:\n      - transport: udp\n        addr: '{}'\n",
         "31".repeat(32), neighbor_npub, neighbor_address,
     )).unwrap();
     let endpoint = FipsEndpoint::builder()

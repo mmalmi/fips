@@ -446,3 +446,67 @@ fn test_tiebreaker_convention() {
     // Smaller node accepting from larger → drops inbound (outbound wins)
     // This means: smaller always uses outbound, larger always uses inbound
 }
+
+#[tokio::test]
+async fn test_link_mtu_reads_without_pool_lock_and_tracks_removal_and_eviction() {
+    let io = MockBleIo::new("hci0", test_addr(1));
+    let (tx, _rx) = crate::transport::packet_channel(16);
+    let config = BleConfig {
+        mtu: Some(2048),
+        max_connections: Some(1),
+        ..BleConfig::default()
+    };
+    let transport = BleTransport::new(TransportId::new(1), None, config, io, tx);
+    let addr_a = test_addr(2).to_transport_addr();
+    let addr_b = test_addr(3).to_transport_addr();
+
+    assert_eq!(transport.link_mtu(&addr_a), 2048);
+
+    let (stream_a, _peer_a) = io::MockBleStream::pair(test_addr(1), test_addr(2), 512);
+    let (stream_b, _peer_b) = io::MockBleStream::pair(test_addr(1), test_addr(3), 768);
+    {
+        let mut pool = transport.pool.lock().await;
+        pool.insert(
+            addr_a.clone(),
+            pool::BleConnection {
+                stream: Arc::new(framing::FramedBleStream::new(stream_a, 512)),
+                recv_task: None,
+                send_mtu: 512,
+                recv_mtu: 640,
+                established_at: tokio::time::Instant::now(),
+                is_static: false,
+                addr: test_addr(2),
+                node_addr: None,
+            },
+        )
+        .unwrap();
+        // While the async pool lock is still held (as during a slow L2CAP write),
+        // link_mtu must still report the negotiated effective MTU.
+        assert_eq!(transport.link_mtu(&addr_a), 512);
+    }
+
+    {
+        let mut pool = transport.pool.lock().await;
+        let evicted = pool
+            .insert(
+                addr_b.clone(),
+                pool::BleConnection {
+                    stream: Arc::new(framing::FramedBleStream::new(stream_b, 768)),
+                    recv_task: None,
+                    send_mtu: 900,
+                    recv_mtu: 768,
+                    established_at: tokio::time::Instant::now(),
+                    is_static: false,
+                    addr: test_addr(3),
+                    node_addr: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(evicted, Some(addr_a.clone()));
+        assert_eq!(transport.link_mtu(&addr_a), 2048);
+        assert_eq!(transport.link_mtu(&addr_b), 768);
+    }
+
+    transport.close_connection_async(&addr_b).await;
+    assert_eq!(transport.link_mtu(&addr_b), 2048);
+}

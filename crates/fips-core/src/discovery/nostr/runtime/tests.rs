@@ -701,3 +701,74 @@ fn signed_rating_fact_event_with_rater(
 fn rating_fact_tag<const N: usize>(parts: [&str; N]) -> Tag {
     Tag::parse(parts).unwrap()
 }
+
+#[test]
+fn advert_endpoint_refuses_ipv6_zone_indices_including_zero() {
+    use crate::discovery::nostr::types::{OverlayEndpointAdvert, OverlayTransportKind};
+
+    for addr in [
+        "[2600::1%0]:2121",
+        "[2600::1%00]:2121",
+        "[2600::1%1]:2121",
+        "[2600::1%eth0]:2121",
+        "[::ffff:8.8.8.8%0]:2121",
+        "[::ffff:8.8.8.8%00]:2121",
+    ] {
+        for transport in [OverlayTransportKind::Udp, OverlayTransportKind::Tcp] {
+            assert!(
+                !endpoint_advert_is_publicly_usable(&OverlayEndpointAdvert {
+                    transport: transport.clone(),
+                    addr: addr.to_string(),
+                }),
+                "zoned endpoint must be refused: {transport:?} {addr}"
+            );
+        }
+    }
+
+    for addr in ["wss://[2600::1%0]:443/", "wss://[2600::1%eth0]/"] {
+        assert!(
+            !endpoint_advert_is_publicly_usable(&OverlayEndpointAdvert {
+                transport: OverlayTransportKind::WebSocket,
+                addr: addr.to_string(),
+            }),
+            "zoned websocket endpoint must be refused: {addr}"
+        );
+    }
+
+    assert!(endpoint_advert_is_publicly_usable(&OverlayEndpointAdvert {
+        transport: OverlayTransportKind::Udp,
+        addr: "[2600::1]:2121".to_string(),
+    }));
+}
+
+#[test]
+fn advert_endpoint_checks_ipv6_embedded_ipv4_forms() {
+    use crate::discovery::nostr::types::{OverlayEndpointAdvert, OverlayTransportKind};
+
+    for refused in [
+        "[::127.0.0.1]:2121",
+        "[::8.8.8.8]:2121",
+        "[::ffff:0:127.0.0.1]:2121",
+        "[::ffff:0:8.8.8.8]:2121",
+        "[64:ff9b::127.0.0.1]:2121",
+        "[64:ff9b::10.0.0.1]:2121",
+    ] {
+        assert!(
+            !endpoint_advert_is_publicly_usable(&OverlayEndpointAdvert {
+                transport: OverlayTransportKind::Udp,
+                addr: refused.to_string(),
+            }),
+            "unroutable embedded-IPv4 endpoint must be refused: {refused}"
+        );
+    }
+
+    for accepted in ["[64:ff9b::8.8.8.8]:2121", "[::ffff:8.8.8.8]:2121"] {
+        assert!(
+            endpoint_advert_is_publicly_usable(&OverlayEndpointAdvert {
+                transport: OverlayTransportKind::Udp,
+                addr: accepted.to_string(),
+            }),
+            "routable embedded-IPv4 endpoint should be accepted: {accepted}"
+        );
+    }
+}

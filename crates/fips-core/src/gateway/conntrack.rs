@@ -14,7 +14,7 @@ use netlink_packet_netfilter::{
     NetfilterHeader, NetfilterMessage, NetfilterMessageInner, NetfilterProtoFamily,
 };
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_NETFILTER};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -47,31 +47,40 @@ pub struct NetlinkConntrack;
 
 impl ConntrackQuerier for NetlinkConntrack {
     fn snapshot(&self) -> Result<ConntrackSnapshot, io::Error> {
-        let mut socket = Socket::new(NETLINK_NETFILTER)?;
-        socket.bind_auto()?;
-        socket.connect(&SocketAddr::new(0, 0))?;
-        let deadline = Instant::now() + READ_TIMEOUT;
-
-        let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-        socket.send(&dump_request(seq), 0)?;
-
-        let mut counts = HashMap::new();
-        loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .filter(|remaining| !remaining.is_zero())
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "conntrack dump timed out")
-                })?;
-            socket2::SockRef::from(&socket).set_read_timeout(Some(remaining))?;
-            // Sized by peeking first, so a large batch is not truncated.
-            let (buf, _) = socket.recv_from_full()?;
-            if count_dump(&buf, seq, &mut counts)? == DumpState::Done {
-                break;
-            }
-        }
-        Ok(ConntrackSnapshot::from_counts(counts))
+        dump_into(ConntrackSnapshot::default())
     }
+
+    fn snapshot_within(
+        &self,
+        network: Ipv6Addr,
+        prefix_len: u8,
+    ) -> Result<ConntrackSnapshot, io::Error> {
+        dump_into(ConntrackSnapshot::empty_within(network, prefix_len))
+    }
+}
+
+fn dump_into(mut snapshot: ConntrackSnapshot) -> Result<ConntrackSnapshot, io::Error> {
+    let mut socket = Socket::new(NETLINK_NETFILTER)?;
+    socket.bind_auto()?;
+    socket.connect(&SocketAddr::new(0, 0))?;
+    let deadline = Instant::now() + READ_TIMEOUT;
+
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    socket.send(&dump_request(seq), 0)?;
+
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "conntrack dump timed out"))?;
+        socket2::SockRef::from(&socket).set_read_timeout(Some(remaining))?;
+        // Sized by peeking first, so a large batch is not truncated.
+        let (buf, _) = socket.recv_from_full()?;
+        if count_dump(&buf, seq, &mut snapshot)? == DumpState::Done {
+            break;
+        }
+    }
+    Ok(snapshot)
 }
 
 /// A request for a dump of the IPv6 conntrack table.
@@ -104,7 +113,7 @@ fn dump_request(seq: u32) -> Vec<u8> {
 fn count_dump(
     buf: &[u8],
     seq: u32,
-    counts: &mut HashMap<Ipv6Addr, u32>,
+    snapshot: &mut ConntrackSnapshot,
 ) -> Result<DumpState, io::Error> {
     let mut offset = 0;
     while offset < buf.len() {
@@ -138,16 +147,16 @@ fn count_dump(
             NetlinkPayload::InnerMessage(NetfilterMessage {
                 inner: NetfilterMessageInner::Conntrack(ConntrackMessage::New(attrs)),
                 ..
-            }) => count_entry(&attrs, counts),
+            }) => count_entry(&attrs, snapshot),
             _ => {}
         }
     }
     Ok(DumpState::More)
 }
 
-/// Add one conntrack entry to the counts, once per distinct IPv6 destination
+/// Add one conntrack entry to the snapshot, once per distinct IPv6 destination
 /// among its original and reply tuples.
-fn count_entry(attrs: &[ConntrackAttribute], counts: &mut HashMap<Ipv6Addr, u32>) {
+fn count_entry(attrs: &[ConntrackAttribute], snapshot: &mut ConntrackSnapshot) {
     let mut seen = HashSet::new();
     for attr in attrs {
         let tuples = match attr {
@@ -164,7 +173,7 @@ fn count_entry(attrs: &[ConntrackAttribute], counts: &mut HashMap<Ipv6Addr, u32>
         }
     }
     for dst in seen {
-        *counts.entry(dst).or_insert(0) += 1;
+        snapshot.add_session(dst);
     }
 }
 
@@ -217,11 +226,11 @@ mod tests {
 
     #[test]
     fn interrupted_or_failed_dump_is_not_an_empty_success() {
-        let mut counts = HashMap::new();
+        let mut snapshot = ConntrackSnapshot::default();
         let mut interrupted = frame(done(), SEQ);
         interrupted[6..8].copy_from_slice(&NLM_F_DUMP_INTR.to_ne_bytes());
         assert_eq!(
-            count_dump(&interrupted, SEQ, &mut counts)
+            count_dump(&interrupted, SEQ, &mut snapshot)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Interrupted
@@ -231,7 +240,7 @@ mod tests {
         done.code = -libc::EIO;
         let failed = frame(NetlinkPayload::Done(done), SEQ);
         assert_eq!(
-            count_dump(&failed, SEQ, &mut counts)
+            count_dump(&failed, SEQ, &mut snapshot)
                 .unwrap_err()
                 .raw_os_error(),
             Some(libc::EIO)
@@ -274,10 +283,10 @@ mod tests {
         )
     }
 
-    fn count(buf: &[u8]) -> (Result<DumpState, io::Error>, HashMap<Ipv6Addr, u32>) {
-        let mut counts = HashMap::new();
-        let state = count_dump(buf, SEQ, &mut counts);
-        (state, counts)
+    fn count(buf: &[u8]) -> (Result<DumpState, io::Error>, ConntrackSnapshot) {
+        let mut snapshot = ConntrackSnapshot::default();
+        let state = count_dump(buf, SEQ, &mut snapshot);
+        (state, snapshot)
     }
 
     #[test]
@@ -288,10 +297,35 @@ mod tests {
         let (state, counts) = count(&buf);
 
         assert_eq!(state.unwrap(), DumpState::More);
-        assert_eq!(counts.get(&virtual_ip).copied(), Some(1));
+        assert_eq!(counts.sessions_for(virtual_ip), 1);
         // The reply tuple's destination is counted too, as the proc parser
         // counts every dst= on the line.
-        assert_eq!(counts.get(&v6("fd9a::2")).copied(), Some(1));
+        assert_eq!(counts.sessions_for(v6("fd9a::2")), 1);
+    }
+
+    #[test]
+    fn netlink_dump_prefix_scope_drops_unrelated_addresses_and_keeps_reply_pool_dest() {
+        let in_pool = v6("fd01::1");
+        let reply_in_pool = v6("fd01::2");
+        let unrelated = v6("2001:db8::99");
+        let mut buf = frame(NetlinkPayload::from(client_flow(in_pool)), SEQ);
+        buf.extend(frame(
+            NetlinkPayload::from(entry(
+                tuple(v6("2001:db8::1"), unrelated),
+                tuple(v6("2001:db8::2"), reply_in_pool),
+            )),
+            SEQ,
+        ));
+
+        let mut snapshot = ConntrackSnapshot::empty_within(v6("fd01::"), 112);
+        let state = count_dump(&buf, SEQ, &mut snapshot).unwrap();
+
+        assert_eq!(state, DumpState::More);
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot.sessions_for(in_pool), 1);
+        assert_eq!(snapshot.sessions_for(reply_in_pool), 1);
+        assert_eq!(snapshot.sessions_for(v6("fd9a::2")), 0);
+        assert_eq!(snapshot.sessions_for(unrelated), 0);
     }
 
     #[test]
@@ -302,7 +336,7 @@ mod tests {
 
         let (_, counts) = count(&buf);
 
-        assert_eq!(counts.get(&addr).copied(), Some(1));
+        assert_eq!(counts.sessions_for(addr), 1);
     }
 
     #[test]
@@ -316,8 +350,8 @@ mod tests {
         let (state, counts) = count(&buf);
 
         assert_eq!(state.unwrap(), DumpState::More);
-        assert_eq!(counts.get(&virtual_ip).copied(), Some(2));
-        assert_eq!(counts.get(&other).copied(), Some(1));
+        assert_eq!(counts.sessions_for(virtual_ip), 2);
+        assert_eq!(counts.sessions_for(other), 1);
     }
 
     #[test]
@@ -350,7 +384,7 @@ mod tests {
         let (state, counts) = count(&buf);
 
         assert_eq!(state.unwrap(), DumpState::Done);
-        assert_eq!(counts.get(&virtual_ip).copied(), Some(1));
+        assert_eq!(counts.sessions_for(virtual_ip), 1);
     }
 
     #[test]
@@ -381,7 +415,7 @@ mod tests {
             DumpState::More,
             "another request's end of dump does not end this one"
         );
-        assert_eq!(counts.get(&virtual_ip).copied(), Some(1));
+        assert_eq!(counts.sessions_for(virtual_ip), 1);
     }
 
     #[test]

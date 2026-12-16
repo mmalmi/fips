@@ -857,4 +857,83 @@ async fn process_packet_ignores_punch_and_non_fmp_noise_for_bootstrap_cooldown()
     );
 }
 
+#[tokio::test]
+async fn multi_address_handshake_timeout_counts_once_per_dial_round() {
+    let peer = Identity::generate();
+    let peer_identity = PeerIdentity::from_pubkey_full(peer.pubkey_full());
+    let peer_node_addr = *peer_identity.node_addr();
+
+    let mut peer_config = crate::config::PeerConfig::new(peer.npub(), "udp", "10.0.0.2:2121");
+    peer_config
+        .addresses
+        .push(crate::config::PeerAddress::new("udp", "10.0.0.3:2121"));
+    peer_config.auto_reconnect = false;
+
+    let mut config = Config::new();
+    config.node.retry.max_retries = 2;
+    config.node.rate_limit.handshake_timeout_secs = 5;
+    config.peers.push(peer_config);
+
+    let mut node = Node::new(config).unwrap();
+    let now_ms = Node::now_ms();
+    let stale_ms = now_ms.saturating_sub(10_000);
+
+    // Round 1: two outbound legs time out in the same sweep -> counts as 1 retry.
+    node.add_connection(PeerConnection::outbound(
+        LinkId::new(10),
+        peer_identity,
+        stale_ms,
+    ))
+    .unwrap();
+    node.add_connection(PeerConnection::outbound(
+        LinkId::new(11),
+        peer_identity,
+        stale_ms,
+    ))
+    .unwrap();
+
+    node.check_timeouts().await;
+    let state = node
+        .retry_pending
+        .get(&peer_node_addr)
+        .expect("round 1 should schedule first retry");
+    assert_eq!(
+        state.retry_count, 1,
+        "two timed-out legs from one dial round must increment retry_count only once"
+    );
+
+    // Partial timeout while a second leg of the round is still fresh: do not count yet.
+    node.add_connection(PeerConnection::outbound(
+        LinkId::new(12),
+        peer_identity,
+        stale_ms,
+    ))
+    .unwrap();
+    node.add_connection(PeerConnection::outbound(
+        LinkId::new(13),
+        peer_identity,
+        now_ms,
+    ))
+    .unwrap();
+
+    node.check_timeouts().await;
+    assert_eq!(
+        node.retry_pending.get(&peer_node_addr).unwrap().retry_count,
+        1,
+        "early leg timeout must not count while another leg in the same round is in flight"
+    );
+
+    // Once the remaining leg fails and closes round 2, retry_count advances once.
+    node.peers
+        .get_connection_mut(&LinkId::new(13))
+        .unwrap()
+        .mark_failed();
+    node.check_timeouts().await;
+    assert_eq!(
+        node.retry_pending.get(&peer_node_addr).unwrap().retry_count,
+        2,
+        "closing the final leg of round 2 must increment retry_count to 2"
+    );
+}
+
 include!("retry_basics_tail.rs");

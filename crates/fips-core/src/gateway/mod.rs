@@ -8,4 +8,5 @@ pub mod control;
 pub mod dns;
 pub mod nat;
 pub mod net;
+mod nft;
 pub mod pool;

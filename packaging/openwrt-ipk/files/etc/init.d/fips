@@ -12,6 +12,20 @@ start_service() {
 	# Ensure TUN module is loaded before starting the daemon.
 	modprobe tun 2>/dev/null || true
 
+	# OpenWrt 24.10 and later link /run to /var/run, which is on tmpfs.
+	# Earlier releases have no /run, so mkdir would create it on flash.
+	# Mount a tmpfs there when /run is neither a link nor a mount point so
+	# /run/fips stays in memory on every release.
+	if [ ! -L /run ] && ! grep -qs '^[^ ]* /run ' /proc/mounts; then
+		mkdir -p /run
+		if ! mount -t tmpfs -o nosuid,nodev,noatime,mode=0755 tmpfs /run; then
+			logger -t fips "could not mount a tmpfs at /run; /run/fips is on the root filesystem"
+		fi
+	fi
+	mkdir -p /run/fips
+	chmod 0750 /run/fips
+	chgrp fips /run/fips 2>/dev/null || true
+
 	procd_open_instance
 	procd_set_param command "$PROG" --config "$CONFIG"
 	# Respawn: restart after 5 s, give up after 5 consecutive failures within

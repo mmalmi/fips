@@ -44,7 +44,7 @@ use addr::BleAddr;
 use discovery::DiscoveryBuffer;
 use framing::FramedBleStream;
 use io::{BleAcceptor, BleIo, BleStream};
-use pool::{BleConnection, ConnectionPool};
+use pool::{BleConnection, ConnectionPool, LinkMtus};
 use stats::BleStats;
 
 use secp256k1::XOnlyPublicKey;
@@ -96,6 +96,8 @@ pub struct BleTransport<I: BleIo> {
     io: Arc<I>,
     /// Established connection pool.
     pool: SharedBlePool<I::Stream>,
+    /// Effective MTUs of pooled links, kept by the pool and read without its lock.
+    mtus: LinkMtus,
     /// Pending connection attempts.
     connecting: Arc<Mutex<HashMap<TransportAddr, ConnectingEntry>>>,
     /// Channel for delivering received packets to Node.
@@ -131,14 +133,16 @@ impl<I: BleIo> BleTransport<I> {
         io: I,
         packet_tx: PacketTx,
     ) -> Self {
-        let max_conns = config.max_connections();
+        let pool = ConnectionPool::new(config.max_connections());
+        let mtus = pool.mtus();
         Self {
             transport_id,
             name,
             config,
             state: TransportState::Configured,
             io: Arc::new(io),
-            pool: Arc::new(Mutex::new(ConnectionPool::new(max_conns))),
+            pool: Arc::new(Mutex::new(pool)),
+            mtus,
             connecting: Arc::new(Mutex::new(HashMap::new())),
             packet_tx,
             accept_task: None,
@@ -562,14 +566,14 @@ impl<I: BleIo> BleTransport<I> {
         }
     }
 
-    /// Get the link MTU for a specific address.
+    /// Get the link MTU for a specific address: the pooled link's effective
+    /// MTU, or the configured MTU when no link is pooled there.
+    ///
+    /// Reads from the pool's synchronous MTU map rather than `try_lock`ing the
+    /// async pool lock so an in-progress L2CAP write cannot make `link_mtu`
+    /// fall back to the configured MTU.
     pub fn link_mtu(&self, addr: &TransportAddr) -> u16 {
-        if let Ok(pool) = self.pool.try_lock()
-            && let Some(conn) = pool.get(addr)
-        {
-            return conn.effective_mtu();
-        }
-        self.config.mtu()
+        self.mtus.get(addr).unwrap_or_else(|| self.config.mtu())
     }
 }
 

@@ -210,6 +210,12 @@ impl Node {
                             link_id = %link_id,
                             "Stale outbound handshake timed out while active peer is healthy; skipping retry"
                         );
+                    } else if self.dial_round_open(&node_addr, Some(link_id)) {
+                        debug!(
+                            peer = %self.peer_display_name(&node_addr),
+                            link_id = %link_id,
+                            "Outbound handshake leg timed out while another leg of the dial round is still in flight; deferring retry count"
+                        );
                     } else {
                         self.schedule_retry_after_handshake_timeout(*identity, now_ms);
                     }
@@ -221,6 +227,29 @@ impl Node {
             self.retire_connection_candidate(link_id, terminal_carrier)
                 .await;
         }
+    }
+
+    /// Whether another outbound handshake leg or pending transport connect
+    /// toward `peer` (other than `ending`) is still in flight.
+    ///
+    /// A dial round dials all of a peer's addresses together, so a failed leg
+    /// counts toward retry limits and backoff only when it closes the round.
+    pub(in crate::node) fn dial_round_open(
+        &self,
+        peer: &crate::NodeAddr,
+        ending: Option<LinkId>,
+    ) -> bool {
+        let leg_open = self.connections().any(|conn| {
+            Some(conn.link_id()) != ending
+                && conn.is_outbound()
+                && conn
+                    .expected_identity()
+                    .is_some_and(|id| id.node_addr() == peer)
+        });
+        leg_open
+            || self.pending_connects.iter().any(|pending| {
+                Some(pending.link_id) != ending && pending.peer_identity.node_addr() == peer
+            })
     }
 
     /// Remove a handshake connection and all associated state.

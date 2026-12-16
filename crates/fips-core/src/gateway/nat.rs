@@ -1,7 +1,7 @@
 //! NAT rule management.
 //!
-//! Manages nftables DNAT/SNAT rules via the rustables netlink API
-//! for translating between virtual IPs and FIPS mesh addresses.
+//! Manages nftables DNAT/SNAT rules, sent to the kernel over netfilter
+//! netlink, for translating between virtual IPs and FIPS mesh addresses.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -10,11 +10,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Instant;
 use tracing::{debug, info};
 
-use rustables::expr::{
-    Cmp, CmpOp, HighLevelPayload, IPv6HeaderField, Immediate, Masquerade, Meta, MetaType, Nat,
-    NatType, NetworkHeaderField, Register, TCPHeaderField, TransportHeaderField, UDPHeaderField,
+use super::nft::{
+    Batch, Chain, ChainKind, Expr, Field, Hook, InetHookNumber, MetaKey, MsgType, NatKind,
+    NetfilterProtoFamily, Operator, Register, Rule, Table,
 };
-use rustables::{Batch, Chain, ChainType, Hook, HookClass, MsgType, ProtocolFamily, Rule, Table};
 
 use crate::config::{PortForward, Proto};
 
@@ -114,14 +113,8 @@ pub enum NatError {
     BatchTooLarge { bytes: usize },
 }
 
-impl From<rustables::error::QueryError> for NatError {
-    fn from(e: rustables::error::QueryError) -> Self {
-        NatError::Nftables(e.to_string())
-    }
-}
-
-impl From<rustables::error::BuilderError> for NatError {
-    fn from(e: rustables::error::BuilderError) -> Self {
+impl From<super::nft::Error> for NatError {
+    fn from(e: super::nft::Error) -> Self {
         NatError::Nftables(e.to_string())
     }
 }
@@ -157,12 +150,11 @@ enum NatOp {
     LanMasquerade,
 }
 
-/// NAT rule manager using nftables via rustables netlink API.
+/// NAT rule manager using nftables over netfilter netlink.
 ///
-/// Rebuilds the entire nftables table atomically on every change to
-/// avoid relying on kernel rule handle tracking (which rustables
-/// doesn't expose). The table is small (one masquerade + two rules
-/// per mapping) so this is cheap.
+/// Rebuilds the entire nftables table atomically on every change to avoid
+/// relying on kernel rule handle tracking. The table is small (one
+/// masquerade + two rules per mapping) so this is cheap.
 pub struct NatManager {
     table: Table,
     pre_chain: Chain,
@@ -182,15 +174,15 @@ impl NatManager {
     /// Everything `new` does except sending the first rebuild, so a test can
     /// exercise the batch builder with no socket and no privileges.
     fn with_state(lan_interface: String) -> Self {
-        let table = Table::new(ProtocolFamily::Inet).with_name(TABLE_NAME);
+        let table = Table::new(NetfilterProtoFamily::Inet, TABLE_NAME);
         let pre_chain = Chain::new(&table)
             .with_name(PREROUTING_CHAIN)
-            .with_type(ChainType::Nat)
-            .with_hook(Hook::new(HookClass::PreRouting, DSTNAT_PRIORITY));
+            .with_type(ChainKind::Nat)
+            .with_hook(Hook::new(InetHookNumber::PreRouting, DSTNAT_PRIORITY));
         let post_chain = Chain::new(&table)
             .with_name(POSTROUTING_CHAIN)
-            .with_type(ChainType::Nat)
-            .with_hook(Hook::new(HookClass::PostRouting, SRCNAT_PRIORITY));
+            .with_type(ChainKind::Nat)
+            .with_hook(Hook::new(InetHookNumber::PostRouting, SRCNAT_PRIORITY));
 
         Self {
             table,
@@ -309,12 +301,7 @@ impl NatManager {
 
     /// Flush all rules and delete the nftables table.
     pub fn cleanup(self) -> Result<(), NatError> {
-        let mut batch = Batch::new();
-        batch.add(&self.table, MsgType::Del);
-        // Use the same bounded socket and acknowledgement handling as rebuilds.
-        let mut bytes = batch.finalize();
-        keep_last_ack(&mut bytes)?;
-        send_batch(&bytes)?;
+        send_batch(&self.encode_batch(&[NatOp::Table(MsgType::Del)])?)?;
 
         info!("Deleted nftables table '{TABLE_NAME}'");
         Ok(())
@@ -364,21 +351,20 @@ impl NatManager {
         vec![ops]
     }
 
-    /// Build each op into its rustables object and encode the batch.
+    /// Build each op into its nftables object and encode the batch.
     ///
     /// Only the last object before the batch end requests an
-    /// acknowledgement. rustables sets `NLM_F_ACK` on every message, and one
-    /// ack per message overflows the socket's receive buffer from about a
-    /// hundred mappings, after the kernel has already committed the batch.
-    /// The kernel reports a failing message whatever its flags, so errors
-    /// stay attributable.
+    /// acknowledgement. Requesting one ack per message overflows the socket's
+    /// receive buffer from about a hundred mappings, after the kernel has
+    /// already committed the batch. The kernel reports a failing message
+    /// whatever its flags, so errors stay attributable.
     fn encode_batch(&self, ops: &[NatOp]) -> Result<Vec<u8>, NatError> {
         let mut batch = Batch::new();
         for op in ops {
             match *op {
-                NatOp::Table(msg_type) => batch.add(&self.table, msg_type),
-                NatOp::PreChain => batch.add(&self.pre_chain, MsgType::Add),
-                NatOp::PostChain => batch.add(&self.post_chain, MsgType::Add),
+                NatOp::Table(msg_type) => batch.add_table(&self.table, msg_type),
+                NatOp::PreChain => batch.add_chain(&self.pre_chain)?,
+                NatOp::PostChain => batch.add_chain(&self.post_chain)?,
                 NatOp::FipsMasquerade => {
                     // Rewrite the source address of LAN-originated IPv6 traffic
                     // leaving fips0. Scoping to iifname == lan_interface keeps a
@@ -387,66 +373,54 @@ impl NatManager {
                     let mut lan_iface = self.lan_interface.clone().into_bytes();
                     lan_iface.push(0);
                     let rule = Rule::new(&self.post_chain)?
-                        .with_expr(Meta::new(MetaType::IifName))
-                        .with_expr(Cmp::new(CmpOp::Eq, lan_iface))
-                        .with_expr(Meta::new(MetaType::OifName))
-                        .with_expr(Cmp::new(CmpOp::Eq, b"fips0\0".to_vec()))
-                        .with_expr(Meta::new(MetaType::NfProto))
-                        .with_expr(Cmp::new(CmpOp::Eq, [libc::NFPROTO_IPV6 as u8]))
-                        .with_expr(Masquerade::default());
-                    batch.add(&rule, MsgType::Add);
+                        .with_expr(Expr::Meta(MetaKey::Iifname))
+                        .with_expr(Expr::cmp(Operator::Equal, lan_iface))
+                        .with_expr(Expr::Meta(MetaKey::Oifname))
+                        .with_expr(Expr::cmp(Operator::Equal, b"fips0\0".to_vec()))
+                        .with_expr(Expr::Meta(MetaKey::Nfproto))
+                        .with_expr(Expr::cmp(Operator::Equal, [libc::NFPROTO_IPV6 as u8]))
+                        .with_expr(Expr::Masquerade);
+                    batch.add_rule(&rule)?;
                 }
                 NatOp::Dnat(virtual_ip) => {
                     let mapping = self.mapping(virtual_ip)?;
                     let mut lan_iface = self.lan_interface.clone().into_bytes();
                     lan_iface.push(0);
                     let rule = Rule::new(&self.pre_chain)?
-                        .with_expr(Meta::new(MetaType::IifName))
-                        .with_expr(Cmp::new(CmpOp::Eq, lan_iface))
-                        .with_expr(Meta::new(MetaType::NfProto))
-                        .with_expr(Cmp::new(CmpOp::Eq, [libc::NFPROTO_IPV6 as u8]))
-                        .with_expr(
-                            HighLevelPayload::Network(NetworkHeaderField::IPv6(
-                                IPv6HeaderField::Daddr,
-                            ))
-                            .build(),
-                        )
-                        .with_expr(Cmp::new(CmpOp::Eq, mapping.virtual_ip.octets()))
-                        .with_expr(Immediate::new_data(
-                            mapping.mesh_addr.octets().to_vec(),
-                            Register::Reg1,
-                        ))
-                        .with_expr(
-                            Nat::default()
-                                .with_nat_type(NatType::DNat)
-                                .with_family(ProtocolFamily::Ipv6)
-                                .with_ip_register(Register::Reg1),
-                        );
-                    batch.add(&rule, MsgType::Add);
+                        .with_expr(Expr::Meta(MetaKey::Iifname))
+                        .with_expr(Expr::cmp(Operator::Equal, lan_iface))
+                        .with_expr(Expr::Meta(MetaKey::Nfproto))
+                        .with_expr(Expr::cmp(Operator::Equal, [libc::NFPROTO_IPV6 as u8]))
+                        .with_expr(Expr::Payload(Field::Ip6Daddr))
+                        .with_expr(Expr::cmp(Operator::Equal, mapping.virtual_ip.octets()))
+                        .with_expr(Expr::Data {
+                            value: mapping.mesh_addr.octets().to_vec(),
+                            reg: Register::Reg1,
+                        })
+                        .with_expr(Expr::Nat {
+                            kind: NatKind::Dnat,
+                            addr: Register::Reg1,
+                            port: None,
+                        });
+                    batch.add_rule(&rule)?;
                 }
                 NatOp::Snat(virtual_ip) => {
                     let mapping = self.mapping(virtual_ip)?;
                     let rule = Rule::new(&self.post_chain)?
-                        .with_expr(Meta::new(MetaType::NfProto))
-                        .with_expr(Cmp::new(CmpOp::Eq, [libc::NFPROTO_IPV6 as u8]))
-                        .with_expr(
-                            HighLevelPayload::Network(NetworkHeaderField::IPv6(
-                                IPv6HeaderField::Saddr,
-                            ))
-                            .build(),
-                        )
-                        .with_expr(Cmp::new(CmpOp::Eq, mapping.mesh_addr.octets()))
-                        .with_expr(Immediate::new_data(
-                            mapping.virtual_ip.octets().to_vec(),
-                            Register::Reg1,
-                        ))
-                        .with_expr(
-                            Nat::default()
-                                .with_nat_type(NatType::SNat)
-                                .with_family(ProtocolFamily::Ipv6)
-                                .with_ip_register(Register::Reg1),
-                        );
-                    batch.add(&rule, MsgType::Add);
+                        .with_expr(Expr::Meta(MetaKey::Nfproto))
+                        .with_expr(Expr::cmp(Operator::Equal, [libc::NFPROTO_IPV6 as u8]))
+                        .with_expr(Expr::Payload(Field::Ip6Saddr))
+                        .with_expr(Expr::cmp(Operator::Equal, mapping.mesh_addr.octets()))
+                        .with_expr(Expr::Data {
+                            value: mapping.virtual_ip.octets().to_vec(),
+                            reg: Register::Reg1,
+                        })
+                        .with_expr(Expr::Nat {
+                            kind: NatKind::Snat,
+                            addr: Register::Reg1,
+                            port: None,
+                        });
+                    batch.add_rule(&rule)?;
                 }
                 NatOp::PortForward(index) => {
                     let pf = self
@@ -458,47 +432,51 @@ impl NatManager {
                         Proto::Udp => libc::IPPROTO_UDP as u8,
                     };
                     let dport_field = match pf.proto {
-                        Proto::Tcp => TransportHeaderField::Tcp(TCPHeaderField::Dport),
-                        Proto::Udp => TransportHeaderField::Udp(UDPHeaderField::Dport),
+                        Proto::Tcp => Field::TcpDport,
+                        Proto::Udp => Field::UdpDport,
                     };
                     let target_ip = *pf.target.ip();
                     let target_port_be = pf.target.port().to_be_bytes();
 
                     let rule = Rule::new(&self.pre_chain)?
-                        .with_expr(Meta::new(MetaType::IifName))
-                        .with_expr(Cmp::new(CmpOp::Eq, b"fips0\0".to_vec()))
-                        .with_expr(Meta::new(MetaType::NfProto))
-                        .with_expr(Cmp::new(CmpOp::Eq, [libc::NFPROTO_IPV6 as u8]))
-                        .with_expr(Meta::new(MetaType::L4Proto))
-                        .with_expr(Cmp::new(CmpOp::Eq, [l4proto]))
-                        .with_expr(HighLevelPayload::Transport(dport_field).build())
-                        .with_expr(Cmp::new(CmpOp::Eq, pf.listen_port.to_be_bytes().to_vec()))
-                        .with_expr(Immediate::new_data(
-                            target_ip.octets().to_vec(),
-                            Register::Reg1,
+                        .with_expr(Expr::Meta(MetaKey::Iifname))
+                        .with_expr(Expr::cmp(Operator::Equal, b"fips0\0".to_vec()))
+                        .with_expr(Expr::Meta(MetaKey::Nfproto))
+                        .with_expr(Expr::cmp(Operator::Equal, [libc::NFPROTO_IPV6 as u8]))
+                        .with_expr(Expr::Meta(MetaKey::L4Proto))
+                        .with_expr(Expr::cmp(Operator::Equal, [l4proto]))
+                        .with_expr(Expr::Payload(dport_field))
+                        .with_expr(Expr::cmp(
+                            Operator::Equal,
+                            pf.listen_port.to_be_bytes().to_vec(),
                         ))
-                        .with_expr(Immediate::new_data(target_port_be.to_vec(), Register::Reg2))
-                        .with_expr(
-                            Nat::default()
-                                .with_nat_type(NatType::DNat)
-                                .with_family(ProtocolFamily::Ipv6)
-                                .with_ip_register(Register::Reg1)
-                                .with_port_register(Register::Reg2),
-                        );
-                    batch.add(&rule, MsgType::Add);
+                        .with_expr(Expr::Data {
+                            value: target_ip.octets().to_vec(),
+                            reg: Register::Reg1,
+                        })
+                        .with_expr(Expr::Data {
+                            value: target_port_be.to_vec(),
+                            reg: Register::Reg2,
+                        })
+                        .with_expr(Expr::Nat {
+                            kind: NatKind::Dnat,
+                            addr: Register::Reg1,
+                            port: Some(Register::Reg2),
+                        });
+                    batch.add_rule(&rule)?;
                 }
                 NatOp::LanMasquerade => {
                     let mut lan_iface = self.lan_interface.clone().into_bytes();
                     lan_iface.push(0);
                     let rule = Rule::new(&self.post_chain)?
-                        .with_expr(Meta::new(MetaType::IifName))
-                        .with_expr(Cmp::new(CmpOp::Eq, b"fips0\0".to_vec()))
-                        .with_expr(Meta::new(MetaType::OifName))
-                        .with_expr(Cmp::new(CmpOp::Eq, lan_iface))
-                        .with_expr(Meta::new(MetaType::NfProto))
-                        .with_expr(Cmp::new(CmpOp::Eq, [libc::NFPROTO_IPV6 as u8]))
-                        .with_expr(Masquerade::default());
-                    batch.add(&rule, MsgType::Add);
+                        .with_expr(Expr::Meta(MetaKey::Iifname))
+                        .with_expr(Expr::cmp(Operator::Equal, b"fips0\0".to_vec()))
+                        .with_expr(Expr::Meta(MetaKey::Oifname))
+                        .with_expr(Expr::cmp(Operator::Equal, lan_iface))
+                        .with_expr(Expr::Meta(MetaKey::Nfproto))
+                        .with_expr(Expr::cmp(Operator::Equal, [libc::NFPROTO_IPV6 as u8]))
+                        .with_expr(Expr::Masquerade);
+                    batch.add_rule(&rule)?;
                 }
             }
         }

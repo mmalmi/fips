@@ -84,7 +84,9 @@ impl Node {
             // stale-handshake sweep cannot observe the failure and schedule
             // another configured dial. Re-arm it here so relaxing a reloaded
             // ACL does not leave the peer permanently disconnected.
-            self.schedule_retry_after_handshake_timeout(peer_identity, packet.timestamp_ms);
+            if !self.dial_round_open(peer_identity.node_addr(), Some(link_id)) {
+                self.schedule_retry_after_handshake_timeout(peer_identity, packet.timestamp_ms);
+            }
             self.cleanup_stale_connection(link_id, now_ms).await;
             return;
         }

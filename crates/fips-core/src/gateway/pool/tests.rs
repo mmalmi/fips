@@ -703,3 +703,27 @@ fn conntrack_read_reports_both_errors_when_neither_source_reads() {
         std::io::ErrorKind::PermissionDenied
     );
 }
+
+#[test]
+fn proc_conntrack_within_prefix_ignores_unrelated_host_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nf_conntrack");
+    let content = concat!(
+        "ipv6 10 tcp 6 300 ESTABLISHED ",
+        "src=fd02:0000:0000:0000:0000:0000:0000:0020 dst=fd01:0000:0000:0000:0000:0000:0000:0001 sport=1 dst=fd9a:0000:0000:0000:0000:0000:0000:0002\n",
+        "ipv6 10 tcp 6 300 ESTABLISHED ",
+        "src=2001:0db8:0000:0000:0000:0000:0000:0001 dst=2001:0db8:0000:0000:0000:0000:0000:0002 ",
+        "src=2001:0db8:0000:0000:0000:0000:0000:0002 dst=2001:0db8:0000:0000:0000:0000:0000:0001\n",
+        "ipv6 10 udp 17 30 ",
+        "src=2001:0db8:0000:0000:0000:0000:0000:0003 dst=2001:0db8:0000:0000:0000:0000:0000:0004 ",
+        "src=2001:0db8:0000:0000:0000:0000:0000:0004 dst=fd01:0000:0000:0000:0000:0000:0000:0002\n",
+    );
+    std::fs::write(&path, content).unwrap();
+
+    let snapshot = ProcConntrack::read_within_path(&path, "fd01::".parse().unwrap(), 112).unwrap();
+    assert_eq!(snapshot.len(), 2);
+    assert_eq!(snapshot.sessions_for("fd01::1".parse().unwrap()), 1);
+    assert_eq!(snapshot.sessions_for("fd01::2".parse().unwrap()), 1);
+    assert_eq!(snapshot.sessions_for("fd9a::2".parse().unwrap()), 0);
+    assert_eq!(snapshot.sessions_for("2001:db8::2".parse().unwrap()), 0);
+}

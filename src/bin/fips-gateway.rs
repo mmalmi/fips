@@ -284,12 +284,15 @@ async fn main() {
     // --- Initialize components ---
 
     // Virtual IP pool
-    let ip_pool = match pool::VirtualIpPool::new(
+    let (ip_pool, pool_network, pool_prefix_len) = match pool::VirtualIpPool::new(
         &gw_config.pool,
         gw_config.dns.ttl() as u64,
         gw_config.grace_period(),
     ) {
-        Ok(p) => Arc::new(Mutex::new(p)),
+        Ok(p) => {
+            let (network, prefix_len) = p.prefix();
+            (Arc::new(Mutex::new(p)), network, prefix_len)
+        }
         Err(e) => {
             error!(error = %e, "Failed to create virtual IP pool");
             std::process::exit(1);
@@ -395,7 +398,7 @@ async fn main() {
             tokio::select! {
                 _ = interval.tick() => {
                     // Read once, off the async runtime and before taking the pool lock.
-                    let conntrack = read_conntrack(&mut read_log).await;
+                    let conntrack = read_conntrack(pool_network, pool_prefix_len, &mut read_log).await;
                     let now = Instant::now();
                     let mut pool_guard = tick_pool.lock().await;
                     let events = pool_guard.tick(now, conntrack.as_ref());
@@ -527,8 +530,16 @@ async fn main() {
 
 /// A failed scan suspends reclamation until the kernel can provide a complete table.
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-async fn read_conntrack(log: &mut pool::ConntrackReadLog) -> Option<pool::ConntrackSnapshot> {
-    match tokio::task::spawn_blocking(|| pool::SystemConntrack::default().read()).await {
+async fn read_conntrack(
+    network: std::net::Ipv6Addr,
+    prefix_len: u8,
+    log: &mut pool::ConntrackReadLog,
+) -> Option<pool::ConntrackSnapshot> {
+    match tokio::task::spawn_blocking(move || {
+        pool::SystemConntrack::default().read_within(network, prefix_len)
+    })
+    .await
+    {
         Ok(Ok((source, snapshot))) => {
             if log.observe(None) == pool::ReadReport::Changed {
                 info!(
