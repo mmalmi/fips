@@ -5,6 +5,9 @@ use fips_core::{
 use fips_credit::{CreditForwarder, Route};
 use peer_payments::{Agreement, Book, Keypair, Limits, SchnorrVerifier, WireMessage, sign_message};
 
+#[path = "admission/scale.rs"]
+mod scale;
+
 fn key(n: u8) -> Keypair {
     format!("{n:02x}").repeat(32).parse().unwrap()
 }
@@ -18,6 +21,22 @@ fn now() -> u64 {
         .as_secs()
 }
 fn window(payer: u8, seller: u8, route: &Route, units: u64) -> (Book, peer_payments::Allowance) {
+    let mut book = Book::new(
+        &peer(seller).pubkey().to_string(),
+        Limits::default(),
+        [peer(payer).pubkey().to_string()],
+    )
+    .unwrap();
+    let allowance = reserve(&mut book, payer, seller, route, units);
+    (book, allowance)
+}
+fn reserve(
+    book: &mut Book,
+    payer: u8,
+    seller: u8,
+    route: &Route,
+    units: u64,
+) -> peer_payments::Allowance {
     let (payer_key, seller_key) = (key(payer), key(seller));
     let a = Agreement {
         id: format!("{payer}-{seller}"),
@@ -32,7 +51,6 @@ fn window(payer: u8, seller: u8, route: &Route, units: u64) -> (Book, peer_payme
         created_at: now(),
         expires_at: now() + 120,
     };
-    let mut book = Book::new(&a.provider, Limits::default(), [a.payer.clone()]).unwrap();
     let m = WireMessage::Agreement(a.clone());
     book.accept(
         &a,
@@ -42,8 +60,7 @@ fn window(payer: u8, seller: u8, route: &Route, units: u64) -> (Book, peer_payme
         now(),
     )
     .unwrap();
-    let allowance = book.reserve_window(&a.id, 0, units, now()).unwrap();
-    (book, allowance)
+    book.reserve_window(&a.id, 0, units, now()).unwrap()
 }
 
 #[test]

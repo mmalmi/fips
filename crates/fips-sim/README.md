@@ -87,3 +87,47 @@ The old analytical routing-strategy model was removed. This crate no longer
 pretends to implement alternate routing protocols in parallel with FIPS; it
 measures what the production stack actually does under controlled simulated
 network conditions.
+
+### Private peer-credit quotes
+
+Run `cargo run --locked -p fips-sim --example credit_market` for six seeded
+market simulations on the same regional topology generator. Each has 4,096
+nodes, 12,288 links and 20,000 demand rounds. Each round first attempts three
+modeled service bills. A holder then asks to spend an existing claim on one
+specific neighbor to receive 4–16 sats, with at most 6 sats in total fees.
+That issuer participates in every conversion of its debt. Rounds without a
+sufficient earned claim are counted separately.
+
+Each eligible request compares direct redemption, blind private search, private
+search ranked by earlier replies, that search with one-hop willingness notices,
+and an exhaustive four-hop comparison. Private searches have twelve outgoing
+requests to spend across all branches and stop at the first affordable quote.
+A willingness notice conveys one bit to connected peers and is refreshed on
+change at 256-round intervals. The JSON records search-message histograms,
+notice deliveries, fees, fill counts and external inventory consumed.
+
+All policies see the same pre-payment state. Only the search with neighbor
+notices executes and moves balances between rounds. The exhaustive comparison
+sees current limits and liquidity and gives a per-request upper bound. Quotes
+use fixed bilateral limits, synthetic service receipts and finite wallet
+inventory. Concurrent payment, default, wallet I/O and network delay require
+separate tests. The native packet-and-admission scale test is in
+[`fips-credit`](../fips-credit/README.md).
+
+Use `cargo run --locked -p fips-sim --example credit_market -- --earned-only`
+to simulate the four-hop, twelve-probe policy with earned claims required at every
+hop. Each run has 4,096 nodes and 20,000 service/payment rounds. It compares
+direct redemption, private requests, requests ranked using neighboring offers
+and prior successful payments, and full visibility of the same liquidity.
+Separate scenarios include peers that advertise a payout they cannot supply.
+Liquidity is debited only by the ranked policy so each comparison observes the
+same available balances. This model uses par conversion and 20 requests per
+simulated second. It reports request counts and additional private offer deliveries.
+
+Use `--add-outlet` for a paired comparison under identical service and payment
+orders. It adds 256 sats to one initially unfunded, well-connected node for each
+of three fixed seeds. These synthetic topologies can measure the marginal effect
+of one payout peer without publishing or inspecting an operator's real balances.
+
+The `--large` profile runs 65,536 nodes and 200,000 rounds with one seed.
+It uses the same private earned-claim routing and conservation checks.

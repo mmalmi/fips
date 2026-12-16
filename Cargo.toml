@@ -14,6 +14,7 @@ members = [
     ".",
     "crates/fips-core",
     "crates/fips-credit",
+    "crates/fips-credit-link",
     "crates/fips-endpoint",
     "crates/fips-identity",
     "crates/fips-sim",

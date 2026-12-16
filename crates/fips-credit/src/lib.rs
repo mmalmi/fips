@@ -14,6 +14,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub mod service;
+
 /// Charge the authenticated neighbor, never the claimed end-to-end source.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Route {
@@ -48,9 +50,28 @@ impl Route {
 #[derive(Debug)]
 pub struct CreditForwarder {
     provider: String,
-    windows: Mutex<BTreeMap<Route, Allowance>>,
+    installing: Mutex<()>,
+    windows: Mutex<BTreeMap<Route, Meter>>,
 }
+#[derive(Debug)]
+struct Meter {
+    window: Allowance,
+    initial: u64,
+    sealed: bool,
+}
+
 impl CreditForwarder {
+    /// Freeze this exact agreement before either side signs its final meter.
+    fn seal(&self, route: &Route, id: &str) -> Result<u64, Error> {
+        let mut windows = self.windows.lock().map_err(|_| Error::Closed)?;
+        let meter = windows
+            .get_mut(route)
+            .filter(|m| m.window.agreement().id == id)
+            .ok_or(Error::Invalid("meter unavailable"))?;
+        meter.sealed = true;
+        Ok(meter.initial - meter.window.remaining())
+    }
+
     /// Presence selects this explicitly negotiated payment method, including
     /// when exhausted. It must not silently become an unlimited/free session.
     pub fn has_route(&self, request: &ForwardingRequest<'_>) -> bool {
@@ -71,7 +92,9 @@ impl CreditForwarder {
         self.windows.lock().is_ok_and(|windows| {
             windows
                 .get(&Route::from_request(request))
-                .is_some_and(|window| window.can_admit(units, now.as_secs()))
+                .is_some_and(|window| {
+                    !window.sealed && window.window.can_admit(units, now.as_secs())
+                })
         })
     }
 
@@ -85,11 +108,23 @@ impl CreditForwarder {
     pub fn new(provider: &PeerIdentity) -> Self {
         Self {
             provider: provider.pubkey().to_string(),
+            installing: Mutex::new(()),
             windows: Mutex::new(BTreeMap::new()),
         }
     }
 
     pub fn install(&self, route: Route, allowance: Allowance) -> Result<(), Error> {
+        let _install = self.installing.lock().map_err(|_| Error::Closed)?;
+        self.install_locked(route, allowance)
+    }
+    fn room(&self, route: &Route, id: &str) -> Result<bool, Error> {
+        let windows = self.windows.lock().map_err(|_| Error::Closed)?;
+        Ok(match windows.get(route) {
+            Some(m) => m.window.agreement().id == id,
+            None => windows.len() < 128,
+        })
+    }
+    fn install_locked(&self, route: Route, allowance: Allowance) -> Result<(), Error> {
         let a = allowance.agreement();
         if a.provider != self.provider || a.payer != route.payer() {
             return Err(Error::Authentication);
@@ -103,7 +138,14 @@ impl CreditForwarder {
         if !windows.contains_key(&route) && windows.len() >= 128 {
             return Err(Error::Limit);
         }
-        windows.insert(route, allowance);
+        windows.insert(
+            route,
+            Meter {
+                initial: allowance.remaining(),
+                window: allowance,
+                sealed: false,
+            },
+        );
         Ok(())
     }
 }
@@ -112,7 +154,11 @@ impl ForwardingPolicy for CreditForwarder {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         let mut windows = self.windows.lock().ok()?;
         let window = windows.get_mut(&Route::from_request(request))?;
+        if window.sealed {
+            return None;
+        }
         window
+            .window
             .admit(request.session_payload.len().try_into().ok()?, now)
             .then_some(0)
     }

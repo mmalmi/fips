@@ -321,6 +321,11 @@ impl Simulation {
         }
     }
 
+    /// Connected peer pairs in the generated topology before link impairments.
+    pub fn peer_links(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.edges.iter().map(|edge| (edge.a, edge.b))
+    }
+
     /// Run the clean baseline phase, apply impairments, then run the impaired
     /// phase. All traffic uses real FIPS endpoint data over the production
     /// session and forwarding stack.
