@@ -89,7 +89,7 @@ impl Node {
                     let Some(cfg) = self.lookup_webrtc_config(handle.name()) else {
                         continue;
                     };
-                    if !cfg.advertise_on_nostr() {
+                    if !cfg.advertise_on_nostr() || !cfg.accept_connections() {
                         continue;
                     }
                     endpoints.push(OverlayEndpointAdvert {

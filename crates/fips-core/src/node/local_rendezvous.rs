@@ -120,11 +120,11 @@ impl LocalRendezvous {
     pub(super) fn new(config: &Config, identity: &Identity, startup_epoch: [u8; 8]) -> Self {
         let directory = LocalCapabilityDirectory::new();
         if config.node.discovery.local.enabled {
-            directory.upsert(LocalInstanceAdvertisement {
-                npub: identity.npub(),
+            directory.upsert(LocalInstanceAdvertisement::for_peer(
+                identity.peer_identity(),
                 startup_epoch,
-                capabilities: Vec::new(),
-            });
+                Vec::new(),
+            ));
         }
         Self {
             fixed_addr: SocketAddr::V4(config.node.discovery.local.rendezvous_addr),

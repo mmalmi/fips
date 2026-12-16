@@ -273,9 +273,11 @@ impl Node {
     pub(in crate::node) async fn check_mmp_reports(&mut self) {
         let batch = self.dataplane.collect_fmp_mmp_reports(Instant::now());
 
-        for metrics in &batch.metric_logs {
-            let peer_name = self.peer_display_name(&metrics.node_addr);
-            Self::log_mmp_metrics(&peer_name, metrics);
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            for metrics in &batch.metric_logs {
+                let peer_name = self.peer_display_name(&metrics.node_addr);
+                Self::log_mmp_metrics(&peer_name, metrics);
+            }
         }
 
         for report in batch.reports {
@@ -607,14 +609,22 @@ impl Node {
                 (*node_addr, effective_dead_timeout)
             })
             .collect();
+        let min_fsp_rx_ages = self.dataplane.min_fsp_rx_ages_by_next_hop(now_ms);
         let direct_path_quiet_for: std::collections::HashMap<NodeAddr, Duration> = self
             .peers
             .iter()
             .map(|(node_addr, peer)| {
-                (
-                    *node_addr,
-                    self.direct_path_liveness_quiet_for(node_addr, peer, now, now_ms),
-                )
+                let mut quiet_for = self
+                    .dataplane
+                    .fmp_link_metrics(node_addr, now)
+                    .and_then(|metrics| metrics.last_recv_age_ms)
+                    .map(Duration::from_millis)
+                    .unwrap_or_else(|| now.duration_since(peer.session_start()));
+                quiet_for = quiet_for.min(Duration::from_millis(peer.idle_time(now_ms)));
+                if let Some(session_age_ms) = min_fsp_rx_ages.get(node_addr).copied() {
+                    quiet_for = quiet_for.min(Duration::from_millis(session_age_ms));
+                }
+                (*node_addr, quiet_for)
             })
             .collect();
         let heartbeat_plan = self.peers.plan_link_heartbeat_tick(

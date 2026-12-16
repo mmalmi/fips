@@ -312,14 +312,14 @@ impl PeerAcl {
     }
 
     fn resolve_entry(entry: &str, hosts: &HostMap) -> Result<(PeerIdentity, String), String> {
-        if let Ok(peer) = PeerIdentity::from_npub(entry) {
+        if let Ok(peer) = PeerIdentity::from_pubkey_str(entry) {
             return Ok((peer, entry.to_string()));
         }
 
         let mapped = hosts
             .lookup_npub(entry)
             .ok_or_else(|| "unknown alias or invalid npub".to_string())?;
-        let peer = PeerIdentity::from_npub(mapped)
+        let peer = PeerIdentity::from_pubkey_str(mapped)
             .map_err(|e| format!("alias resolves to invalid npub: {e}"))?;
         Ok((peer, mapped.to_string()))
     }
@@ -574,7 +574,7 @@ impl Node {
             .denied_npubs
             .iter()
             .map(|npub| {
-                *PeerIdentity::from_npub(npub)
+                *PeerIdentity::from_pubkey_str(npub)
                     .expect("validated admission policy")
                     .node_addr()
             })
@@ -605,7 +605,7 @@ impl Node {
             .retry_pending
             .iter()
             .filter(|(_, state)| {
-                PeerIdentity::from_npub(&state.peer_config.npub)
+                PeerIdentity::from_pubkey_str(&state.peer_config.npub)
                     .is_ok_and(|identity| !self.application_admits_peer(&identity))
             })
             .map(|(addr, _)| *addr)
@@ -652,10 +652,13 @@ impl Node {
             })
     }
 
-    fn open_discovery_non_configured_occupancy(&self, configured_npubs: &HashSet<String>) -> usize {
+    fn open_discovery_non_configured_occupancy(
+        &self,
+        configured_addrs: &HashSet<NodeAddr>,
+    ) -> usize {
         let mut occupied = HashSet::new();
-        for (peer_addr, peer) in &self.peers {
-            if !configured_npubs.contains(&peer.npub()) {
+        for peer_addr in self.peers.keys() {
+            if !configured_addrs.contains(peer_addr) {
                 occupied.insert(*peer_addr);
             }
         }
@@ -666,7 +669,7 @@ impl Node {
             .filter(|conn| conn.is_inbound())
         {
             if let Some(identity) = connection.expected_identity() {
-                if !configured_npubs.contains(&identity.npub()) {
+                if !configured_addrs.contains(identity.node_addr()) {
                     occupied.insert(*identity.node_addr());
                 }
             } else {
@@ -688,13 +691,14 @@ impl Node {
             return true;
         }
 
-        let configured_npubs = self
+        let configured_addrs = self
             .config
             .peers()
             .iter()
-            .map(|peer| peer.npub.clone())
+            .filter_map(|peer| PeerIdentity::from_pubkey_str(&peer.npub).ok())
+            .map(|identity| *identity.node_addr())
             .collect::<HashSet<_>>();
-        self.open_discovery_non_configured_occupancy(&configured_npubs)
+        self.open_discovery_non_configured_occupancy(&configured_addrs)
             < nostr.open_discovery_max_pending
     }
 

@@ -225,13 +225,14 @@ impl Node {
         // the staged direct payload is actually sent. Pending validation keeps
         // subsequent traffic on fallback until authenticated delivery feedback
         // or direct payload confirms the recovered path.
-        let authenticated_direct_udp = (self.active_peer_current_udp_candidate(dest).is_some()
+        let authenticated_direct_udp = ((self.active_peer_current_udp_candidate(dest).is_some()
             || self.promoted_path_matches_configured_static_peer(dest))
             && !self.active_peer_uses_bootstrap_transport(dest)
             && self
                 .peers
                 .get(dest)
-                .is_some_and(|peer| peer.is_healthy() && peer.can_send());
+                .is_some_and(|peer| peer.is_healthy() && peer.can_send()))
+            || self.active_peer_has_healthy_bootstrap_udp(dest);
         if !authenticated_direct_udp {
             return;
         }

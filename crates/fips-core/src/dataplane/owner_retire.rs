@@ -230,9 +230,10 @@ impl OwnerState {
         if (self.owner.protocol() == PacketProtocol::Fmp
             || (output.previous_hop == Some(self.owner.node_addr())
                 && output.wire_flags & crate::node::session_wire::FSP_FLAG_DIRECT_TRANSPORT != 0))
-            && let Some(path) = output.source_path.clone()
+            && let Some(path) = output.source_path.as_ref()
+            && self.active_path.as_ref() != Some(path)
         {
-            self.active_path = Some(path);
+            self.active_path = Some(path.clone());
         }
     }
 

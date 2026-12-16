@@ -12,6 +12,9 @@ struct DataplaneOwnerShard {
     outbound_admission_run: Vec<QueuedOutboundPacket>,
     owners: HashMap<OwnerId, OwnerState>,
     retire_owners: VecDeque<OwnerId>,
+    fmp_report_deadline: Option<std::time::Instant>,
+    fmp_log_deadline: Option<std::time::Instant>,
+    fmp_needs_scan: bool,
 }
 
 impl DataplaneOwnerShard {
@@ -24,18 +27,36 @@ impl DataplaneOwnerShard {
             outbound_admission_run: Vec::new(),
             owners: HashMap::new(),
             retire_owners: VecDeque::new(),
+            fmp_report_deadline: None,
+            fmp_log_deadline: None,
+            fmp_needs_scan: false,
         }
     }
 
     fn register_owner(&mut self, owner: OwnerId, config: OwnerConfig) -> Vec<OwnerRetireSlot> {
+        let has_fmp_mmp = owner.protocol() == PacketProtocol::Fmp && config.fmp_mmp.is_some();
         self.retire_owners.retain(|queued| *queued != owner);
         let orphaned = self
             .owners
             .insert(owner, OwnerState::new(owner, config))
             .map_or_else(Vec::new, |mut previous| previous.take_pending_retirements());
+        if has_fmp_mmp {
+            self.fmp_needs_scan = true;
+        }
         self.admission.wake_owner(owner);
         self.outbound_admission.wake_owner(owner);
         orphaned
+    }
+
+    fn mark_fmp_mmp_needs_scan(&mut self) {
+        self.fmp_needs_scan = true;
+    }
+
+    fn note_fmp_report_deadline(&mut self, due: Option<std::time::Instant>) {
+        if let Some(due) = due {
+            self.fmp_report_deadline =
+                Some(self.fmp_report_deadline.map_or(due, |old| old.min(due)));
+        }
     }
 
     fn unregister_owner(&mut self, owner: OwnerId) -> Option<Vec<OwnerRetireSlot>> {
@@ -57,16 +78,11 @@ impl DataplaneOwnerShard {
         self.owners.contains_key(&owner)
     }
 
-    fn fsp_owner_destinations(&self, destinations: &mut Vec<NodeAddr>) {
-        destinations.extend(self.owners.keys().filter_map(|owner| {
-            (owner.protocol() == PacketProtocol::Fsp).then_some(owner.node_addr())
-        }));
-    }
-
     fn owner_active_path(&self, owner: OwnerId) -> Option<TransportPath> {
         self.owners.get(&owner).and_then(OwnerState::active_path)
     }
 
+    #[cfg(test)]
     fn owner_fsp_next_hop(&self, owner: OwnerId) -> Option<NodeAddr> {
         self.owners
             .get(&owner)
@@ -134,11 +150,30 @@ impl DataplaneOwnerShard {
         now: std::time::Instant,
         batch: &mut DataplaneFmpMmpReportBatch,
     ) {
+        let report_due = self.fmp_report_deadline.is_some_and(|due| due <= now);
+        let log_due = self.fmp_log_deadline.is_some_and(|due| due <= now);
+        if !self.fmp_needs_scan && !report_due && !log_due {
+            if let Some(due) = self.fmp_report_deadline {
+                batch.next_report_at = Some(batch.next_report_at.map_or(due, |old| old.min(due)));
+            }
+            return;
+        }
+        self.fmp_needs_scan = false;
+        let mut next_report: Option<std::time::Instant> = None;
+        let mut next_log: Option<std::time::Instant> = None;
         for owner in self.owners.values_mut() {
             owner.collect_fmp_mmp_reports(now, batch);
             if let Some(due) = owner.next_fmp_mmp_report_at(now) {
-                batch.next_report_at = Some(batch.next_report_at.map_or(due, |old| old.min(due)));
+                next_report = Some(next_report.map_or(due, |old| old.min(due)));
             }
+            if let Some(due) = owner.next_fmp_mmp_log_at(now) {
+                next_log = Some(next_log.map_or(due, |old| old.min(due)));
+            }
+        }
+        self.fmp_report_deadline = next_report;
+        self.fmp_log_deadline = next_log;
+        if let Some(due) = next_report {
+            batch.next_report_at = Some(batch.next_report_at.map_or(due, |old| old.min(due)));
         }
     }
 
@@ -199,6 +234,32 @@ impl DataplaneOwnerShard {
         self.owner_mut(owner)
             .ok_or(DataplaneFspMmpSkip::UnknownOwner)?
             .apply_fsp_path_mtu_signal(signal)
+    }
+
+    fn collect_min_fsp_rx_ages_by_next_hop(
+        &self,
+        now_ms: u64,
+        ages: &mut HashMap<NodeAddr, u64>,
+    ) {
+        for owner in self.owners.values() {
+            let Some(activity) = owner.fsp_activity() else {
+                continue;
+            };
+            if let Some(hop) = activity.last_rx_previous_hop
+                && let Some(age) = activity.authenticated_rx_age_ms(now_ms)
+            {
+                ages.entry(hop)
+                    .and_modify(|min| *min = (*min).min(age))
+                    .or_insert(age);
+            }
+            if let Some(hop) = activity.last_rx_data_previous_hop
+                && let Some(age) = activity.last_rx_data_age_ms(now_ms)
+            {
+                ages.entry(hop)
+                    .and_modify(|min| *min = (*min).min(age))
+                    .or_insert(age);
+            }
+        }
     }
 
     fn min_fsp_rx_age_for_next_hop(&self, next_hop: &NodeAddr, now_ms: u64) -> Option<u64> {

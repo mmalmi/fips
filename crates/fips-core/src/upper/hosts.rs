@@ -70,7 +70,7 @@ impl HostMap {
     pub fn insert(&mut self, hostname: &str, npub: &str) -> Result<(), HostMapError> {
         validate_hostname(hostname)?;
 
-        let peer = PeerIdentity::from_npub(npub).map_err(|e| HostMapError::InvalidNpub {
+        let peer = PeerIdentity::from_pubkey_str(npub).map_err(|e| HostMapError::InvalidNpub {
             npub: npub.to_string(),
             source: e,
         })?;

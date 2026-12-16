@@ -199,8 +199,8 @@ impl Node {
                 let result = self.update_peer_admission(policy).await;
                 let _ = response_tx.send(result);
             }
-            NodeEndpointControlCommand::RefreshPeerPaths { npubs, response_tx } => {
-                let result = self.refresh_peer_paths(npubs).await;
+            NodeEndpointControlCommand::RefreshPeerPaths { peers, response_tx } => {
+                let result = self.refresh_peer_paths(peers).await;
                 let _ = response_tx.send(result);
             }
             NodeEndpointControlCommand::RebindNetworkTransports {
@@ -257,33 +257,26 @@ impl Node {
                 let pending_peers = self
                     .retry_pending
                     .iter()
-                    .filter(|(node_addr, retry)| {
-                        !self.peers.contains_key(node_addr)
-                            && self
-                                .config
-                                .peers
-                                .iter()
-                                .any(|peer| peer.npub == retry.peer_config.npub)
+                    .filter_map(|(node_addr, retry)| {
+                        if self.peers.contains_key(node_addr) {
+                            return None;
+                        }
+                        let (identity, npub) = self.configured_peers.peer_identity(node_addr)?;
+                        Some((node_addr, retry, identity, npub))
                     })
                     .collect::<Vec<_>>();
-                let nostr_failure_state: std::collections::HashMap<String, _> = self
+                let nostr_failure_state = self
                     .nostr_discovery_handle()
                     .map(|discovery| {
                         let peers = self
                             .peers()
-                            .map(|peer| {
-                                nostr::PublicKey::from_byte_array(
-                                    peer.identity().pubkey().serialize(),
-                                )
-                            })
-                            .chain(pending_peers.iter().filter_map(|(_, retry)| {
-                                nostr::PublicKey::parse(&retry.peer_config.npub).ok()
-                            }));
-                        discovery
-                            .failure_state_snapshot_for(peers)
-                            .into_iter()
-                            .map(|state| (state.npub.clone(), state))
-                            .collect()
+                            .map(|peer| peer.identity().pubkey_bytes())
+                            .chain(
+                                pending_peers
+                                    .iter()
+                                    .map(|(_, _, identity, _)| identity.pubkey_bytes()),
+                            );
+                        discovery.failure_state_records_for(peers)
                     })
                     .unwrap_or_default();
                 // Preserve the first matching session for each carrier without
@@ -310,7 +303,7 @@ impl Node {
                         let link_id = peer.link_id();
                         let retry_state = self.retry_pending.get(peer.node_addr());
                         let npub = peer.npub();
-                        let nostr_state = nostr_failure_state.get(&npub);
+                        let nostr_state = nostr_failure_state.get(&peer.identity().pubkey_bytes());
                         let nostr_traversal_cooldown_until_ms =
                             nostr_state.and_then(|state| state.cooldown_until_ms);
                         let transport_type = self.get_link(&link_id).and_then(|link| {
@@ -335,6 +328,7 @@ impl Node {
                                 <= self.session_direct_path_exclusive_trust_timeout_ms();
                         NodeEndpointPeer {
                             npub,
+                            identity: *peer.identity(),
                             node_addr: *peer.node_addr(),
                             connected,
                             transport_addr: peer.current_addr().map(|addr| addr.to_string()),
@@ -369,13 +363,13 @@ impl Node {
                     })
                     .collect::<Vec<_>>();
 
-                for (node_addr, retry_state) in pending_peers {
-                    let npub = retry_state.peer_config.npub.clone();
-                    let nostr_state = nostr_failure_state.get(&npub);
+                for (node_addr, retry_state, identity, npub) in pending_peers {
+                    let nostr_state = nostr_failure_state.get(&identity.pubkey_bytes());
                     let nostr_traversal_cooldown_until_ms =
                         nostr_state.and_then(|state| state.cooldown_until_ms);
                     peers.push(NodeEndpointPeer {
-                        npub,
+                        npub: npub.to_string(),
+                        identity,
                         node_addr: *node_addr,
                         connected: false,
                         transport_addr: None,

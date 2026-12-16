@@ -381,6 +381,34 @@ impl WebRtcRuntime {
         self.signaling.send_signal(recipient_xonly, &reject)
     }
 
+    fn cached_or_new_dtls_certificate(&self) -> Result<RTCCertificate, TransportError> {
+        {
+            let guard = self
+                .dtls_certificate
+                .lock()
+                .expect("WebRTC DTLS certificate cache");
+            if let Some(cached) = guard.as_ref()
+                && cached.created_at.elapsed() < WEBRTC_DTLS_CERT_TTL
+            {
+                return Ok(cached.certificate.clone());
+            }
+        }
+        let dtls_cert = ::webrtc::dtls::crypto::Certificate::generate_self_signed(vec![
+            random_session_id(),
+        ])
+        .map_err(|error| TransportError::StartFailed(error.to_string()))?;
+        let expires = SystemTime::now() + WEBRTC_DTLS_CERT_VALIDITY;
+        let certificate = RTCCertificate::from_existing(dtls_cert, expires);
+        *self
+            .dtls_certificate
+            .lock()
+            .expect("WebRTC DTLS certificate cache") = Some(CachedDtlsCertificate {
+            certificate: certificate.clone(),
+            created_at: Instant::now(),
+        });
+        Ok(certificate)
+    }
+
     async fn new_peer_connection(&self) -> Result<RTCPeerConnection, TransportError> {
         let api = self.candidate_policy.build_api()?;
         self.new_peer_connection_with_api(&api).await
@@ -390,19 +418,40 @@ impl WebRtcRuntime {
         &self,
         api: &::webrtc::api::API,
     ) -> Result<RTCPeerConnection, TransportError> {
-        api.new_peer_connection(RTCConfiguration {
-            ice_servers: self
-                .stun_servers
-                .iter()
-                .map(|url| RTCIceServer {
-                    urls: vec![url.clone()],
+        let ice_servers: Vec<RTCIceServer> = self
+            .stun_servers
+            .iter()
+            .map(|url| RTCIceServer {
+                urls: vec![url.clone()],
+                ..Default::default()
+            })
+            .collect();
+        let certificate = self.cached_or_new_dtls_certificate()?;
+        match api
+            .new_peer_connection(RTCConfiguration {
+                ice_servers: ice_servers.clone(),
+                certificates: vec![certificate],
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(pc) => Ok(pc),
+            Err(_) => {
+                // Regenerate once if wall-clock jumped past the cached cert expiry.
+                *self
+                    .dtls_certificate
+                    .lock()
+                    .expect("WebRTC DTLS certificate cache") = None;
+                let fresh_certificate = self.cached_or_new_dtls_certificate()?;
+                api.new_peer_connection(RTCConfiguration {
+                    ice_servers,
+                    certificates: vec![fresh_certificate],
                     ..Default::default()
                 })
-                .collect(),
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| TransportError::StartFailed(e.to_string()))
+                .await
+                .map_err(|e| TransportError::StartFailed(e.to_string()))
+            }
+        }
     }
 
     fn spawn_connect_timeout(

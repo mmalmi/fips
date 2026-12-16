@@ -169,21 +169,25 @@ async fn process_dataplane_turn(
     };
     let mut active_turns = 0usize;
     let had_activity = turn.has_activity();
-    let dispatched = turn.summary().dispatched();
     let processed = finish_synthetic_dataplane_turn(node, &mut turn).await;
     if had_activity || processed > 0 {
         active_turns = active_turns.saturating_add(1);
     }
 
-    let mut pending = dispatched > 0;
     for _ in 0..8 {
-        if !wait_for_readiness || (!pending && !node.dataplane.has_in_flight_crypto()) {
+        if !wait_for_readiness
+            || (!node.dataplane.has_in_flight_crypto() && !node.dataplane.has_runnable_work())
+        {
             break;
         }
-        let notify = node.dataplane.readiness_notify();
-        let timed_out = tokio::time::timeout(std::time::Duration::from_secs(1), notify.notified())
-            .await
-            .is_err();
+        let timed_out = if node.dataplane.has_runnable_work() {
+            false
+        } else {
+            let notify = node.dataplane.readiness_notify();
+            tokio::time::timeout(std::time::Duration::from_secs(1), notify.notified())
+                .await
+                .is_err()
+        };
 
         let mut completion_turn = {
             let mut dataplane_io = crate::node::handlers::rx_loop_dataplane_io(
@@ -201,7 +205,6 @@ async fn process_dataplane_turn(
             .await
         };
         let completion_had_activity = completion_turn.has_activity();
-        pending = completion_turn.summary().dispatched() > 0;
         let completion_processed =
             finish_synthetic_dataplane_turn(node, &mut completion_turn).await;
         if completion_had_activity || completion_processed > 0 {

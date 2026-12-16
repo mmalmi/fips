@@ -7,7 +7,7 @@ publish = false
 description = "Private invoice quotes and peer-credit settlement over authenticated FIPS sessions"
 
 [dependencies]
-nvpn-fips-core = { version = "=0.4.126", path = "../fips-core" }
+nvpn-fips-core = { version = "=0.4.134", path = "../fips-core" }
 peer-payments = { version = "=0.1.0", path = "../../vendor/peer-payments" }
 rand = "0.10"
 serde = { version = "1", features = ["derive"] }
@@ -15,6 +15,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-nvpn-fips-core = { version = "=0.4.126", path = "../fips-core", features = ["sim-transport"] }
+nvpn-fips-core = { version = "=0.4.134", path = "../fips-core", features = ["sim-transport"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tempfile = "3"

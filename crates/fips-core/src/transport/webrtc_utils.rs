@@ -20,8 +20,19 @@ fn compressed_pubkey_from_hex(s: &str) -> Result<secp256k1::PublicKey, Transport
 }
 
 pub(crate) fn canonical_webrtc_pubkey_hex(pubkey: secp256k1::PublicKey) -> String {
-    let (xonly, _) = pubkey.x_only_public_key();
-    hex::encode(xonly.public_key(secp256k1::Parity::Even).serialize())
+    let mut compressed = pubkey.serialize();
+    compressed[0] = 0x02;
+    hex::encode(compressed)
+}
+
+pub(crate) fn is_canonical_webrtc_hex(addr: &TransportAddr) -> bool {
+    let bytes = addr.as_bytes();
+    bytes.len() == 66
+        && bytes[0] == b'0'
+        && bytes[1] == b'2'
+        && bytes[2..]
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 pub(crate) fn canonical_webrtc_addr(

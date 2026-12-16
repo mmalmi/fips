@@ -209,7 +209,7 @@ impl Node {
             return;
         }
         peer.routing_role_sequence = Some(sequence);
-        peer.client_only = true;
+        self.peers.set_peer_client_only(from, true);
         self.refresh_client_role();
         let changed = !self.bloom_state.leaf_dependents().contains(from);
         self.bloom_state.add_leaf_dependent(*from);

@@ -19,7 +19,10 @@ use thiserror::Error;
 
 pub use address::FipsAddress;
 pub use auth::{AuthChallenge, AuthResponse};
-pub use encoding::{decode_npub, decode_nsec, decode_secret, encode_npub, encode_nsec};
+pub use encoding::{
+    decode_npub, decode_nsec, decode_pubkey_hex, decode_pubkey_str, decode_secret, encode_npub,
+    encode_nsec, encode_pubkey_hex,
+};
 pub use local::Identity;
 pub use node_addr::NodeAddr;
 pub use peer::PeerIdentity;
@@ -62,6 +65,9 @@ pub enum IdentityError {
 
     #[error("invalid npub: expected 32 bytes, got {0}")]
     InvalidNpubLength(usize),
+
+    #[error("invalid public key: expected 32 bytes, got {0}")]
+    InvalidPubkeyLength(usize),
 
     #[error("invalid nsec: expected 'nsec' prefix, got '{0}'")]
     InvalidNsecPrefix(String),

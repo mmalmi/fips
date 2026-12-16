@@ -184,7 +184,21 @@
                         guard.clear_ready();
                         continue;
                     }
-                    Ok(Ok(result)) => return Ok(result),
+                    Ok(Ok(result)) => {
+                        if result.0
+                            < bufs
+                                .len()
+                                .min(addrs.len())
+                                .min(gro_segment_sizes.len())
+                                .min(RECV_BATCH_SIZE)
+                        {
+                            // Linux nonblocking `recvmmsg(..., flags=0)` only returns
+                            // fewer than `n` datagrams after observing EAGAIN, so the
+                            // receive queue is already drained.
+                            guard.clear_ready();
+                        }
+                        return Ok(result);
+                    }
                     Ok(Err(e)) => return Err(TransportError::RecvFailed(format!("{}", e))),
                     Err(_would_block) => continue,
                 }

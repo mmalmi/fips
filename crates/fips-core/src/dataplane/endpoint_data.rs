@@ -1,41 +1,17 @@
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub(crate) struct DataplaneEndpointDataBatchRoute {
     routed: Vec<OutboundPacket>,
     dropped: Vec<(usize, DataplaneEndpointDataDropReason)>,
-    deferred_payloads: Option<Vec<EndpointDataPayload>>,
 }
 
+#[cfg(test)]
 impl DataplaneEndpointDataBatchRoute {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             routed: Vec::with_capacity(capacity),
             ..Default::default()
         }
-    }
-
-    fn deferred(payloads: Vec<EndpointDataPayload>) -> Self {
-        Self {
-            deferred_payloads: (!payloads.is_empty()).then_some(payloads),
-            ..Default::default()
-        }
-    }
-
-    fn finish_batch<F>(
-        self,
-        remote: PeerIdentity,
-        drops: &mut Vec<DataplaneEndpointDataDrop>,
-        mut push: F,
-    ) -> Option<Vec<EndpointDataPayload>>
-    where
-        F: FnMut(Vec<OutboundPacket>),
-    {
-        if !self.routed.is_empty() {
-            push(self.routed);
-        }
-        for (payload_len, reason) in self.dropped {
-            push_endpoint_data_drop(remote, payload_len, reason, drops);
-        }
-        self.deferred_payloads
     }
 }
 
@@ -68,6 +44,7 @@ impl DataplaneEndpointDataRoute {
         self.owner
     }
 
+    #[cfg(test)]
     fn route_payloads(
         &self,
         payloads: Vec<EndpointDataPayload>,
@@ -75,6 +52,18 @@ impl DataplaneEndpointDataRoute {
         send_token: Option<u64>,
     ) -> DataplaneEndpointDataBatchRoute {
         let mut result = DataplaneEndpointDataBatchRoute::with_capacity(payloads.len());
+        self.route_payloads_into(payloads, activity_tick, send_token, &mut result.routed);
+        result
+    }
+
+    fn route_payloads_into(
+        &self,
+        payloads: Vec<EndpointDataPayload>,
+        activity_tick: ActivityTick,
+        send_token: Option<u64>,
+        routed: &mut Vec<OutboundPacket>,
+    ) {
+        routed.reserve(payloads.len());
         for payload in payloads {
             let (msg_type, body, service_carrier) = payload.into_fsp_payload();
             let mut packet = self
@@ -84,9 +73,8 @@ impl DataplaneEndpointDataRoute {
             if let Some(send_token) = send_token {
                 packet = packet.with_send_token(send_token);
             }
-            result.routed.push(packet);
+            routed.push(packet);
         }
-        result
     }
 
     fn build_packet(
@@ -151,17 +139,26 @@ fn push_endpoint_data_drop(
 fn route_endpoint_data_batch_with_route_table<F>(
     batch: NodeEndpointDataBatch,
     routes: &DataplaneLiveRouteTable,
-    drops: &mut Vec<DataplaneEndpointDataDrop>,
+    routed_scratch: &mut Vec<OutboundPacket>,
     deferred_batches: &mut Vec<NodeEndpointDataBatch>,
     activity_tick: ActivityTick,
     mut push: F,
 ) where
-    F: FnMut(Vec<OutboundPacket>),
+    F: FnMut(&mut Vec<OutboundPacket>),
 {
     let send_token = batch.send_token();
     let (remote, payloads, queued_at, enqueued_at_ms) = batch.into_parts();
-    let route = routes.route_endpoint_data_batch(remote, payloads, activity_tick, send_token);
-    let deferred_payloads = route.finish_batch(remote, drops, &mut push);
+    routed_scratch.clear();
+    let deferred_payloads = routes.route_endpoint_data_batch_into(
+        remote,
+        payloads,
+        activity_tick,
+        send_token,
+        routed_scratch,
+    );
+    if !routed_scratch.is_empty() {
+        push(routed_scratch);
+    }
     if let Some(payloads) = deferred_payloads {
         let mut batch = NodeEndpointDataBatch::from_payloads_with_enqueued_at_ms(
             remote,

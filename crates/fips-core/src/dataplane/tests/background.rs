@@ -323,3 +323,84 @@ fn background_crypto_dependency_does_not_stall_later_control() {
     assert_eq!(queue.pop().unwrap().slot.lane(), Lane::Bulk);
     assert!(queue.pop().is_none());
 }
+
+#[test]
+fn native_aead_executor_scales_on_demand_and_reaps_idle_overflow_workers() {
+    let executor =
+        NativeExecutor::try_new_with_config(4, std::time::Duration::from_millis(50))
+            .expect("native AEAD executor");
+    assert_eq!(
+        executor.worker_queue.active_workers(),
+        1,
+        "idle executor must start with only one core AEAD worker"
+    );
+
+    let mut mover = mover();
+    for index in 0..4u64 {
+        let owner = fmp_owner(40_000 + index);
+        mover.register_owner(owner, OwnerConfig::new(1, 16));
+    }
+    seed_missing_test_owner_keys(&mut mover);
+    for index in 0..4u64 {
+        let owner = fmp_owner(40_000 + index);
+        mover
+            .submit_outbound_packet(outbound_packet(
+                owner,
+                1,
+                PacketClass::Bulk,
+                &vec![0x5a; 1024],
+            ))
+            .unwrap();
+    }
+
+    let pool = test_aead_worker_pool(64);
+    let mut prepared = Vec::new();
+    let mut ready = Vec::new();
+    assert_eq!(
+        mover.prepare_aead_available_into(64, &mut prepared, &mut ready, &pool),
+        4
+    );
+    assert_eq!(prepared.len(), 4);
+
+    let mut batch = Vec::with_capacity(prepared.len());
+    let mut slots = Vec::with_capacity(prepared.len());
+    for item in prepared {
+        let (run, key) = item.into_parts();
+        let owner_run = pool.prepare_owner_run(run, key);
+        slots.push(Arc::clone(&owner_run.slot));
+        batch.push(owner_run);
+    }
+
+    executor.push_batch(&mut batch);
+    assert!(
+        executor.worker_queue.active_workers() >= 2
+            && executor.worker_queue.active_workers() <= 4,
+        "concurrent batch should scale overflow workers on demand"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !slots.iter().all(|slot| slot.is_ready()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for offloaded AEAD runs"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let reap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while executor.worker_queue.active_workers() != 1 {
+        assert!(
+            std::time::Instant::now() < reap_deadline,
+            "overflow AEAD workers did not exit after idle timeout (active={})",
+            executor.worker_queue.active_workers()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    executor.reap_finished_workers();
+    assert_eq!(
+        executor.workers.lock().unwrap().handles.len(),
+        1,
+        "reaped overflow worker handles should be removed"
+    );
+}

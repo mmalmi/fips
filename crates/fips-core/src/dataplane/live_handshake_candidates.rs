@@ -46,6 +46,7 @@ impl DataplaneLiveNode {
     /// Reenter normal admission after promotion, retaining the original frame
     /// so the active owner authenticates, accounts for, and dispatches it once.
     pub(crate) fn defer_fmp_handshake_proof(&mut self, packet: ReceivedPacket) {
+        self.driver.deferred_raw_cache.invalidate();
         self.deferred_raw_ingress.push_back((
             DataplaneRawIngress::from_live_received(PacketProtocol::Fmp, packet).into(),
             crate::time::now_ms(),

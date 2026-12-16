@@ -6,11 +6,11 @@ use serde_json::{Value, json};
 use std::str::FromStr;
 use std::time::Duration;
 
-/// Resolve an `npub1...` string to the corresponding `NodeAddr`.
+/// Resolve a 64-character hex public key or `npub1...` string to the corresponding `NodeAddr`.
 fn parse_peer_npub(s: &str) -> Result<NodeAddr, String> {
-    PeerIdentity::from_npub(s)
+    PeerIdentity::from_pubkey_str(s)
         .map(|p| *p.node_addr())
-        .map_err(|e| format!("invalid peer npub: {e}"))
+        .map_err(|e| format!("invalid peer key: {e}"))
 }
 
 /// `show_stats_list` — Enumerate available history metrics and their units.

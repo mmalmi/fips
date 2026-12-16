@@ -93,17 +93,19 @@ pub struct PacketBuffer {
 }
 
 impl PacketBuffer {
-    #[cfg(any(
-        test,
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-    ))]
     fn pooled(data: Vec<u8>, pool: PacketBufferPool) -> Self {
         Self {
             data,
             start: 0,
+            pool: Some(pool),
+        }
+    }
+
+    fn pooled_with_start(data: Vec<u8>, start: usize, pool: PacketBufferPool) -> Self {
+        debug_assert!(start <= data.len());
+        Self {
+            start: start.min(data.len()),
+            data,
             pool: Some(pool),
         }
     }
@@ -190,8 +192,33 @@ impl PacketBuffer {
         }
     }
 
-    pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
+    pub fn extend_from_slice(&mut self, bytes: &[u8]) {
         self.data.extend_from_slice(bytes);
+    }
+
+    /// Fill up to `max_len` payload bytes directly into uninitialized tail
+    /// capacity without zeroing the buffer first.
+    ///
+    /// # Safety
+    /// The closure `f` must initialize the first `n` bytes of the provided
+    /// `MaybeUninit<u8>` slice when returning `Ok(n)`.
+    #[allow(unsafe_code)]
+    pub unsafe fn write_payload_uninit<E>(
+        &mut self,
+        max_len: usize,
+        f: impl FnOnce(&mut [std::mem::MaybeUninit<u8>]) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        let old_len = self.data.len();
+        if self.data.capacity().saturating_sub(old_len) < max_len {
+            self.data.reserve(max_len);
+        }
+        let spare = &mut self.data.spare_capacity_mut()[..max_len];
+        let written = f(spare)?;
+        let written = written.min(max_len);
+        unsafe {
+            self.data.set_len(old_len + written);
+        }
+        Ok(written)
     }
 
     pub(crate) fn try_prepend_slices(&mut self, parts: &[&[u8]], reserve_tail: usize) -> bool {
@@ -299,6 +326,17 @@ impl PacketBuffer {
             pool.put_batch(packets);
         }
     }
+
+    pub(crate) fn recycle_iter<'a>(packets: impl IntoIterator<Item = &'a mut Self>) {
+        let mut iter = packets.into_iter().peekable();
+        let Some(first_pool) = iter
+            .peek()
+            .and_then(|packet| packet.pool.clone())
+        else {
+            return;
+        };
+        first_pool.put_iter(iter);
+    }
 }
 
 impl Clone for PacketBuffer {
@@ -314,6 +352,20 @@ impl Clone for PacketBuffer {
 impl AsRef<[u8]> for PacketBuffer {
     fn as_ref(&self) -> &[u8] {
         self.as_slice()
+    }
+}
+
+impl std::ops::Deref for PacketBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for PacketBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
     }
 }
 
@@ -416,13 +468,6 @@ pub struct PacketTx {
     bulk: Sender<ReservedPacketQueueItem>,
     fast_ingress: Option<Arc<dyn PacketFastIngressSink>>,
     batch_pool: PacketBatchPool,
-    #[cfg(any(
-        test,
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-    ))]
     buffer_pool: PacketBufferPool,
     /// Packet-count ready hint for priority lane probes. Bulk batch tails check
     /// this instead of touching an empty priority mpsc once per data packet.
@@ -456,7 +501,7 @@ struct PacketBatchPool {
 }
 
 #[derive(Clone, Debug)]
-struct PacketBufferPool {
+pub(crate) struct PacketBufferPool {
     inner: Arc<Mutex<Vec<Vec<u8>>>>,
     available: Arc<AtomicUsize>,
 }
@@ -728,28 +773,14 @@ impl PacketBatchPool {
 }
 
 impl PacketBufferPool {
-    #[cfg(any(
-        test,
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-    ))]
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Vec::new())),
             available: Arc::new(AtomicUsize::new(0)),
         }
     }
 
-    #[cfg(any(
-        test,
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "android",
-    ))]
-    fn take(&self, capacity: usize) -> Vec<u8> {
+    pub(crate) fn take(&self, capacity: usize) -> Vec<u8> {
         if self.available.load(Relaxed) > 0 {
             let buffer = {
                 let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -767,6 +798,66 @@ impl PacketBufferPool {
 
         crate::perf_profile::record_event(crate::perf_profile::Event::PacketBufferPoolFresh);
         fresh_recv_buffer(capacity)
+    }
+
+    pub(crate) fn take_with_headroom(
+        &self,
+        headroom: usize,
+        payload_capacity: usize,
+        tailroom: usize,
+    ) -> PacketBuffer {
+        let total_cap = headroom
+            .saturating_add(payload_capacity)
+            .saturating_add(tailroom);
+        let mut data = self.take(total_cap);
+        if headroom > 0 {
+            data.resize(headroom, 0);
+        }
+        PacketBuffer::pooled_with_start(data, headroom, self.clone())
+    }
+
+    fn put_iter<'a>(&self, packets: impl Iterator<Item = &'a mut PacketBuffer>) {
+        let mut returned = 0usize;
+        let mut discarded = 0usize;
+        let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let available_slots = PACKET_BUFFER_POOL_LIMIT.saturating_sub(guard.len());
+        for packet in packets {
+            let belongs = packet
+                .pool
+                .as_ref()
+                .is_some_and(|packet_pool| self.shares_storage(packet_pool));
+            if !belongs {
+                continue;
+            }
+            packet.pool = None;
+            packet.start = 0;
+            let mut buffer = mem::take(&mut packet.data);
+            buffer.clear();
+            if buffer.capacity() <= PACKET_BUFFER_MAX_RETAINED_CAPACITY
+                && returned < available_slots
+            {
+                guard.push(buffer);
+                returned += 1;
+            } else {
+                discarded += 1;
+            }
+        }
+        if returned > 0 {
+            self.available.fetch_add(returned, Relaxed);
+        }
+        drop(guard);
+        if returned > 0 {
+            crate::perf_profile::record_event_count(
+                crate::perf_profile::Event::PacketBufferPoolReturn,
+                returned as u64,
+            );
+        }
+        if discarded > 0 {
+            crate::perf_profile::record_event_count(
+                crate::perf_profile::Event::PacketBufferPoolDiscard,
+                discarded as u64,
+            );
+        }
     }
 
     fn put(&self, mut buffer: Vec<u8>) {
@@ -827,24 +918,10 @@ impl PacketBufferPool {
     }
 }
 
-#[cfg(any(
-    test,
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android",
-))]
 fn fresh_recv_buffer(size: usize) -> Vec<u8> {
     Vec::with_capacity(size)
 }
 
-#[cfg(any(
-    test,
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "android",
-))]
 fn prepare_recv_buffer(buffer: &mut Vec<u8>, size: usize) {
     buffer.clear();
     // reserve's argument is additional to length, not existing capacity.

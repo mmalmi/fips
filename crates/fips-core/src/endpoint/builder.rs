@@ -281,7 +281,7 @@ impl FipsEndpointBuilder {
                 .ok_or(FipsEndpointError::HostBleAdapterConsumed)?;
             node.set_host_ble_io(io);
         }
-        let identity = PeerIdentity::from_pubkey_full(node.identity().pubkey_full());
+        let identity = node.identity().peer_identity();
         let npub = identity.npub();
         let node_addr = *identity.node_addr();
         let address = *identity.address();
@@ -320,6 +320,7 @@ impl FipsEndpointBuilder {
             delivered_packets: Arc::new(Mutex::new(packet_io.inbound_rx)),
             endpoint_control_tx,
             endpoint_data_batches,
+            outbound_buffer_pool: crate::transport::PacketBufferPool::new(),
             inbound_endpoint_tx: endpoint_data_io.event_tx,
             inbound_endpoint_rx: Arc::new(Mutex::new(EndpointReceiveState::new(
                 endpoint_data_io.event_rx,

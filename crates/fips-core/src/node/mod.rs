@@ -66,6 +66,7 @@ pub(crate) use crate::proto::lookup_state::{
 };
 pub(crate) use endpoint_channels::{
     ENDPOINT_STALE_DATA_DROP_MS, EndpointDataBatchRx, EndpointDataBatchTx, EndpointDataPayload,
+    FSP_ENDPOINT_OUTBOUND_HEADROOM, FSP_ENDPOINT_OUTBOUND_TAILROOM,
     NodeEndpointControlCommand, NodeEndpointDataBatch, endpoint_data_batch_channel,
 };
 pub(in crate::node) use endpoint_event::EndpointEventRuntime;

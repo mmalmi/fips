@@ -171,9 +171,32 @@ impl Node {
         ce_flag: bool,
         class: Option<PacketClass>,
     ) -> Result<(), NodeError> {
+        let buffer = crate::transport::PacketBuffer::from_headroom_slices(
+            crate::node::wire::ESTABLISHED_HEADER_SIZE + std::mem::size_of::<u32>(),
+            &[plaintext],
+            crate::noise::TAG_SIZE,
+        );
+        self.send_dataplane_fmp_link_buffer_with_class(node_addr, buffer, ce_flag, class)
+            .await
+    }
+
+    pub(in crate::node) async fn send_dataplane_fmp_link_buffer_with_class(
+        &mut self,
+        node_addr: &NodeAddr,
+        plaintext: crate::transport::PacketBuffer,
+        ce_flag: bool,
+        class: Option<PacketClass>,
+    ) -> Result<(), NodeError> {
+        let first_byte = plaintext.as_slice().first().copied();
+        let pending_policy = match class {
+            Some(PacketClass::Bulk | PacketClass::Paid(_) | PacketClass::Background) => {
+                DATAPLANE_PENDING_OUTBOUND_FAST_POLICY
+            }
+            _ => dataplane_fmp_link_pending_policy(plaintext.as_slice()),
+        };
         let (outbound, send_token) = self.prepare_dataplane_fmp_link_outbound(
             *node_addr,
-            crate::transport::PacketBuffer::new(plaintext.to_vec()),
+            plaintext,
             ce_flag,
             ActivityTick::new(Self::now_ms()),
             class,
@@ -182,12 +205,6 @@ impl Node {
             initial_outbound: Some(outbound),
             collect_transport_sent_receipts: true,
             ..Default::default()
-        };
-        let pending_policy = match class {
-            Some(PacketClass::Bulk | PacketClass::Paid(_) | PacketClass::Background) => {
-                DATAPLANE_PENDING_OUTBOUND_FAST_POLICY
-            }
-            _ => dataplane_fmp_link_pending_policy(plaintext),
         };
         let turn = self
             .pump_dataplane_pending_outbound_firsts(firsts, 0, 0, 1)
@@ -241,7 +258,7 @@ impl Node {
             receipt.counter,
             timestamp_ms,
             bytes_sent,
-            crate::mmp::link_message_elicits_sender_report(plaintext.first().copied()),
+            crate::mmp::link_message_elicits_sender_report(first_byte),
         );
         let _ = self
             .peers
@@ -643,12 +660,22 @@ impl Node {
         let activity_tick = ActivityTick::new(Self::now_ms());
 
         let send_token = DATAPLANE_SEND_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let fsp_headroom = crate::node::wire::ESTABLISHED_HEADER_SIZE
+            + std::mem::size_of::<u32>()
+            + crate::protocol::SESSION_DATAGRAM_HEADER_SIZE
+            + crate::node::session_wire::FSP_HEADER_SIZE
+            + coords_prefix_len
+            + crate::node::session_wire::FSP_INNER_HEADER_SIZE;
         let mut outbound = OutboundPacket::fsp(
             OwnerId::fsp_node(*dest_addr),
             send_context.generation(),
             dataplane_fsp_control_class(msg_type),
             fsp_flags,
-            crate::transport::PacketBuffer::new(payload.to_vec()),
+            crate::transport::PacketBuffer::from_headroom_slices(
+                fsp_headroom,
+                &[payload],
+                crate::noise::TAG_SIZE * 2,
+            ),
         )
         .with_fsp_inner_header(msg_type, inner_flags)
         .with_activity_tick(activity_tick)

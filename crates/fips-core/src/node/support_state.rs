@@ -6,6 +6,10 @@ pub(in crate::node) struct LocalSendFailures {
 }
 
 impl LocalSendFailures {
+    pub(in crate::node) fn is_empty(&self) -> bool {
+        self.failures.is_empty()
+    }
+
     pub(in crate::node) fn note_send_outcome(
         &mut self,
         node_addr: &NodeAddr,
@@ -14,7 +18,9 @@ impl LocalSendFailures {
     ) {
         match result {
             Ok(_) => {
-                self.failures.remove(node_addr);
+                if !self.failures.is_empty() {
+                    self.failures.remove(node_addr);
+                }
             }
             Err(error) if error.is_local_route_unavailable() => {
                 self.record_failure(*node_addr, now);
@@ -179,15 +185,27 @@ impl SessionDirectDegradation {
 #[derive(Debug, Default)]
 pub(in crate::node) struct DiscoveryFallbackTransit {
     blocked_peers: HashSet<NodeAddr>,
+    has_unattached_blocks: bool,
 }
 
 impl DiscoveryFallbackTransit {
     pub(in crate::node) fn set_allowed(&mut self, peer_addr: NodeAddr, allowed: bool) {
         if allowed {
             self.blocked_peers.remove(&peer_addr);
+            if self.blocked_peers.is_empty() {
+                self.has_unattached_blocks = false;
+            }
         } else {
             self.blocked_peers.insert(peer_addr);
         }
+    }
+
+    pub(in crate::node) fn mark_unattached_block(&mut self) {
+        self.has_unattached_blocks = true;
+    }
+
+    pub(in crate::node) fn has_unattached_blocks(&self) -> bool {
+        self.has_unattached_blocks
     }
 
     pub(in crate::node) fn allows_lookup_fallback_peer<F>(
@@ -204,7 +222,7 @@ impl DiscoveryFallbackTransit {
             return true;
         }
 
-        if self.blocked_peers.contains(peer_addr) {
+        if !self.blocked_peers.is_empty() && self.blocked_peers.contains(peer_addr) {
             return false;
         }
 
@@ -243,7 +261,7 @@ impl BootstrapTransports {
     }
 
     pub(in crate::node) fn contains(&self, transport_id: &TransportId) -> bool {
-        self.transport_ids.contains(transport_id)
+        !self.transport_ids.is_empty() && self.transport_ids.contains(transport_id)
     }
 
     pub(in crate::node) fn peer_npub(&self, transport_id: &TransportId) -> Option<&str> {

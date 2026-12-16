@@ -19,15 +19,19 @@ pub async fn dispatch(node: &mut Node, command: &str, params: Option<&Value>) ->
 
 /// Connect to a peer.
 ///
-/// Params: `{"npub": "npub1...", "address": "host:port", "transport": "udp"}`
+/// Params: `{"pubkey": "<64-hex>" | "npub": "npub1...", "address": "host:port", "transport": "udp"}`
 async fn connect(node: &mut Node, params: Option<&Value>) -> Response {
     let Some(params) = params else {
         return Response::error("missing params for connect");
     };
 
-    let npub = match params.get("npub").and_then(|v| v.as_str()) {
+    let peer_key = match params
+        .get("pubkey")
+        .or_else(|| params.get("npub"))
+        .and_then(|v| v.as_str())
+    {
         Some(v) => v,
-        None => return Response::error("missing 'npub' parameter"),
+        None => return Response::error("missing 'pubkey' or 'npub' parameter"),
     };
     let address = match params.get("address").and_then(|v| v.as_str()) {
         Some(v) => v,
@@ -38,9 +42,9 @@ async fn connect(node: &mut Node, params: Option<&Value>) -> Response {
         None => return Response::error("missing 'transport' parameter"),
     };
 
-    debug!(npub = %npub, address = %address, transport = %transport, "API connect requested");
+    debug!(peer = %peer_key, address = %address, transport = %transport, "API connect requested");
 
-    match node.api_connect(npub, address, transport).await {
+    match node.api_connect(peer_key, address, transport).await {
         Ok(data) => Response::ok(data),
         Err(msg) => Response::error(msg),
     }
@@ -48,20 +52,24 @@ async fn connect(node: &mut Node, params: Option<&Value>) -> Response {
 
 /// Disconnect a peer.
 ///
-/// Params: `{"npub": "npub1..."}`
+/// Params: `{"pubkey": "<64-hex>"}` or `{"npub": "npub1..."}`
 async fn disconnect(node: &mut Node, params: Option<&Value>) -> Response {
     let Some(params) = params else {
         return Response::error("missing params for disconnect");
     };
 
-    let npub = match params.get("npub").and_then(|v| v.as_str()) {
+    let peer_key = match params
+        .get("pubkey")
+        .or_else(|| params.get("npub"))
+        .and_then(|v| v.as_str())
+    {
         Some(v) => v,
-        None => return Response::error("missing 'npub' parameter"),
+        None => return Response::error("missing 'pubkey' or 'npub' parameter"),
     };
 
-    debug!(npub = %npub, "API disconnect requested");
+    debug!(peer = %peer_key, "API disconnect requested");
 
-    match node.api_disconnect(npub).await {
+    match node.api_disconnect(peer_key).await {
         Ok(data) => Response::ok(data),
         Err(msg) => Response::error(msg),
     }

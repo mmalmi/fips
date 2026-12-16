@@ -431,6 +431,9 @@ where
     }
 
     fn wake_owner(&mut self, owner: OwnerId) {
+        if self.owners.is_empty() {
+            return;
+        }
         let Some(queues) = self.owners.get(&owner) else {
             return;
         };

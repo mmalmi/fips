@@ -26,6 +26,7 @@ pub(crate) struct LookupPeerPlan {
     pub(crate) used_fallback: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn plan_forward_peers(
     from: NodeAddr,
     origin: NodeAddr,

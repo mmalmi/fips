@@ -93,6 +93,7 @@ async fn endpoint_peer_snapshot_preserves_failures_with_unrelated_discovery_hist
     let pending = Identity::generate();
     let pending_config = PeerConfig::new(pending.npub(), "udp", "127.0.0.1:9");
     node.config.peers.push(pending_config.clone());
+    node.configured_peers = crate::node::ConfiguredPeerLookup::from_config(&node.config);
     node.retry_pending.insert(
         *pending.node_addr(),
         super::super::retry::RetryState::new(pending_config),

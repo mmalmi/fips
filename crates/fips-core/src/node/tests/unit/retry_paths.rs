@@ -904,6 +904,62 @@ async fn authenticated_discovered_udp_recovery_releases_payload_hold_for_validat
     }
 }
 
+#[tokio::test]
+async fn authenticated_bootstrap_udp_recovery_releases_payload_hold_for_validation() {
+    let mut node = make_node();
+    let transport_id = TransportId::new(77);
+    let link_id = LinkId::new(1);
+    let (conn, identity) = make_completed_connection(&mut node, link_id, transport_id, 1_000);
+    let node_addr = *identity.node_addr();
+    let peer_config = crate::config::PeerConfig {
+        npub: identity.npub(),
+        alias: None,
+        addresses: Vec::new(),
+        connect_policy: crate::config::ConnectPolicy::AutoConnect,
+        auto_reconnect: true,
+        discovery_fallback_transit: true,
+    };
+
+    node.config.peers = vec![peer_config.clone()];
+    node.add_connection(conn).unwrap();
+    node.promote_connection(link_id, identity, 2_000).unwrap();
+    node.bootstrap_transports
+        .register(transport_id, identity.npub());
+    node.mark_session_direct_path_degraded(node_addr, Node::now_ms());
+    node.retry_pending
+        .insert(node_addr, super::super::retry::RetryState::new(peer_config));
+
+    let (packet_tx, _packet_rx) = packet_channel(8);
+    let mut udp = UdpTransport::new(
+        transport_id,
+        Some("nostr-punched".to_string()),
+        crate::config::UdpConfig {
+            bind_addr: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        packet_tx,
+    );
+    udp.start_async().await.unwrap();
+    node.transports
+        .insert(transport_id, TransportHandle::Udp(udp));
+
+    node.make_direct_payload_eligible_for_validation_after_fmp_recovery(&node_addr);
+
+    assert!(
+        node.session_direct_degradation
+            .has_pending_validation(&node_addr),
+        "authenticated FMP recovery must not itself validate FSP payload"
+    );
+    assert!(
+        !node.session_direct_path_degradation_active(&node_addr, Node::now_ms()),
+        "an authenticated adopted NAT-traversed UDP carrier must be allowed to validate direct FSP recovery instead of staying pinned to fallback"
+    );
+
+    for transport in node.transports.values_mut() {
+        transport.stop().await.ok();
+    }
+}
+
 #[test]
 fn test_promote_clears_direct_degradation_hold_for_configured_static_path() {
     let mut node = make_node();

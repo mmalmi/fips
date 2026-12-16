@@ -509,3 +509,205 @@ async fn handle_msg1_treats_same_epoch_stale_peer_as_recovery() {
         "stale duplicate handling must not keep the dead link"
     );
 }
+
+#[tokio::test]
+async fn fresh_bootstrap_udp_peer_skips_redundant_traversal_and_paces_retry() {
+    use crate::transport::udp::UdpTransport;
+
+    let local_identity = Identity::generate();
+    let peer_identity = Identity::generate();
+    let peer = PeerIdentity::from_pubkey_full(peer_identity.pubkey_full());
+    let peer_addr = *peer.node_addr();
+    let peer_config = crate::config::PeerConfig {
+        npub: peer_identity.npub(),
+        alias: None,
+        addresses: vec![crate::config::PeerAddress::with_priority(
+            "udp",
+            "127.0.0.1:8",
+            1,
+        )],
+        connect_policy: crate::config::ConnectPolicy::AutoConnect,
+        auto_reconnect: true,
+        discovery_fallback_transit: false,
+    };
+
+    let mut config = Config::new();
+    config.node.discovery.nostr.enabled = true;
+    config.node.discovery.nostr.policy = crate::config::NostrDiscoveryPolicy::ConfiguredOnly;
+    config.peers.push(peer_config.clone());
+    let link_session = make_test_fmp_session(&local_identity, &peer_identity, [1; 8], [2; 8]);
+    let mut node = Node::with_identity(local_identity, config).expect("node");
+    let (packet_tx, packet_rx) = packet_channel(64);
+    node.packet_tx = Some(packet_tx.clone());
+    node.packet_rx = Some(packet_rx);
+
+    let primary_id = TransportId::new(2);
+    let mut primary_udp = UdpTransport::new(
+        primary_id,
+        Some("main".to_string()),
+        crate::config::UdpConfig {
+            bind_addr: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        packet_tx.clone(),
+    );
+    primary_udp.start_async().await.unwrap();
+    node.transports
+        .insert(primary_id, TransportHandle::Udp(primary_udp));
+
+    let bootstrap_id = TransportId::new(77);
+    let mut bootstrap_udp = UdpTransport::new(
+        bootstrap_id,
+        Some("nostr-punched".to_string()),
+        crate::config::UdpConfig {
+            bind_addr: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        packet_tx,
+    );
+    bootstrap_udp.start_async().await.unwrap();
+    node.transports
+        .insert(bootstrap_id, TransportHandle::Udp(bootstrap_udp));
+    node.bootstrap_transports
+        .register(bootstrap_id, peer_identity.npub());
+
+    let now_ms = Node::now_ms();
+    let mut active = ActivePeer::with_session(
+        peer,
+        LinkId::new(7),
+        now_ms,
+        ActivePeerSession {
+            session: link_session,
+            our_index: crate::utils::index::SessionIndex::new(11),
+            their_index: crate::utils::index::SessionIndex::new(12),
+            transport_id: bootstrap_id,
+            current_addr: TransportAddr::from_string("198.51.100.9:44444"),
+            link_stats: crate::transport::LinkStats::new(),
+            is_initiator: true,
+            remote_epoch: None,
+        },
+    );
+    active.touch(now_ms);
+    node.peers.insert(peer_addr, active);
+
+    let bootstrap = std::sync::Arc::new(NostrDiscovery::new_for_test());
+    node.nostr_discovery = Some(bootstrap.clone());
+
+    let mut state = super::super::retry::RetryState::new(peer_config);
+    state.retry_after_ms = 0;
+    state.reconnect = true;
+    node.retry_pending.insert(peer_addr, state);
+
+    node.process_pending_retries(now_ms).await;
+
+    assert_eq!(
+        bootstrap.active_initiator_count_for_test().await,
+        0,
+        "a healthy fresh adopted NAT-traversed UDP peer must not launch redundant hole-punch attempts"
+    );
+    let next_retry = node
+        .retry_pending
+        .get(&peer_addr)
+        .expect("opportunistic static endpoint probe remains scheduled");
+    assert!(
+        next_retry.retry_after_ms >= now_ms + 30_000,
+        "opportunistic static endpoint probing on a healthy adopted UDP peer should use calm 30s pacing, got {}ms",
+        next_retry.retry_after_ms.saturating_sub(now_ms)
+    );
+
+    for transport in node.transports.values_mut() {
+        transport.stop().await.ok();
+    }
+}
+
+#[tokio::test]
+async fn poll_nostr_discovery_ignores_redundant_traversal_for_fresh_bootstrap_udp_peer() {
+    use crate::discovery::EstablishedTraversal;
+    use crate::transport::udp::UdpTransport;
+    use std::net::UdpSocket;
+
+    let local_identity = Identity::generate();
+    let peer_identity = Identity::generate();
+    let peer = PeerIdentity::from_pubkey_full(peer_identity.pubkey_full());
+    let peer_addr = *peer.node_addr();
+    let peer_config = crate::config::PeerConfig {
+        npub: peer_identity.npub(),
+        alias: None,
+        addresses: vec![crate::config::PeerAddress::with_priority(
+            "udp",
+            "203.0.113.9:2121",
+            1,
+        )],
+        connect_policy: crate::config::ConnectPolicy::AutoConnect,
+        auto_reconnect: true,
+        discovery_fallback_transit: false,
+    };
+
+    let mut config = Config::new();
+    config.node.discovery.nostr.enabled = true;
+    config.peers.push(peer_config);
+    let link_session = make_test_fmp_session(&local_identity, &peer_identity, [1; 8], [2; 8]);
+    let mut node = Node::with_identity(local_identity, config).expect("node");
+    let (packet_tx, packet_rx) = packet_channel(16);
+    node.packet_tx = Some(packet_tx.clone());
+    node.packet_rx = Some(packet_rx);
+    node.state = NodeState::Running;
+
+    let bootstrap_id = TransportId::new(77);
+    let mut bootstrap_udp = UdpTransport::new(
+        bootstrap_id,
+        Some("nostr-punched".to_string()),
+        crate::config::UdpConfig {
+            bind_addr: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        packet_tx,
+    );
+    bootstrap_udp.start_async().await.unwrap();
+    node.transports
+        .insert(bootstrap_id, TransportHandle::Udp(bootstrap_udp));
+    node.bootstrap_transports
+        .register(bootstrap_id, peer_identity.npub());
+
+    let now_ms = Node::now_ms();
+    let mut active = ActivePeer::with_session(
+        peer,
+        LinkId::new(7),
+        now_ms,
+        ActivePeerSession {
+            session: link_session,
+            our_index: crate::utils::index::SessionIndex::new(11),
+            their_index: crate::utils::index::SessionIndex::new(12),
+            transport_id: bootstrap_id,
+            current_addr: TransportAddr::from_string("198.51.100.9:44444"),
+            link_stats: crate::transport::LinkStats::new(),
+            is_initiator: true,
+            remote_epoch: None,
+        },
+    );
+    active.touch(now_ms);
+    node.peers.insert(peer_addr, active);
+
+    let bootstrap = std::sync::Arc::new(NostrDiscovery::new_for_test());
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind local UDP socket");
+    bootstrap.push_event_for_test(BootstrapEvent::Established {
+        traversal: EstablishedTraversal::new(
+            "redundant-idle-bootstrap-udp",
+            peer_identity.npub(),
+            "127.0.0.1:9999".parse().unwrap(),
+            socket,
+        ),
+    });
+    node.nostr_discovery = Some(bootstrap);
+
+    let before_transports = node.transports.len();
+    let before_connections = node.connection_count();
+    node.poll_nostr_discovery().await;
+
+    assert_eq!(node.transports.len(), before_transports);
+    assert_eq!(node.connection_count(), before_connections);
+
+    for transport in node.transports.values_mut() {
+        transport.stop().await.ok();
+    }
+}

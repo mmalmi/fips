@@ -4,7 +4,36 @@ use super::*;
 #[derive(Debug, Default)]
 pub(in crate::node) struct ActivePeerRegistry {
     peers: HashMap<NodeAddr, ActivePeer>,
+    router_peers: HashSet<NodeAddr>,
     by_session_index: SessionIndexRegistry,
+}
+
+pub(in crate::node) enum RouterPeersIter<'a> {
+    AllPeers(std::collections::hash_map::Iter<'a, NodeAddr, ActivePeer>),
+    Indexed {
+        addrs: std::collections::hash_set::Iter<'a, NodeAddr>,
+        peers: &'a HashMap<NodeAddr, ActivePeer>,
+    },
+}
+
+impl<'a> Iterator for RouterPeersIter<'a> {
+    type Item = (&'a NodeAddr, &'a ActivePeer);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::AllPeers(iter) => iter.find(|(_, peer)| !peer.client_only),
+            Self::Indexed { addrs, peers } => {
+                for addr in addrs.by_ref() {
+                    if let Some(peer) = peers.get(addr)
+                        && !peer.client_only
+                    {
+                        return Some((addr, peer));
+                    }
+                }
+                None
+            }
+        }
+    }
 }
 
 impl ActivePeerRegistry {
@@ -14,11 +43,45 @@ impl ActivePeerRegistry {
         peer: ActivePeer,
     ) -> Option<ActivePeer> {
         debug_assert_eq!(&node_addr, peer.node_addr());
+        if peer.client_only {
+            self.router_peers.remove(&node_addr);
+        } else {
+            self.router_peers.insert(node_addr);
+        }
         self.peers.insert(node_addr, peer)
     }
 
     pub(in crate::node) fn remove(&mut self, node_addr: &NodeAddr) -> Option<ActivePeer> {
+        self.router_peers.remove(node_addr);
         self.peers.remove(node_addr)
+    }
+
+    pub(in crate::node) fn set_client_only(
+        &mut self,
+        node_addr: &NodeAddr,
+        client_only: bool,
+    ) -> bool {
+        let Some(peer) = self.peers.get_mut(node_addr) else {
+            return false;
+        };
+        peer.client_only = client_only;
+        if client_only {
+            self.router_peers.remove(node_addr);
+        } else {
+            self.router_peers.insert(*node_addr);
+        }
+        true
+    }
+
+    pub(in crate::node) fn router_peers(&self) -> RouterPeersIter<'_> {
+        if self.router_peers.len().saturating_mul(2) >= self.peers.len() {
+            RouterPeersIter::AllPeers(self.peers.iter())
+        } else {
+            RouterPeersIter::Indexed {
+                addrs: self.router_peers.iter(),
+                peers: &self.peers,
+            }
+        }
     }
 
     pub(in crate::node) fn get(&self, node_addr: &NodeAddr) -> Option<&ActivePeer> {
@@ -550,6 +613,18 @@ impl PeerLifecycleRegistry {
 
     pub(in crate::node) fn iter(&self) -> impl Iterator<Item = (&NodeAddr, &ActivePeer)> {
         self.active.iter()
+    }
+
+    pub(in crate::node) fn set_peer_client_only(
+        &mut self,
+        node_addr: &NodeAddr,
+        client_only: bool,
+    ) -> bool {
+        self.active.set_client_only(node_addr, client_only)
+    }
+
+    pub(in crate::node) fn router_peers(&self) -> impl Iterator<Item = (&NodeAddr, &ActivePeer)> {
+        self.active.router_peers()
     }
 
     #[cfg(test)]

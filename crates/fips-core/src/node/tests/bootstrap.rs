@@ -130,6 +130,101 @@ async fn test_failed_adopted_traversal_cleans_up_transport() {
 }
 
 #[tokio::test]
+async fn test_adopt_established_traversal_rejects_candidate_cap_before_starting_transport() {
+    let mut node = make_node();
+    let (packet_tx, packet_rx) = packet_channel(64);
+    node.packet_tx = Some(packet_tx);
+    node.packet_rx = Some(packet_rx);
+    node.state = NodeState::Running;
+
+    let peer = make_node();
+    let peer_identity = PeerIdentity::from_npub(&peer.npub()).unwrap();
+    for i in 0..4u64 {
+        let link_id = LinkId::new(100 + i);
+        let conn = PeerConnection::outbound(link_id, peer_identity, 1_000);
+        node.add_connection(conn).unwrap();
+    }
+
+    let adopted_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let handoff = EstablishedTraversal::new(
+        "sess-cap",
+        peer.npub(),
+        "127.0.0.1:9".parse().unwrap(),
+        adopted_socket,
+    )
+    .with_transport_name("nostr-punched");
+
+    let err = node
+        .adopt_established_traversal(handoff)
+        .await
+        .expect_err("candidate cap should reject handoff");
+    assert!(
+        err.to_string().contains("Peer candidate capacity reached"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        node.transports.is_empty(),
+        "capacity rejection should happen before allocating or starting an adopted UDP transport"
+    );
+}
+
+#[tokio::test]
+async fn test_adopt_established_traversal_reclaims_unanswered_probe_slot() {
+    let mut node = make_node();
+    let (packet_tx, packet_rx) = packet_channel(64);
+    node.packet_tx = Some(packet_tx.clone());
+    node.packet_rx = Some(packet_rx);
+    node.state = NodeState::Running;
+
+    let primary_id = TransportId::new(1);
+    let mut udp = UdpTransport::new(
+        primary_id,
+        Some("main".to_string()),
+        crate::config::UdpConfig {
+            bind_addr: Some("127.0.0.1:0".to_string()),
+            ..Default::default()
+        },
+        packet_tx,
+    );
+    udp.start_async().await.unwrap();
+    node.transports
+        .insert(primary_id, TransportHandle::Udp(udp));
+
+    let peer = make_node();
+    let peer_identity = PeerIdentity::from_npub(&peer.npub()).unwrap();
+    let peer_addr = *peer_identity.node_addr();
+    for port in 51820..51824u16 {
+        node.initiate_connection(
+            primary_id,
+            TransportAddr::from_string(&format!("127.0.0.1:{port}")),
+            peer_identity,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(node.peer_candidate_slots(&peer_addr), 0);
+
+    let adopted_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let handoff = EstablishedTraversal::new(
+        "sess-reclaim",
+        peer.npub(),
+        "127.0.0.1:9".parse().unwrap(),
+        adopted_socket,
+    )
+    .with_transport_name("nostr-punched");
+
+    let result = node
+        .adopt_established_traversal(handoff)
+        .await
+        .expect("established NAT traversal should reclaim an unanswered probe slot");
+    assert!(node.transports.contains_key(&result.transport_id));
+
+    for transport in node.transports.values_mut() {
+        transport.stop().await.ok();
+    }
+}
+
+#[tokio::test]
 async fn test_adopted_traversal_races_alternate_path_for_already_connected_peer() {
     let mut node = make_node();
     let (packet_tx, packet_rx) = packet_channel(64);

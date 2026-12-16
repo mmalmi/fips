@@ -22,7 +22,7 @@ impl Node {
             HashMap::with_capacity(new_peers.len());
         let mut new_order = Vec::with_capacity(new_peers.len());
         for peer in new_peers {
-            let identity = match PeerIdentity::from_npub(&peer.npub) {
+            let identity = match PeerIdentity::from_pubkey_str(&peer.npub) {
                 Ok(id) => id,
                 Err(e) => {
                     return Err(crate::node::NodeError::InvalidPeerNpub {
@@ -46,7 +46,7 @@ impl Node {
             .peers()
             .iter()
             .filter_map(|pc| {
-                PeerIdentity::from_npub(&pc.npub)
+                PeerIdentity::from_pubkey_str(&pc.npub)
                     .ok()
                     .map(|id| (*id.node_addr(), pc.clone()))
             })
@@ -93,7 +93,7 @@ impl Node {
                     state.reconnect = new_pc.auto_reconnect;
                     state.retry_after_ms = Self::now_ms();
                 }
-                let identity = PeerIdentity::from_npub(&new_pc.npub)
+                let identity = PeerIdentity::from_pubkey_str(&new_pc.npub)
                     .expect("new peer identities were validated before updating state");
                 self.peer_aliases.insert(
                     *node_addr,
@@ -153,7 +153,7 @@ impl Node {
 
         for peer_config in added_configs {
             outcome.added += 1;
-            let Ok(identity) = PeerIdentity::from_npub(&peer_config.npub) else {
+            let Ok(identity) = PeerIdentity::from_pubkey_str(&peer_config.npub) else {
                 continue;
             };
             let name = peer_config
@@ -192,7 +192,7 @@ impl Node {
                     error = %e,
                     "Failed to initiate connection for newly added peer"
                 );
-                if let Ok(peer_identity) = PeerIdentity::from_npub(&peer_config.npub) {
+                if let Ok(peer_identity) = PeerIdentity::from_pubkey_str(&peer_config.npub) {
                     self.schedule_retry_after_error(*peer_identity.node_addr(), Self::now_ms(), &e);
                 }
                 if (matches!(e, crate::node::NodeError::NoTransportForType(_))
@@ -207,7 +207,7 @@ impl Node {
         }
 
         for peer_config in auto_connect_refresh_configs {
-            let Ok(peer_identity) = PeerIdentity::from_npub(&peer_config.npub) else {
+            let Ok(peer_identity) = PeerIdentity::from_pubkey_str(&peer_config.npub) else {
                 continue;
             };
             let node_addr = *peer_identity.node_addr();
@@ -320,23 +320,18 @@ impl Node {
 
     pub(in crate::node) async fn refresh_peer_paths(
         &mut self,
-        npubs: Vec<String>,
+        peers: Vec<PeerIdentity>,
     ) -> Result<usize, crate::node::NodeError> {
         let mut refreshed = 0usize;
         let now_ms = Self::now_ms();
 
-        for npub in npubs {
-            let identity =
-                PeerIdentity::from_npub(&npub).map_err(|e| NodeError::InvalidPeerNpub {
-                    npub: npub.clone(),
-                    reason: e.to_string(),
-                })?;
+        for identity in peers {
             let node_addr = *identity.node_addr();
             let Some(peer_config) = self
                 .config
                 .auto_connect_peers()
                 .find(|pc| {
-                    PeerIdentity::from_npub(&pc.npub)
+                    PeerIdentity::from_pubkey_str(&pc.npub)
                         .map(|id| *id.node_addr() == node_addr)
                         .unwrap_or(false)
                 })
@@ -434,7 +429,7 @@ impl Node {
             .peers()
             .iter()
             .filter_map(|pc| {
-                PeerIdentity::from_npub(&pc.npub)
+                PeerIdentity::from_pubkey_str(&pc.npub)
                     .ok()
                     .map(|id| (id, pc.alias.clone()))
             })
@@ -463,7 +458,7 @@ impl Node {
         );
 
         for peer_config in peer_configs {
-            let peer_identity = match PeerIdentity::from_npub(&peer_config.npub) {
+            let peer_identity = match PeerIdentity::from_pubkey_str(&peer_config.npub) {
                 Ok(identity) => identity,
                 Err(_) => continue,
             };
@@ -491,7 +486,7 @@ impl Node {
                 // Schedule a retry so transient address-resolution failures
                 // (e.g. cached endpoints stale, NAT rebinds, all addresses
                 // currently unreachable) recover without a daemon restart.
-                if let Ok(peer_identity) = PeerIdentity::from_npub(&peer_config.npub) {
+                if let Ok(peer_identity) = PeerIdentity::from_pubkey_str(&peer_config.npub) {
                     self.schedule_retry_after_error(*peer_identity.node_addr(), Self::now_ms(), &e);
                 }
                 // No-transport and local-route failures most often mean the
@@ -614,11 +609,12 @@ impl Node {
         peer_config: &crate::config::PeerConfig,
         allow_same_path_refresh: bool,
     ) -> Result<bool, NodeError> {
-        let peer_identity =
-            PeerIdentity::from_npub(&peer_config.npub).map_err(|e| NodeError::InvalidPeerNpub {
+        let peer_identity = PeerIdentity::from_pubkey_str(&peer_config.npub).map_err(|e| {
+            NodeError::InvalidPeerNpub {
                 npub: peer_config.npub.clone(),
                 reason: e.to_string(),
-            })?;
+            }
+        })?;
         let peer_node_addr = *peer_identity.node_addr();
 
         if !self.peers.contains_key(&peer_node_addr) {
@@ -644,11 +640,12 @@ impl Node {
         peer_config: &crate::config::PeerConfig,
     ) -> Result<(), NodeError> {
         // Parse the peer's npub to get their identity
-        let peer_identity =
-            PeerIdentity::from_npub(&peer_config.npub).map_err(|e| NodeError::InvalidPeerNpub {
+        let peer_identity = PeerIdentity::from_pubkey_str(&peer_config.npub).map_err(|e| {
+            NodeError::InvalidPeerNpub {
                 npub: peer_config.npub.clone(),
                 reason: e.to_string(),
-            })?;
+            }
+        })?;
 
         let peer_node_addr = *peer_identity.node_addr();
 

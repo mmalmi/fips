@@ -114,50 +114,67 @@ impl WebRtcTransport {
         tasks.push(task);
     }
 
-    /// Query connection state synchronously.
-    pub fn connection_state_sync(&self, addr: &TransportAddr) -> ConnectionState {
-        let addr = match canonical_webrtc_addr(addr) {
-            Ok(addr) => addr,
-            Err(error) => return ConnectionState::Failed(error.to_string()),
-        };
+    fn lookup_connection_state_sync(&self, addr: &TransportAddr) -> Option<ConnectionState> {
         let pool = match self.pool.try_lock() {
             Ok(pool) => pool,
-            Err(_) => return ConnectionState::Connecting,
+            Err(_) => return Some(ConnectionState::Connecting),
         };
-        if pool.contains_key(&addr) {
-            return match self.ready.try_lock() {
-                Ok(ready) if ready.contains(&addr) => ConnectionState::Connected,
+        if pool.contains_key(addr) {
+            return Some(match self.ready.try_lock() {
+                Ok(ready) if ready.contains(addr) => ConnectionState::Connected,
                 _ => ConnectionState::Connecting,
-            };
+            });
         }
         drop(pool);
 
         let failed = match self.failed.try_lock() {
             Ok(failed) => failed,
-            Err(_) => return ConnectionState::Connecting,
+            Err(_) => return Some(ConnectionState::Connecting),
         };
-        if let Some(reason) = failed.get(&addr) {
-            return ConnectionState::Failed(reason.clone());
+        if let Some(reason) = failed.get(addr) {
+            return Some(ConnectionState::Failed(reason.clone()));
         }
         drop(failed);
 
         match self.pending.try_lock() {
-            Ok(pending) if pending.contains_key(&addr) => ConnectionState::Connecting,
+            Ok(pending) if pending.contains_key(addr) => Some(ConnectionState::Connecting),
             Ok(_)
                 if self
                     .recovering
                     .lock()
                     .expect("WebRTC recoveries")
-                    .contains_key(&addr) =>
+                    .contains_key(addr) =>
             {
-                ConnectionState::Connecting
+                Some(ConnectionState::Connecting)
             }
             // Outbound setup owns capacity before its task publishes a pending
             // dial. Node must retain that preparation through peer creation
             // and data-channel setup instead of retiring it as a missing dial.
-            Ok(_) if self.physical.has_connecting_owner(&addr) => ConnectionState::Connecting,
-            Ok(_) => ConnectionState::None,
-            Err(_) => ConnectionState::Connecting,
+            Ok(_) if self.physical.has_connecting_owner(addr) => Some(ConnectionState::Connecting),
+            Ok(_) => None,
+            Err(_) => Some(ConnectionState::Connecting),
         }
+    }
+
+    /// Query connection state synchronously.
+    pub fn connection_state_sync(&self, addr: &TransportAddr) -> ConnectionState {
+        // Stored keys in pool/failed/pending/recovering/physical are already
+        // validated canonical lowercase even-parity hex addresses, so a hit
+        // skips secp256k1 curve decompression and heap allocation.
+        if is_canonical_webrtc_hex(addr) {
+            if let Some(state) = self.lookup_connection_state_sync(addr) {
+                return state;
+            }
+            return match canonical_webrtc_addr(addr) {
+                Ok(_) => ConnectionState::None,
+                Err(error) => ConnectionState::Failed(error.to_string()),
+            };
+        }
+        let addr = match canonical_webrtc_addr(addr) {
+            Ok(addr) => addr,
+            Err(error) => return ConnectionState::Failed(error.to_string()),
+        };
+        self.lookup_connection_state_sync(&addr)
+            .unwrap_or(ConnectionState::None)
     }
 }

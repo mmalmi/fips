@@ -78,10 +78,66 @@ fn try_defer_raw_ingress(
     true
 }
 
+#[derive(Debug, Default)]
+struct DeferredRawIngressCache {
+    fsp_routes_version: std::sync::atomic::AtomicU64,
+    len: std::sync::atomic::AtomicUsize,
+    runnable: std::sync::atomic::AtomicBool,
+    min_expiry_ms: std::sync::atomic::AtomicU64,
+}
+
+impl DeferredRawIngressCache {
+    fn invalidate(&self) {
+        self.fsp_routes_version
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn store(&self, fsp_routes_version: u64, len: usize, runnable: bool, min_expiry_ms: u64) {
+        self.len.store(len, std::sync::atomic::Ordering::Relaxed);
+        self.runnable
+            .store(runnable, std::sync::atomic::Ordering::Relaxed);
+        self.min_expiry_ms
+            .store(min_expiry_ms, std::sync::atomic::Ordering::Relaxed);
+        self.fsp_routes_version
+            .store(fsp_routes_version, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn cached_runnable(&self, fsp_routes_version: u64, len: usize) -> Option<bool> {
+        if self
+            .fsp_routes_version
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == fsp_routes_version
+            && self.len.load(std::sync::atomic::Ordering::Relaxed) == len
+        {
+            Some(self.runnable.load(std::sync::atomic::Ordering::Relaxed))
+        } else {
+            None
+        }
+    }
+
+    fn is_non_runnable_unexpired(
+        &self,
+        fsp_routes_version: u64,
+        len: usize,
+        now_ms: u64,
+    ) -> bool {
+        self.fsp_routes_version
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == fsp_routes_version
+            && self.len.load(std::sync::atomic::Ordering::Relaxed) == len
+            && !self.runnable.load(std::sync::atomic::Ordering::Relaxed)
+            && now_ms
+                <= self
+                    .min_expiry_ms
+                    .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DataplaneTurnDriver {
     originated_session_observer: Option<Arc<dyn OriginatedSessionObserver>>,
     mover: Dataplane,
+    deferred_raw_cache: DeferredRawIngressCache,
     prepared_work: Vec<PreparedCryptoRun>,
     ready_slots: Vec<Arc<CryptoReadySlot>>,
     raw_ingress_drops: Vec<DataplaneRawIngressDrop>,
@@ -179,6 +235,7 @@ impl DataplaneTurnDriver {
     pub(crate) fn new(config: AdmissionConfig) -> Self {
         Self {
             mover: Dataplane::new(config),
+            deferred_raw_cache: DeferredRawIngressCache::default(),
             originated_session_observer: None,
             prepared_work: Vec::new(),
             ready_slots: Vec::new(),
@@ -213,14 +270,11 @@ impl DataplaneTurnDriver {
         self.mover.has_owner(owner)
     }
 
-    pub(crate) fn fsp_owner_destinations(&self) -> Vec<NodeAddr> {
-        self.mover.fsp_owner_destinations()
-    }
-
     pub(crate) fn owner_active_path(&self, owner: OwnerId) -> Option<TransportPath> {
         self.mover.owner_active_path(owner)
     }
 
+    #[cfg(test)]
     pub(crate) fn owner_fsp_next_hop(&self, owner: OwnerId) -> Option<NodeAddr> {
         self.mover.owner_fsp_next_hop(owner)
     }
@@ -286,6 +340,18 @@ impl DataplaneTurnDriver {
         self.mover.collect_fmp_mmp_reports(now)
     }
 
+    pub(crate) fn note_fmp_report_deadline(
+        &mut self,
+        owner: OwnerId,
+        due: Option<std::time::Instant>,
+    ) {
+        self.mover.note_fmp_report_deadline(owner, due);
+    }
+
+    pub(crate) fn mark_fmp_mmp_needs_scan(&mut self, owner: OwnerId) {
+        self.mover.mark_fmp_mmp_needs_scan(owner);
+    }
+
     pub(crate) fn collect_fsp_mmp_reports(
         &mut self,
         now: std::time::Instant,
@@ -334,6 +400,10 @@ impl DataplaneTurnDriver {
         signal: crate::proto::mmp::PathMtuSignal,
     ) -> Result<DataplaneFspPathMtuApplyResult, DataplaneFspMmpSkip> {
         self.mover.apply_fsp_path_mtu_signal(owner, signal)
+    }
+
+    pub(crate) fn min_fsp_rx_ages_by_next_hop(&self, now_ms: u64) -> HashMap<NodeAddr, u64> {
+        self.mover.min_fsp_rx_ages_by_next_hop(now_ms)
     }
 
     pub(crate) fn min_fsp_rx_age_for_next_hop(

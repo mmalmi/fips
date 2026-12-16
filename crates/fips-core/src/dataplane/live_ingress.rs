@@ -146,6 +146,7 @@ pub(crate) struct DataplaneEstablishedFastIngressSnapshot {
 }
 
 impl DataplaneEstablishedFastIngressSnapshot {
+    #[cfg(test)]
     fn register_fmp(
         &self,
         transport_id: TransportId,
@@ -157,6 +158,7 @@ impl DataplaneEstablishedFastIngressSnapshot {
         });
     }
 
+    #[cfg(test)]
     fn register_fsp(&self, source_addr: NodeAddr, route: DataplaneIngressRoute) {
         self.update_fsp(|routes| {
             routes.insert(source_addr, route);
@@ -168,15 +170,6 @@ impl DataplaneEstablishedFastIngressSnapshot {
             .direct_fsp
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = sources;
-    }
-
-    fn unregister_owner(&self, owner: OwnerId) {
-        self.update_fmp(|routes| {
-            routes.retain(|_, route| route.owner != owner);
-        });
-        self.update_fsp(|routes| {
-            routes.retain(|_, route| route.owner != owner);
-        });
     }
 
     fn fmp_routes(&self) -> Arc<HashMap<FmpIngressRouteKey, DataplaneIngressRoute>> {

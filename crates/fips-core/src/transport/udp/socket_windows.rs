@@ -365,6 +365,11 @@ mod platform {
             data: &[u8],
             dest: &SocketAddr,
         ) -> Result<usize, TransportError> {
+            match self.inner.try_send_to(data, *dest) {
+                Ok(n) => return Ok(n),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(TransportError::SendFailed(format!("{}", error))),
+            }
             match tokio::time::timeout(UDP_CONTROL_SEND_TIMEOUT, self.inner.send_to(data, dest))
                 .await
             {
@@ -375,12 +380,32 @@ mod platform {
             }
         }
 
+        /// Receive one datagram directly into a reusable buffer's spare capacity.
+        pub async fn recv_buf_from(
+            &self,
+            buf: &mut Vec<u8>,
+        ) -> Result<(usize, SocketAddr), TransportError> {
+            self.inner
+                .recv_buf_from(buf)
+                .await
+                .map_err(|e| TransportError::RecvFailed(format!("{}", e)))
+        }
+
+        /// Non-blocking drain of an additional ready datagram into a reusable buffer.
+        pub fn try_recv_buf_from(
+            &self,
+            buf: &mut Vec<u8>,
+        ) -> std::io::Result<(usize, SocketAddr)> {
+            self.inner.try_recv_buf_from(buf)
+        }
+
         /// Receive a payload, source address, kernel drop counter, and
         /// Linux UDP_GRO segment size.
         ///
         /// Returns `(bytes_read, source_addr, 0, 0)`. The drops and GRO fields
         /// are always 0 on Windows since kernel receive ancillary metadata is
         /// not available here.
+        #[cfg(test)]
         pub async fn recv_from(
             &self,
             buf: &mut [u8],

@@ -12,7 +12,7 @@ fn order_open_discovery_candidates(
     let mut unknown = Vec::new();
     let mut negative = Vec::new();
     for candidate in candidates {
-        match trust_scores.get(&candidate.0).copied() {
+        match trust_scores.get(&candidate.1).copied() {
             Some(score) if score > 0 => positive.push((score, candidate)),
             Some(score) if score < 0 => negative.push((score, candidate)),
             _ => unknown.push(candidate),
@@ -22,15 +22,15 @@ fn order_open_discovery_candidates(
     positive.sort_by(|(left_score, left), (right_score, right)| {
         right_score
             .cmp(left_score)
-            .then_with(|| right.2.cmp(&left.2))
-            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| right.3.cmp(&left.3))
+            .then_with(|| left.1.cmp(&right.1))
     });
-    unknown.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| left.0.cmp(&right.0)));
+    unknown.sort_by(|left, right| right.3.cmp(&left.3).then_with(|| left.1.cmp(&right.1)));
     negative.sort_by(|(left_score, left), (right_score, right)| {
         right_score
             .cmp(left_score)
-            .then_with(|| right.2.cmp(&left.2))
-            .then_with(|| left.0.cmp(&right.0))
+            .then_with(|| right.3.cmp(&left.3))
+            .then_with(|| left.1.cmp(&right.1))
     });
 
     let reserved_newcomers = newcomer_probe_slots.min(enqueue_budget).min(unknown.len());

@@ -24,6 +24,7 @@ pub(crate) struct DataplaneRouteTableOutboundSource<'a> {
 struct DataplaneRouteTableOutboundBuffers {
     endpoint_drops: Vec<DataplaneEndpointDataDrop>,
     deferred_endpoint_data_batches: Vec<NodeEndpointDataBatch>,
+    endpoint_routed_packets: Vec<OutboundPacket>,
     tun_drops: Vec<DataplaneTunOutboundDrop>,
     tun_deferred_packets: Vec<Vec<u8>>,
 }
@@ -79,6 +80,12 @@ impl DataplaneOutboundAdmission<'_> {
     fn batch(&mut self, source: DataplaneOutboundSource, packets: Vec<OutboundPacket>) {
         let admitted_before = self.admitted_before();
         self.driver.admit_outbound_packet_batch(packets, self.summary);
+        self.record(source, admitted_before);
+    }
+
+    fn packets(&mut self, source: DataplaneOutboundSource, packets: &mut Vec<OutboundPacket>) {
+        let admitted_before = self.admitted_before();
+        self.driver.admit_outbound_packets(packets, self.summary);
         self.record(source, admitted_before);
     }
 
@@ -207,11 +214,11 @@ impl DataplaneRouteTableOutboundSource<'_> {
         route_endpoint_data_batch_with_route_table(
             batch,
             self.routes,
-            &mut self.buffers.endpoint_drops,
+            &mut self.buffers.endpoint_routed_packets,
             &mut self.buffers.deferred_endpoint_data_batches,
             activity_tick,
             |packets| {
-                admission.batch(DataplaneOutboundSource::Endpoint, packets);
+                admission.packets(DataplaneOutboundSource::Endpoint, packets);
             },
         );
     }
