@@ -5,6 +5,30 @@ peer forwards using its own normal routing table. The paths can span multiple
 hops, converge downstream or have a different return path. They need no new
 wire format. Two first hops alone do not guarantee spare capacity.
 
+## Automatic selection
+
+With `reply_learned` routing, an unbound session can use a second observed
+relay by default. This uses authenticated receiver reports and existing
+adjacencies. It opens no new connections, sends no probe traffic and leaves
+direct delivery, explicit bindings, transit and sharing allowances alone.
+Up to 64 destinations can track a trial. Small packets stay on the primary.
+
+A trial needs two consecutive intervals of sustained traffic at similar
+delivery rates, with at least 32 packets and 32 KiB delivered per interval.
+The rate estimates delivered FSP bytes, including retransmissions. Start with
+one eighth of bulk bytes on the alternate. Grow to one quarter, one third
+and at most one half only while delivery improves by at least 5%.
+
+Back off for 30 seconds if the gain disappears, feedback goes stale, losses
+or latency grow too high, or congestion is signaled. Early arrivals can
+produce temporary gaps in the sequence. More than 5% reordering requires
+both an improving rate and a shorter round trip to continue. No receipt is
+attributed to a specific relay. Multipath cannot guarantee an improvement,
+particularly when the routes share a bottleneck.
+
+Set `node.routing.adaptive_multipath` to `false` to disable these trials.
+Explicit bindings remain available.
+
 ## Binding application traffic
 
 Use live, authorized first hops with independent estimates of sustainable wire
@@ -39,7 +63,7 @@ window. Very late packets can be dropped. Use TCP/FIPS for ordered bytes and
 retransmission. A cumulative TCP ACK covers bytes at the remote transport.
 Applications that need proof of processing must acknowledge it themselves.
 
-Session receiver reports cover all paths. After at least 32 new packets with
+Session receiver reports cover all paths. For explicit bindings, after at least 32 new packets with
 over one third reordered, the sender prefers the first eligible path for five
 seconds. This requires reports to be enabled. It cannot repair all bad delay
 estimates. Aggregate feedback cannot establish which relay delivered a byte,

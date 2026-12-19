@@ -96,6 +96,7 @@ impl Node {
             .dataplane
             .fsp_owner_activity(src_addr)
             .and_then(|activity| activity.last_outbound_next_hop());
+        self.refresh_adaptive_candidate(*src_addr, now_ms);
         let processed = match self.dataplane.process_fsp_mmp_receiver_report(
             *src_addr,
             &rr,

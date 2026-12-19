@@ -519,3 +519,40 @@ fn multipath_binding_refreshes_secondary_and_never_escapes_the_set() {
         Some(*outside.node_addr())
     );
 }
+
+#[test]
+fn adaptive_multipath_uses_only_live_unbound_learned_alternates() {
+    let mut node = make_node();
+    node.config.node.routing.mode = RoutingMode::ReplyLearned;
+    let a = add_peer(&mut node, 1);
+    let b = add_peer(&mut node, 2);
+    let remote = Identity::generate();
+    let dest = *remote.node_addr();
+    let id = PeerIdentity::from_pubkey_full(remote.pubkey_full());
+    node.learn_reverse_route(dest, *a.node_addr());
+    install_established_session_with_mmp(&mut node, &remote);
+    assert!(node.sync_dataplane_fsp_owner_from_current_session_via(&dest, Some(*a.node_addr()), 0));
+    let now = Node::now_ms();
+    node.refresh_adaptive_candidate(dest, now);
+    assert_eq!(node.dataplane.adaptive_hop(&dest), None);
+    node.learn_reverse_route(dest, *b.node_addr());
+    node.refresh_adaptive_candidate(dest, Node::now_ms());
+    assert_eq!(node.dataplane.adaptive_hop(&dest), Some(*b.node_addr()));
+    node.config.node.routing.adaptive_multipath = false;
+    node.refresh_adaptive_candidate(dest, Node::now_ms());
+    assert_eq!(node.dataplane.adaptive_hop(&dest), None);
+    node.config.node.routing.adaptive_multipath = true;
+    node.refresh_adaptive_candidate(dest, Node::now_ms());
+    assert_eq!(node.dataplane.adaptive_hop(&dest), Some(*b.node_addr()));
+    node.set_endpoint_source_route(id, Some(a)).unwrap();
+    node.refresh_adaptive_candidate(dest, Node::now_ms());
+    assert_eq!(node.dataplane.adaptive_hop(&dest), None);
+    node.set_endpoint_source_route(id, None).unwrap();
+    node.refresh_adaptive_candidate(dest, u64::MAX);
+    assert_eq!(node.dataplane.adaptive_hop(&dest), None);
+    node.refresh_adaptive_candidate(dest, Node::now_ms());
+    let hop = node.dataplane.adaptive_hop(&dest).unwrap();
+    node.record_active_route_failure(dest, hop);
+    node.refresh_adaptive_candidate(dest, Node::now_ms());
+    assert_eq!(node.dataplane.adaptive_hop(&dest), None);
+}

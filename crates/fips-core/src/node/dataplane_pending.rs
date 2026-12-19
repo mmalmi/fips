@@ -301,6 +301,8 @@ impl Node {
                 include_unresolved_transit,
                 self.session_direct_degradation.active_destinations(now_ms),
             );
+        // An alternate has no independent authority after a link/key change.
+        self.dataplane.invalidate_adaptive_hop(*next_hop_addr);
         // The ordinary reverse index covers the primary carrier only. Include
         // changes to secondary FMP keys, disconnections and returning paths.
         for (dest, paths) in &self.source_paths {

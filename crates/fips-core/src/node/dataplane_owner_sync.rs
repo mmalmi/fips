@@ -474,6 +474,47 @@ impl Node {
         Some((TransportPath::live(transport_id, remote_addr), path_mtu))
     }
 
+    pub(in crate::node) fn refresh_adaptive_candidate(&mut self, dest: NodeAddr, now: u64) {
+        let candidate = self.adaptive_candidate(dest, now);
+        self.dataplane.set_adaptive_route(dest, candidate);
+    }
+
+    fn adaptive_candidate(&self, dest: NodeAddr, now: u64) -> Option<(DataplaneFspWrapRoute, u64)> {
+        let config = &self.config.node.routing;
+        if !config.adaptive_multipath
+            || config.mode != crate::config::RoutingMode::ReplyLearned
+            || self.source_routes.contains_key(&dest)
+            || self.peers.get(&dest).is_some_and(|peer| peer.can_send())
+        {
+            return None;
+        }
+        let primary = self.dataplane.fsp_owner_next_hop(&dest)?;
+        let expiry = self.learned_routes.learned_expiry(&dest, primary, now)?;
+        let usable = |hop| {
+            self.peers
+                .get(&hop)
+                .is_some_and(|p| p.is_healthy() && p.can_send() && !p.client_only)
+        };
+        if !usable(primary) {
+            return None;
+        }
+        // Keep a valid trial stable across changes to learned route scores.
+        self.dataplane
+            .adaptive_hop(&dest)
+            .into_iter()
+            .chain(self.learned_routes.active_next_hops(&dest, now))
+            .find_map(|hop| {
+                if hop == primary || hop == dest || !usable(hop) {
+                    return None;
+                }
+                let until = self.learned_routes.learned_expiry(&dest, hop, now)?;
+                Some((
+                    self.dataplane_fsp_wrap_route_to(&dest, hop)?,
+                    expiry.min(until),
+                ))
+            })
+    }
+
     fn dataplane_fsp_wrap_route_to(
         &self,
         dest_addr: &NodeAddr,

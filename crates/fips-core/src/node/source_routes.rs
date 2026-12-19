@@ -106,7 +106,7 @@ impl Node {
             return SourceRouteQuality::default();
         };
         // Session reports cannot identify which branch delivered the bytes.
-        if self.source_paths.contains_key(&destination) {
+        if self.source_paths.contains_key(&destination) || activity.mixed_paths {
             let (sent_packets, _, sent_bytes, _) = activity.traffic_counters();
             return SourceRouteQuality {
                 sent_packets,

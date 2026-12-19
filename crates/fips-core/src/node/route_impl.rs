@@ -828,6 +828,9 @@ impl Node {
         clear_failed_output: bool,
     ) {
         let current_next_hop = self.dataplane.fsp_owner_next_hop(&destination);
+        if self.dataplane.adaptive_hop(&destination) == Some(next_hop) {
+            self.dataplane.set_adaptive_route(destination, None);
+        }
         let _ = self.dataplane.forget_fsp_data_route(destination, next_hop);
         if self.config.node.routing.mode == RoutingMode::ReplyLearned {
             self.learned_routes.quarantine_failed_next_hop(

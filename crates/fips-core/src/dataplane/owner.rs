@@ -553,6 +553,7 @@ pub(crate) enum OwnerReserveBlockReason {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DataplaneFspOwnerActivity {
+    pub(crate) mixed_paths: bool,
     fsp_session_start_ms: Option<u64>,
     last_rx_activity: Option<ActivityTick>,
     last_authenticated_rx_activity: Option<ActivityTick>,
@@ -812,6 +813,7 @@ pub(crate) struct OwnerState {
     fsp_coords_prefix: Vec<u8>,
     fsp_wrap_route: Option<DataplaneFspWrapRoute>,
     source_paths: Option<Box<FspPaths>>,
+    adaptive: Option<Box<AdaptiveRoute>>,
     fsp_mmp: Option<crate::mmp::MmpSessionState>,
     // None selects the current key; Some binds receiver metrics to this pending key instance.
     fsp_mmp_pending_receive_epoch: Option<u64>,

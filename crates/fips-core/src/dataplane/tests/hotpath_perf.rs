@@ -939,13 +939,30 @@ fn multipath_estimates_wire_time_without_allocating_or_requiring_order() {
 #[ignore = "CPU microbenchmark, run with --ignored --nocapture"]
 fn multipath_bench_reservations() {
     const N: usize = 4096;
-    for n in [1, 2, 4] {
+    for (n, adaptive) in [(1, false), (2, true), (2, false), (4, false)] {
         let mut trials = Vec::new();
         for _ in 0..11 {
             let dest = fsp_owner(100);
             let mut owner = OwnerState::new(dest, OwnerConfig::new(1, N + 1));
             owner.set_fsp_wrap_route(Some(make_fsp_wrap_route(fmp_owner(1), dest)));
-            if n > 1 {
+            if adaptive {
+                owner.adaptive = Some(Box::new(AdaptiveRoute {
+                    alternate: make_fsp_wrap_route(fmp_owner(2), dest),
+                    expires_ms: u64::MAX,
+                    controller: AdaptiveController {
+                        share: 2,
+                        last: Some(DeliverySample {
+                            time: 0,
+                            packets: 0,
+                            bytes: 0,
+                            highest: 0,
+                            reordered: 0,
+                            ce: 0,
+                        }),
+                        ..Default::default()
+                    },
+                }));
+            } else if n > 1 {
                 owner.install_source_paths(
                     (1..=n)
                         .map(|id| FspPath {
@@ -983,8 +1000,100 @@ fn multipath_bench_reservations() {
             assert_eq!(allocs.allocations, 0);
         }
         println!(
-            "multipath {n} paths, {} ns/reservation, zero allocations",
+            "multipath {n} paths, adaptive={adaptive}, {} ns/reservation, zero allocations",
             median_u128(&mut trials) / N as u128
         );
+    }
+}
+
+#[test]
+fn adaptive_multipath_reservations_grow_only_after_delivery_gain() {
+    let dest = fsp_owner(100);
+    let mut owner = OwnerState::new(dest, OwnerConfig::new(1, 2000));
+    let primary = make_fsp_wrap_route(fmp_owner(1), dest);
+    let alternate = make_fsp_wrap_route(fmp_owner(2), dest);
+    owner.set_fsp_wrap_route(Some(primary));
+    owner.adaptive = Some(Box::new(AdaptiveRoute {
+        alternate,
+        expires_ms: 10_000,
+        controller: AdaptiveController::default(),
+    }));
+    let mut rr = crate::mmp::report::ReceiverReport::decode(&[0; 67]).unwrap();
+    let mut sent = 0;
+    for (second, (packets, expected)) in [
+        (100, 0),
+        (100, 0),
+        (100, 0),
+        (120, 15),
+        (140, 35),
+        (162, 54),
+        (200, 100),
+        (100, 50),
+        (100, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let start = second as u64 * 1000;
+        let mut other = 0;
+        for i in 1..=packets {
+            let mut packet = OutboundPacket::fsp(
+                dest,
+                1,
+                PacketClass::Bulk,
+                0,
+                PacketBuffer::new(vec![0; 1000]),
+            )
+            .with_fsp_inner_header(
+                crate::protocol::SessionMessageType::EndpointData.to_byte(),
+                0,
+            )
+            .with_activity_tick(ActivityTick::new(start + 1000 * i / packets));
+            owner.reserve_outbound(&mut packet, sent).unwrap();
+            other += usize::from(packet.fsp_next_hop() == Some(alternate.next_hop_addr()));
+            sent += 1;
+        }
+        assert_eq!(other, expected, "window {second}");
+        let time = start + 1000;
+        rr.cumulative_packets_recv = sent;
+        rr.cumulative_bytes_recv = sent * 1000;
+        rr.highest_counter = sent;
+        rr.timestamp_echo = time as u32 - 20;
+        let controller = &mut owner.adaptive.as_mut().unwrap().controller;
+        controller.report(&rr, time, time as u32);
+        controller.report(&rr, time + 30, time as u32 + 30);
+    }
+}
+
+#[test]
+fn adaptive_multipath_no_gain_loss_latency_or_disorder_cools_down() {
+    for case in 0..4 {
+        let mut c = AdaptiveController::default();
+        let mut rr = crate::mmp::report::ReceiverReport::decode(&[0; 67]).unwrap();
+        for n in 1..=4 {
+            let time = n * 1000;
+            let packets = if n == 4 && case != 0 { 140 } else { 100 };
+            for i in 1..=packets {
+                let t = time - 1000 + i * 1000 / packets;
+                let (alternate, debt) = c.reserve(t, 1000);
+                c.commit(t, 1000, alternate, debt);
+            }
+            rr.timestamp_echo = time as u32 - 20;
+            rr.cumulative_packets_recv += packets;
+            rr.cumulative_bytes_recv += packets * 1000;
+            rr.highest_counter += packets;
+            if n == 4 {
+                assert_eq!(c.share, 1);
+                match case {
+                    1 => rr.highest_counter += 20,
+                    2 => rr.cumulative_reorder_count = 45,
+                    3 => rr.timestamp_echo -= 100,
+                    _ => {}
+                }
+            }
+            c.report(&rr, time, time as u32);
+        }
+        assert_eq!(c.share, 0);
+        assert_eq!(c.until, 34000);
     }
 }

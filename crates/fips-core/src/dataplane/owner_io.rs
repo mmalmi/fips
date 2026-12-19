@@ -149,6 +149,22 @@ impl OwnerState {
         self.apply_fsp_wrap_route(packet);
         self.apply_fsp_direct_transport_flag(packet);
         let used_coords = self.prepare_fsp_coords_warmup(packet);
+        let mut adaptive = None;
+        if let Some(state) = self.adaptive.as_mut()
+            && owner_routed
+            && let Some(tick) = packet.activity_tick
+            && tick.get() < state.expires_ms
+            && packet.fsp_application_data_len().is_some()
+            && let Some(bytes) = packet.fsp_wrapped_wire_len()
+            && bytes >= 512
+            && bytes <= usize::from(state.alternate.path_mtu)
+        {
+            let (alternate, debt) = state.controller.reserve(tick.get(), bytes);
+            if alternate {
+                packet.post_seal = OutboundPostSeal::FmpWrap(state.alternate);
+            }
+            adaptive = Some((tick.get(), bytes, alternate, debt));
+        }
         let mut reservation = None;
         if let Some(paths) = &self.source_paths
             && owner_routed
@@ -193,6 +209,9 @@ impl OwnerState {
         // Admission runs before sequence and metric reservation. A local quota
         // rejection is not a wire loss, and cannot consume coordinate warmup.
         let counter = self.reserve_send_counter(packet.send_epoch)?;
+        if let (Some(state), Some((now, bytes, alternate, debt))) = (&mut self.adaptive, adaptive) {
+            state.controller.commit(now, bytes, alternate, debt);
+        }
         if let (Some(paths), Some((index, finish))) = (&mut self.source_paths, reservation) {
             paths.paths[index].free_us = finish;
         }
@@ -767,6 +786,13 @@ impl OwnerState {
         };
 
         let our_timestamp_ms = now_ms.wrapping_sub(session_start_ms) as u32;
+        if let Some(state) = &mut self.adaptive {
+            let mixed = state.controller.sampled_alternate;
+            state.controller.report(rr, now_ms, our_timestamp_ms);
+            if mixed || state.controller.share != 0 {
+                return Err(DataplaneFspMmpSkip::UnattributableReport);
+            }
+        }
         if let Some(paths) = self.source_paths.as_mut() {
             paths.report(
                 rr.cumulative_packets_recv,

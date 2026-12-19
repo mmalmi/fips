@@ -46,6 +46,7 @@ impl OwnerState {
                 .map_or_else(Vec::new, |(_, prefix)| prefix),
             fsp_wrap_route: None,
             source_paths: None,
+            adaptive: None,
             fsp_mmp: config
                 .fsp_mmp
                 .map(|mmp| crate::mmp::MmpSessionState::new(&mmp.config, mmp.is_initiator)),
@@ -119,6 +120,7 @@ impl OwnerState {
         self.fsp_previous_draining_k_bit = None;
         self.fsp_coords_warmup_remaining = 0;
         self.fsp_coords_prefix.clear();
+        self.adaptive = None;
         self.fsp_wrap_route = None;
         self.source_paths = None;
         if let Some(mmp) = &mut self.fsp_mmp {
@@ -453,6 +455,9 @@ impl OwnerState {
         if self.owner.protocol() != PacketProtocol::Fsp {
             return false;
         }
+        if self.fsp_current_k_bit != current_k_bit {
+            self.adaptive = None;
+        }
         self.fsp_current_k_bit = current_k_bit;
         self.fsp_previous_draining_k_bit = previous_draining_k_bit;
         if previous_draining_k_bit.is_none() {
@@ -477,6 +482,9 @@ impl OwnerState {
         }
         if route.is_none() {
             self.source_paths = None;
+        }
+        if self.fsp_wrap_route != route || route.is_none() || self.source_paths.is_some() {
+            self.adaptive = None;
         }
         self.fsp_wrap_route = route;
         true
@@ -841,6 +849,9 @@ impl OwnerState {
 
     pub(crate) fn fsp_activity(&self) -> Option<DataplaneFspOwnerActivity> {
         (self.owner.protocol() == PacketProtocol::Fsp).then_some(DataplaneFspOwnerActivity {
+            mixed_paths: self.adaptive.as_ref().is_some_and(|state| {
+                state.controller.share != 0 || state.controller.sampled_alternate
+            }),
             fsp_session_start_ms: self.fsp_session_start_ms,
             last_rx_activity: self.last_rx_activity,
             last_authenticated_rx_activity: self.last_authenticated_rx_activity,

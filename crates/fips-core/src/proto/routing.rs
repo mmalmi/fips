@@ -284,6 +284,19 @@ impl LearnedRouteTable {
         })
     }
 
+    pub(crate) fn learned_expiry(
+        &self,
+        destination: &NodeAddr,
+        hop: NodeAddr,
+        now: u64,
+    ) -> Option<u64> {
+        self.routes
+            .get(destination)?
+            .iter()
+            .find(|r| r.next_hop == hop && r.failures == 0 && r.expires_at_ms > now)
+            .map(|r| r.expires_at_ms)
+    }
+
     pub(crate) fn active_next_hops<'a>(
         &'a self,
         destination: &NodeAddr,

@@ -141,6 +141,7 @@ pub(crate) struct DataplaneLiveNode {
     fmp_report_deadline: Option<std::time::Instant>,
     #[cfg(test)]
     pub(crate) fsp_route_replacements: u64,
+    adaptive_hops: HashMap<NodeAddr, NodeAddr>,
     fsp_owner_next_hops: HashMap<NodeAddr, Option<NodeAddr>>,
     fsp_owners_by_next_hop: HashMap<NodeAddr, Vec<NodeAddr>>,
     fsp_owners_without_next_hop: std::collections::HashSet<NodeAddr>,
@@ -181,6 +182,7 @@ impl DataplaneLiveNode {
             fmp_report_deadline: None,
             #[cfg(test)]
             fsp_route_replacements: 0,
+            adaptive_hops: HashMap::new(),
             fsp_owner_next_hops: HashMap::new(),
             fsp_owners_by_next_hop: HashMap::new(),
             fsp_owners_without_next_hop: std::collections::HashSet::new(),
@@ -189,6 +191,10 @@ impl DataplaneLiveNode {
     }
 
     fn track_fsp_owner_next_hop(&mut self, dest: NodeAddr, next_hop: Option<NodeAddr>) {
+        if self.fsp_owner_next_hops.get(&dest).copied().flatten() != next_hop || next_hop.is_none()
+        {
+            self.adaptive_hops.remove(&dest);
+        }
         if let Some(previous) = self.fsp_owner_next_hops.insert(dest, next_hop) {
             if previous == next_hop {
                 return;
@@ -225,6 +231,7 @@ impl DataplaneLiveNode {
     }
 
     fn untrack_fsp_owner(&mut self, dest: NodeAddr) {
+        self.adaptive_hops.remove(&dest);
         let Some(previous) = self.fsp_owner_next_hops.remove(&dest) else {
             return;
         };
@@ -833,6 +840,7 @@ impl DataplaneLiveNode {
             PacketProtocol::Fsp => self.untrack_fsp_owner(owner.node_addr()),
             PacketProtocol::Fmp => {
                 let hop = owner.node_addr();
+                self.invalidate_adaptive_hop(hop);
                 if self.fsp_owners_by_next_hop.contains_key(&hop) {
                     self.fsp_next_hops_missing_fmp.insert(hop);
                 }

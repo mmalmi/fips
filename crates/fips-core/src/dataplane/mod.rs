@@ -58,6 +58,7 @@ const AEAD_TAG_SIZE: usize = crate::noise::TAG_SIZE;
 include!("types.rs");
 include!("session_wrap.rs");
 include!("multipath.rs");
+include!("adaptive.rs");
 include!("wire.rs");
 include!("admission.rs");
 include!("source_wait.rs");
