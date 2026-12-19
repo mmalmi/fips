@@ -537,6 +537,9 @@ fn adaptive_multipath_uses_only_live_unbound_learned_alternates() {
     assert_eq!(node.dataplane.adaptive_hop(&dest), None);
     node.learn_reverse_route(dest, *b.node_addr());
     node.refresh_adaptive_candidate(dest, Node::now_ms());
+    assert_eq!(node.dataplane.adaptive_hop(&dest), None);
+    node.config.node.routing.adaptive_multipath = true;
+    node.refresh_adaptive_candidate(dest, Node::now_ms());
     assert_eq!(node.dataplane.adaptive_hop(&dest), Some(*b.node_addr()));
     node.config.node.routing.adaptive_multipath = false;
     node.refresh_adaptive_candidate(dest, Node::now_ms());
@@ -555,4 +558,29 @@ fn adaptive_multipath_uses_only_live_unbound_learned_alternates() {
     node.record_active_route_failure(dest, hop);
     node.refresh_adaptive_candidate(dest, Node::now_ms());
     assert_eq!(node.dataplane.adaptive_hop(&dest), None);
+}
+
+#[test]
+fn default_learned_session_fails_over_without_an_adaptive_trial() {
+    let mut node = make_node();
+    node.config.node.routing.mode = RoutingMode::ReplyLearned;
+    let a = *add_peer(&mut node, 1).node_addr();
+    let b = *add_peer(&mut node, 2).node_addr();
+    let remote = Identity::generate();
+    let dest = *remote.node_addr();
+    node.learn_reverse_route(dest, a);
+    install_established_session_with_mmp(&mut node, &remote);
+    assert!(node.sync_dataplane_fsp_owner_from_current_session_via(&dest, Some(a), 0));
+
+    for _ in 0..8 {
+        node.learn_reverse_route(dest, b);
+        node.refresh_adaptive_candidate(dest, Node::now_ms());
+        assert_eq!(node.dataplane.adaptive_hop(&dest), None);
+        assert_eq!(node.dataplane.fsp_owner_next_hop(&dest), Some(a));
+    }
+
+    node.record_active_route_failure(dest, a);
+    assert_eq!(node.dataplane.fsp_owner_next_hop(&dest), Some(b));
+    node.learn_reverse_route(dest, a);
+    assert_eq!(node.dataplane.fsp_owner_next_hop(&dest), Some(b));
 }

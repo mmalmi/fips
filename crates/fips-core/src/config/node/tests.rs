@@ -91,6 +91,7 @@ fn test_routing_config_defaults() {
     assert_eq!(c.learned_ttl_secs, 300);
     assert_eq!(c.max_learned_routes_per_dest, 4);
     assert_eq!(c.learned_fallback_explore_interval, 16);
+    assert!(!c.adaptive_multipath);
 }
 
 #[test]
@@ -101,6 +102,9 @@ fn test_routing_config_yaml() {
     assert_eq!(c.learned_ttl_secs, 120);
     assert_eq!(c.max_learned_routes_per_dest, 2);
     assert_eq!(c.learned_fallback_explore_interval, 8);
+    assert!(!c.adaptive_multipath);
+    let enabled: RoutingConfig = serde_yaml::from_str("adaptive_multipath: true").unwrap();
+    assert!(enabled.adaptive_multipath);
 }
 
 #[test]

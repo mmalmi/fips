@@ -335,8 +335,8 @@ pub struct RoutingConfig {
     /// instead so new paths can be discovered (`0` disables fallback exploration).
     #[serde(default = "RoutingConfig::default_learned_fallback_explore_interval")]
     pub learned_fallback_explore_interval: u64,
-    /// Test a second observed reply path for sustained bulk transfers.
-    #[serde(default = "RoutingConfig::default_adaptive_multipath")]
+    /// Opt in to trials of a second learned path for sustained bulk transfers.
+    #[serde(default)]
     pub adaptive_multipath: bool,
 }
 
@@ -347,16 +347,12 @@ impl Default for RoutingConfig {
             learned_ttl_secs: 300,
             max_learned_routes_per_dest: 4,
             learned_fallback_explore_interval: 16,
-            adaptive_multipath: true,
+            adaptive_multipath: false,
         }
     }
 }
 
 impl RoutingConfig {
-    fn default_adaptive_multipath() -> bool {
-        true
-    }
-
     fn default_learned_ttl_secs() -> u64 {
         300
     }

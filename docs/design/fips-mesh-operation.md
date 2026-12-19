@@ -225,14 +225,15 @@ priority chain. This is the core routing algorithm.
 3. **Reply-learned routing** — In `reply_learned` mode, prefer locally
    observed reverse paths before coordinate-based routing. These are not peer
    reachability claims; they are learned from inbound traffic and verified
-   lookup responses. Multiple live candidates are selected with smooth weighted
+   lookup responses. For route discovery and forwarding, the node uses smooth weighted
    round-robin, so high-score routes carry more packets while weaker candidates
    still receive exploratory traffic. Every
    `node.routing.learned_fallback_explore_interval` learned-route selections,
    the node tries the coordinate/bloom/tree route instead, giving non-learned
    paths a chance to prove themselves with return traffic.
-   Sources can also [bind multiple first hops](multipath.md) for one
-   application session using estimated bandwidth and delay.
+   An established FSP session normally keeps one first hop and can switch
+   when it fails. Sources can [opt in to adaptive trials or bind multiple
+   first hops](multipath.md) for application traffic.
 
 4. **Bloom-guided routing** — One or more peers' bloom filters contain the
    destination. Select the best peer by composite key:
