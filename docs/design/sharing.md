@@ -33,8 +33,7 @@ flag from the wire. Admitted transit attempts are final even on downstream loss.
   periods, expire after 24 hours of inactivity, expire empty accounts after
   60 seconds. Limits and balances are in memory. Restarting resets them.
 - Free traffic consumes both a peer bucket (8 KiB/s, 16 KiB burst) and a
-  shared bucket (32 KiB/s, 64 KiB burst). A 25-slot hourly ring conservatively
-  limits any rolling 24 hours to 100 MiB free across all identities.
+  shared bucket (32 KiB/s, 64 KiB burst). Both refill continuously.
 - Every 250 ms, allow at most a quarter of the aggregate byte and admission
   rates (16 MiB/s and 16,384 attempts/s by default). These count session
   payload bytes or application chunks, excluding headers and lower-layer
@@ -60,7 +59,7 @@ with anyone can run:
 
 ```sh
 fips --share-bytes-per-second 1048576 --free-peer-rate 1048576 \
-  --free-total-rate 1048576 --free-daily-bytes 90596966400
+  --free-total-rate 1048576
 ```
 
 The same free allowance controls work for smaller donations. No distinct

@@ -54,9 +54,6 @@ struct SharingArgs {
     /// Aggregate free donation rate in bytes per second.
     #[arg(long, requires = "share_bytes_per_second")]
     free_total_rate: Option<u64>,
-    /// Free bytes shared across peers per rolling day.
-    #[arg(long, requires = "share_bytes_per_second")]
-    free_daily_bytes: Option<u64>,
 }
 
 /// Run the FIPS daemon (shared between foreground and service modes).
@@ -171,9 +168,6 @@ async fn run_daemon(
             free_peer_burst: peer.saturating_mul(2),
             free_total_rate: total,
             free_total_burst: total.saturating_mul(2),
-            free_daily_bytes: sharing
-                .free_daily_bytes
-                .unwrap_or(defaults.free_daily_bytes),
             ..defaults
         };
         node.set_forwarding_policy(Some(std::sync::Arc::new(PeerSharing::new(limits))));
