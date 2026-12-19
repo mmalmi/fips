@@ -145,9 +145,24 @@ impl OwnerState {
             u16::MAX
         };
         self.refresh_fsp_outbound_headers(packet);
+        let owner_routed = matches!(packet.post_seal, OutboundPostSeal::Transport);
         self.apply_fsp_wrap_route(packet);
         self.apply_fsp_direct_transport_flag(packet);
         let used_coords = self.prepare_fsp_coords_warmup(packet);
+        let mut reservation = None;
+        if let Some(paths) = &self.source_paths
+            && owner_routed
+            && packet.fsp_application_data_len().is_some()
+            && let Some(bytes) = packet.fsp_wrapped_wire_len()
+        {
+            // Reserve provisionally. A local policy may reject or retry this
+            // exact packet, and must see the actual selected hop before sealing.
+            let (index, finish) = paths
+                .choose(packet.activity_tick, bytes)
+                .ok_or(OwnerReserveError::SourcePolicy)?;
+            packet.post_seal = OutboundPostSeal::FmpWrap(paths.paths[index].route);
+            reservation = Some((index, finish));
+        }
         if let Some(preparation) = packet.originated_preparation.as_ref()
             && let OutboundPostSeal::FmpWrap(route) = packet.post_seal
         {
@@ -178,6 +193,9 @@ impl OwnerState {
         // Admission runs before sequence and metric reservation. A local quota
         // rejection is not a wire loss, and cannot consume coordinate warmup.
         let counter = self.reserve_send_counter(packet.send_epoch)?;
+        if let (Some(paths), Some((index, finish))) = (&mut self.source_paths, reservation) {
+            paths.paths[index].free_us = finish;
+        }
         if used_coords {
             self.fsp_coords_warmup_remaining = self.fsp_coords_warmup_remaining.saturating_sub(1);
         }
@@ -749,6 +767,16 @@ impl OwnerState {
         };
 
         let our_timestamp_ms = now_ms.wrapping_sub(session_start_ms) as u32;
+        if let Some(paths) = self.source_paths.as_mut() {
+            paths.report(
+                rr.cumulative_packets_recv,
+                rr.cumulative_reorder_count,
+                rr.interval_packets_recv,
+                now_ms,
+            );
+            // The aggregate sample does not authenticate any one carrier.
+            return Err(DataplaneFspMmpSkip::UnattributableReport);
+        }
         let echo_age = our_timestamp_ms.wrapping_sub(rr.timestamp_echo);
         let echo_covers = |tick: ActivityTick| {
             rr.timestamp_echo != 0

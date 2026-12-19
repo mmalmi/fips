@@ -37,7 +37,7 @@ mod routing;
 mod service_carrier;
 mod service_receiver;
 mod status;
-pub use routing::SourceRouteQuality;
+pub use routing::{SourcePath, SourceRouteQuality};
 
 #[cfg(test)]
 mod tests;

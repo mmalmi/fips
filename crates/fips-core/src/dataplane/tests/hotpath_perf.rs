@@ -881,3 +881,110 @@ async fn udp_transport_skips_interleaved_oversized_datagrams_without_dropping_or
     );
     transport.stop_async().await.unwrap();
 }
+
+fn multipath_test_pair() -> FspPaths {
+    FspPaths {
+        paths: [1, 2]
+            .into_iter()
+            .map(|id| FspPath {
+                route: make_fsp_wrap_route(fmp_owner(id), fsp_owner(3)).with_path_mtu(1400),
+                bytes_per_second: if id == 1 { 1_000_000 } else { 500_000 },
+                delay_us: 8000,
+                free_us: 0,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn multipath_estimates_wire_time_without_allocating_or_requiring_order() {
+    let mut paths = multipath_test_pair();
+    let mut counts = [0; 2];
+    let (_, allocations) = measure(|| {
+        for _ in 0..3000 {
+            let (idx, finish) = paths.choose(Some(ActivityTick::new(0)), 1000).unwrap();
+            paths.paths[idx].free_us = finish;
+            counts[idx] += 1;
+        }
+    });
+    assert_eq!(counts, [2000, 1000]);
+    assert_eq!(allocations.allocations, 0);
+    paths.paths[0].route.path_mtu = 900;
+    assert_eq!(paths.choose(None, 1000).unwrap().0, 1);
+    assert_eq!(paths.choose(None, 1500), None);
+    paths.paths[0].route.path_mtu = 1400;
+    paths.paths[0].free_us = 10_000_000;
+    paths.report(100, 40, 100, 2500);
+    assert_eq!(
+        paths.choose(Some(ActivityTick::new(3000)), 1000).unwrap().0,
+        0
+    );
+    paths.report(50, 20, 50, 6000);
+    paths.report(100, 40, 100, 7000);
+    assert_eq!(
+        paths.choose(Some(ActivityTick::new(7500)), 1000).unwrap().0,
+        1
+    );
+    assert_eq!(
+        paths
+            .choose(Some(ActivityTick::new(11000)), 1000)
+            .unwrap()
+            .0,
+        0
+    );
+}
+
+#[test]
+#[ignore = "CPU microbenchmark, run with --ignored --nocapture"]
+fn multipath_bench_reservations() {
+    const N: usize = 4096;
+    for n in [1, 2, 4] {
+        let mut trials = Vec::new();
+        for _ in 0..11 {
+            let dest = fsp_owner(100);
+            let mut owner = OwnerState::new(dest, OwnerConfig::new(1, N + 1));
+            owner.set_fsp_wrap_route(Some(make_fsp_wrap_route(fmp_owner(1), dest)));
+            if n > 1 {
+                owner.install_source_paths(
+                    (1..=n)
+                        .map(|id| FspPath {
+                            route: make_fsp_wrap_route(fmp_owner(id), dest),
+                            bytes_per_second: 1_000_000,
+                            delay_us: 8_000,
+                            free_us: 0,
+                        })
+                        .collect(),
+                );
+            }
+            let mut packets: Vec<_> = (0..N)
+                .map(|i| {
+                    OutboundPacket::fsp(
+                        dest,
+                        1,
+                        PacketClass::Bulk,
+                        0,
+                        PacketBuffer::new(vec![0; 1000]),
+                    )
+                    .with_fsp_inner_header(
+                        crate::protocol::SessionMessageType::EndpointData.to_byte(),
+                        0,
+                    )
+                    .with_activity_tick(ActivityTick::new((i / 8) as u64))
+                })
+                .collect();
+            let start = Instant::now();
+            let (_, allocs) = measure(|| {
+                for (i, packet) in packets.iter_mut().enumerate() {
+                    std::hint::black_box(owner.reserve_outbound(packet, i as u64).unwrap());
+                }
+            });
+            trials.push(start.elapsed().as_nanos());
+            assert_eq!(allocs.allocations, 0);
+        }
+        println!(
+            "multipath {n} paths, {} ns/reservation, zero allocations",
+            median_u128(&mut trials) / N as u128
+        );
+    }
+}

@@ -309,36 +309,29 @@ impl LearnedRouteTable {
         let routes = self.routes.get_mut(destination)?;
         routes.retain(|route| route.expires_at_ms > now_ms);
 
-        let sendable = routes
-            .iter()
-            .enumerate()
-            .filter(|(_, route)| route.failures == 0 && can_send(&route.next_hop))
-            .map(|(index, route)| (index, route.weight()))
-            .collect::<Vec<_>>();
-        if sendable.is_empty() {
-            return None;
-        }
-
-        let total_weight = sendable.iter().map(|(_, weight)| *weight).sum::<f64>();
-        let mut selected = sendable[0].0;
-
-        for (index, weight) in sendable {
-            routes[index].current_weight += weight;
-            let selected_route = &routes[selected];
-            let candidate = &routes[index];
-            let better = candidate.current_weight > selected_route.current_weight
-                || (candidate.current_weight == selected_route.current_weight
-                    && compare_routes(candidate, selected_route).is_lt());
-            if better {
-                selected = index;
+        // A preview of the best candidate only needs one mutable reference.
+        // Selection changes neither score nor recency, so no resort is needed.
+        let mut selected: Option<&mut LearnedRoute> = None;
+        let mut total = 0.0;
+        for route in routes {
+            if route.failures != 0 || !can_send(&route.next_hop) {
+                continue;
+            }
+            let weight = route.weight();
+            total += weight;
+            route.current_weight += weight;
+            if selected.as_ref().is_none_or(|best| {
+                route.current_weight > best.current_weight
+                    || (route.current_weight == best.current_weight
+                        && compare_routes(route, best).is_lt())
+            }) {
+                selected = Some(route);
             }
         }
-
-        routes[selected].current_weight -= total_weight;
-        routes[selected].selected = routes[selected].selected.saturating_add(1);
-        let next_hop = routes[selected].next_hop;
-        Self::sort_and_truncate(routes, routes.len());
-        Some(next_hop)
+        let selected = selected?;
+        selected.current_weight -= total;
+        selected.selected = selected.selected.saturating_add(1);
+        Some(selected.next_hop)
     }
 
     pub(crate) fn record_selected(
@@ -654,6 +647,23 @@ mod tests {
             exploration.should_explore(&dest, 4, 2),
             "a relearned destination should not inherit stale exploration pacing"
         );
+    }
+
+    #[test]
+    fn multipath_learned_selection_does_not_allocate() {
+        let mut table = LearnedRouteTable::default();
+        for hop in 1..=4 {
+            table.learn(addr(5), addr(hop), 0, 60, 4);
+        }
+        let mut counts = [0; 4];
+        let (_, allocations) = crate::test_allocations::measure(|| {
+            for _ in 0..400 {
+                let hop = table.select_next_hop(&addr(5), 1, |_| true).unwrap();
+                counts[hop.as_bytes()[15] as usize - 1] += 1;
+            }
+        });
+        assert_eq!(counts, [100; 4]);
+        assert_eq!(allocations.allocations, 0);
     }
 
     #[test]

@@ -540,3 +540,57 @@ fn waiting_forwarded_data_serves_highest_funded_bid_then_fifo() {
     assert_eq!(pop(&mut queue, Lane::Background), [0]);
     assert_eq!(queue.len(), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn multipath_retry_charges_actual_hop_then_respects_rebinding() {
+    let (mut driver, policy, owner) = waiting_driver(AdmissionConfig::new(4, 2));
+    let state = driver.owner_mut(owner).unwrap();
+    let first = state.fsp_wrap_route.unwrap();
+    let second = DataplaneFspWrapRoute {
+        fmp_owner: fmp_owner(982),
+        ..first
+    };
+    state.install_source_paths(vec![
+        FspPath {
+            route: first,
+            bytes_per_second: 1_000_000,
+            delay_us: 1000,
+            free_us: 0,
+        },
+        FspPath {
+            route: second,
+            bytes_per_second: 1_000_000,
+            delay_us: 0,
+            free_us: 0,
+        },
+    ]);
+    driver.admit_outbound_packet(packet(owner), &mut DataplaneRuntimeSummary::default());
+    assert!(dispatch_outbound_available(&mut driver.mover, 8).is_empty());
+    assert_eq!(policy.intents.lock().unwrap()[0].0, second.next_hop_addr());
+    assert!(
+        driver
+            .mover
+            .source_wait
+            .peers
+            .contains_key(&second.next_hop_addr())
+    );
+    let state = driver.owner_mut(owner).unwrap();
+    assert!(
+        state
+            .source_paths
+            .as_ref()
+            .unwrap()
+            .paths
+            .iter()
+            .all(|p| p.free_us == 0)
+    );
+    state.install_source_paths(Vec::new());
+    policy.mode.store(2, Ordering::Relaxed);
+    tokio::time::advance(SOURCE_ADMISSION_RETRY_DELAY).await;
+    let work = dispatch_outbound_available(&mut driver.mover, 8)
+        .pop()
+        .unwrap();
+    assert_eq!(work.packet.fsp_next_hop(), Some(first.next_hop_addr()));
+    assert_eq!(policy.intents.lock().unwrap()[1].0, first.next_hop_addr());
+    assert!(driver.mover.source_wait.peers.is_empty());
+}

@@ -45,6 +45,7 @@ impl OwnerState {
                 .fsp_coords_warmup
                 .map_or_else(Vec::new, |(_, prefix)| prefix),
             fsp_wrap_route: None,
+            source_paths: None,
             fsp_mmp: config
                 .fsp_mmp
                 .map(|mmp| crate::mmp::MmpSessionState::new(&mmp.config, mmp.is_initiator)),
@@ -119,6 +120,7 @@ impl OwnerState {
         self.fsp_coords_warmup_remaining = 0;
         self.fsp_coords_prefix.clear();
         self.fsp_wrap_route = None;
+        self.source_paths = None;
         if let Some(mmp) = &mut self.fsp_mmp {
             mmp.reset_for_rekey(std::time::Instant::now());
         }
@@ -472,6 +474,9 @@ impl OwnerState {
     pub(crate) fn set_fsp_wrap_route(&mut self, route: Option<DataplaneFspWrapRoute>) -> bool {
         if self.owner.protocol() != PacketProtocol::Fsp {
             return false;
+        }
+        if route.is_none() {
+            self.source_paths = None;
         }
         self.fsp_wrap_route = route;
         true

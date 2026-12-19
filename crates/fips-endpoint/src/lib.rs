@@ -23,7 +23,7 @@ pub use fips_core::endpoint::{
     FipsEndpointServiceReceiver, RECENT_PEERS_MAX_ENDPOINTS_PER_PEER, RECENT_PEERS_MAX_PEERS,
     RECENT_PEERS_VERSION, RecentPeer, RecentPeerEndpoint, RecentPeerTransport, RecentPeers,
     RecentPeersError, SERVICE_CARRIER_DIAGNOSTICS_MAX_SERVICES, ServiceCarrierDiagnostics,
-    ServiceCarrierSnapshot, ServiceCarrierTransportSnapshot, UpdatePeersOutcome,
+    ServiceCarrierSnapshot, ServiceCarrierTransportSnapshot, SourcePath, UpdatePeersOutcome,
 };
 pub use fips_core::identity::{
     FipsAddress, Identity, IdentityError, NodeAddr, PeerIdentity, decode_npub, decode_nsec,

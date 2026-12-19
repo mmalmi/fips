@@ -450,3 +450,72 @@ async fn tree_payload_route_does_not_follow_a_nonprogressing_handshake_ingress()
         "an explicit path failure must release broken reply affinity in tree mode too"
     );
 }
+
+#[test]
+fn multipath_binding_refreshes_secondary_and_never_escapes_the_set() {
+    use crate::endpoint::SourcePath;
+    let mut node = make_node();
+    node.config.node.routing.mode = RoutingMode::ReplyLearned;
+    let first = add_peer(&mut node, 1);
+    let second = add_peer(&mut node, 2);
+    let outside = add_peer(&mut node, 3);
+    let remote = Identity::generate();
+    let dest = *remote.node_addr();
+    let id = PeerIdentity::from_pubkey_full(remote.pubkey_full());
+    node.learn_reverse_route(dest, *outside.node_addr());
+    install_established_session_with_mmp(&mut node, &remote);
+    assert!(node.sync_dataplane_fsp_owner_from_current_session_via(
+        &dest,
+        Some(*outside.node_addr()),
+        0
+    ));
+    let path = |next_hop| SourcePath {
+        next_hop,
+        bytes_per_second: 1_000_000,
+        delay_ms: 10,
+    };
+    node.set_endpoint_source_paths(id, vec![path(first), path(second)])
+        .unwrap();
+    assert_eq!(
+        node.dataplane.fsp_owner_next_hop(&dest),
+        Some(*first.node_addr())
+    );
+    assert!(
+        node.set_endpoint_source_paths(id, vec![path(first), path(first)])
+            .is_err()
+    );
+    assert!(
+        node.set_endpoint_source_paths(
+            id,
+            vec![
+                path(first),
+                SourcePath {
+                    bytes_per_second: 0,
+                    ..path(second)
+                }
+            ]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        node.refresh_dataplane_fsp_owner_routes_after_fmp_owner_update(second.node_addr()),
+        1
+    );
+    for peer in [first, second] {
+        node.peers
+            .get_mut(peer.node_addr())
+            .unwrap()
+            .mark_disconnected();
+        node.remove_dataplane_fmp_owner(peer.node_addr());
+        node.refresh_dataplane_fsp_owner_routes_after_fmp_owner_update(peer.node_addr());
+        let want = (peer == first).then_some(*second.node_addr());
+        assert_eq!(node.dataplane.fsp_owner_next_hop(&dest), want);
+        assert_eq!(node.find_next_hop(&dest).map(|p| *p.node_addr()), want);
+    }
+    node.set_endpoint_source_route(id, Some(outside)).unwrap();
+    assert!(!node.source_paths.contains_key(&dest));
+    assert_eq!(
+        node.dataplane.fsp_owner_next_hop(&dest),
+        Some(*outside.node_addr())
+    );
+}

@@ -715,8 +715,9 @@
                 Some(&source_addr),
             );
         };
-        // Holding the shared ingress snapshot makes any unregister/reinstall
-        // observable, even if it reconstructs byte-for-byte identical routes.
+        // Unchanged ingress snapshots are shared even when the outbound
+        // route is refreshed. Observe these two operations independently.
+        let replacements = node.dataplane.fsp_route_replacements;
         let staged_routes = node.dataplane.fsp_ingress_routes_for_test();
         let received_before = node.get_peer(&source_addr).unwrap().link_stats().packets_recv;
         for counter in 1..=16 {
@@ -734,6 +735,7 @@
             ),
             "ordinary authenticated control must not rewrite the already staged FSP ingress routes"
         );
+        assert_eq!(node.dataplane.fsp_route_replacements, replacements);
         assert!(
             node.session_direct_degradation.has_pending_validation(&source_addr),
             "repeated FMP control must not count as authenticated FSP delivery"
@@ -751,9 +753,13 @@
             !node.session_direct_path_degradation_active(&source_addr, Node::now_ms()),
             "a new hard hold must still be released when the cached owner is already direct"
         );
-        assert!(!std::sync::Arc::ptr_eq(
+        assert_eq!(
+            node.dataplane.fsp_route_replacements, replacements + 1,
+            "new recovery must refresh the direct owner"
+        );
+        assert!(std::sync::Arc::ptr_eq(
             &staged_routes, &node.dataplane.fsp_ingress_routes_for_test(),
-        ), "new recovery must refresh the direct owner");
+        ), "refreshing egress must preserve unchanged ingress");
 
         node.source_routes.insert(source_addr, fallback_addr);
         receive_direct_control(&mut node, 18);
@@ -807,18 +813,15 @@
             Some(fallback_addr),
             "the proven fallback must take over once the bounded direct payload validation expires without authenticated return"
         );
-        let fallback_routes = node.dataplane.fsp_ingress_routes_for_test();
+        let fallback_replacements = node.dataplane.fsp_route_replacements;
         receive_direct_control(&mut node, 20);
         assert_eq!(
             node.dataplane.fsp_owner_next_hop(&source_addr),
             Some(source_addr),
             "fresh authenticated direct control must be able to stage a later validation attempt"
         );
-        assert!(
-            !std::sync::Arc::ptr_eq(
-                &fallback_routes,
-                &node.dataplane.fsp_ingress_routes_for_test(),
-            ),
+        assert_eq!(
+            node.dataplane.fsp_route_replacements, fallback_replacements + 1,
             "moving from fallback to a new direct validation must still replace owner routes"
         );
         crate::node::tests::seed_dataplane_fsp_data_sent_for_test(

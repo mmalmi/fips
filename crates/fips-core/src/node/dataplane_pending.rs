@@ -294,13 +294,30 @@ impl Node {
         include_unresolved_transit: bool,
     ) -> usize {
         let now_ms = Self::now_ms();
-        let destinations = self.dataplane.fsp_owner_destinations_affected_by_fmp_update(
-            next_hop_addr,
-            include_unresolved_transit,
-            self.session_direct_degradation.active_destinations(now_ms),
-        );
+        let mut destinations = self
+            .dataplane
+            .fsp_owner_destinations_affected_by_fmp_update(
+                next_hop_addr,
+                include_unresolved_transit,
+                self.session_direct_degradation.active_destinations(now_ms),
+            );
+        // The ordinary reverse index covers the primary carrier only. Include
+        // changes to secondary FMP keys, disconnections and returning paths.
+        for (dest, paths) in &self.source_paths {
+            if paths
+                .iter()
+                .any(|p| p.next_hop.node_addr() == next_hop_addr)
+                && !destinations.contains(dest)
+            {
+                destinations.push(*dest);
+            }
+        }
         let mut refreshed = 0usize;
         for dest in destinations {
+            if self.source_paths.contains_key(&dest) {
+                refreshed += usize::from(self.refresh_dataplane_fsp_owner_routes(&dest));
+                continue;
+            }
             let current_next_hop = self.dataplane.fsp_owner_next_hop(&dest);
             let current_uses_next_hop = current_next_hop == Some(*next_hop_addr);
             let current_owner_is_ready =

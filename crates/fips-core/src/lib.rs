@@ -100,6 +100,7 @@ pub use endpoint::{
     FipsEndpointPeer, FipsEndpointRelayStatus, FipsEndpointRoutingStatus,
     FipsEndpointServiceDatagram, FipsEndpointServiceReceiver, LocalServiceRegistrationError,
     RECENT_PEERS_MAX_ENDPOINTS_PER_PEER, RECENT_PEERS_MAX_PEERS, RECENT_PEERS_VERSION, RecentPeer,
-    RecentPeerEndpoint, RecentPeerTransport, RecentPeers, RecentPeersError, SourceRouteQuality,
+    RecentPeerEndpoint, RecentPeerTransport, RecentPeers, RecentPeersError, SourcePath,
+    SourceRouteQuality,
 };
 pub use node::{ExternalPacketIo, Node, NodeDeliveredPacket, NodeError, NodeState};

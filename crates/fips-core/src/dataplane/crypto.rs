@@ -724,6 +724,8 @@ pub(crate) struct DataplaneAeadWorkerPool {
     counters: DataplaneAeadWorkerCounters,
     max_in_flight: usize,
     inline_packet_remaining: usize,
+    #[cfg(test)]
+    force_worker: bool,
     pending_offload: Vec<PreparedCryptoOwnerRun>,
     #[cfg(test)]
     held_submissions: Option<Vec<PreparedCryptoOwnerRun>>,
@@ -738,6 +740,11 @@ impl DataplaneAeadWorkerPool {
     // hop), while multi-packet runs and packets > 512B continue offloading to
     // the AEAD worker pool.
     fn begin_live_turn(&mut self) {
+        #[cfg(test)]
+        if self.force_worker {
+            self.inline_packet_remaining = 0;
+            return;
+        }
         self.inline_packet_remaining = if cfg!(any(target_os = "android", target_os = "ios")) {
             1
         } else {
@@ -752,6 +759,8 @@ impl DataplaneAeadWorkerPool {
             counters: DataplaneAeadWorkerCounters::new(),
             max_in_flight: max_in_flight.max(1),
             inline_packet_remaining: 0,
+            #[cfg(test)]
+            force_worker: false,
             pending_offload: Vec::new(),
             #[cfg(test)]
             held_submissions: None,

@@ -53,6 +53,7 @@ pub(crate) struct DataplaneLiveOwnerRoutes {
     fsp_ingress: Vec<DataplaneLiveFspIngressRoute>,
     tun_destinations: Vec<DataplaneLiveTunRoute>,
     endpoint_destinations: Vec<DataplaneLiveEndpointRoute>,
+    source_paths: Vec<FspPath>,
 }
 
 impl DataplaneLiveOwnerRoutes {
@@ -138,6 +139,8 @@ pub(crate) struct DataplaneLiveNode {
     empty_raw_ingress: VecDeque<DataplaneRawIngress>,
     direct_fsp_reassembler: DataplaneDirectFspReassembler,
     fmp_report_deadline: Option<std::time::Instant>,
+    #[cfg(test)]
+    pub(crate) fsp_route_replacements: u64,
     fsp_owner_next_hops: HashMap<NodeAddr, Option<NodeAddr>>,
     fsp_owners_by_next_hop: HashMap<NodeAddr, Vec<NodeAddr>>,
     fsp_owners_without_next_hop: std::collections::HashSet<NodeAddr>,
@@ -176,6 +179,8 @@ impl DataplaneLiveNode {
             empty_raw_ingress: VecDeque::new(),
             direct_fsp_reassembler: DataplaneDirectFspReassembler::default(),
             fmp_report_deadline: None,
+            #[cfg(test)]
+            fsp_route_replacements: 0,
             fsp_owner_next_hops: HashMap::new(),
             fsp_owners_by_next_hop: HashMap::new(),
             fsp_owners_without_next_hop: std::collections::HashSet::new(),
@@ -287,6 +292,11 @@ impl DataplaneLiveNode {
     #[cfg(test)]
     pub(crate) fn has_in_flight_crypto(&self) -> bool {
         self.crypto_worker.has_in_flight_work()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_worker_for_test(&mut self, force: bool) {
+        self.crypto_worker.force_worker = force;
     }
 
     #[cfg(test)]
@@ -437,7 +447,7 @@ impl DataplaneLiveNode {
         owner: OwnerId,
         config: OwnerConfig,
         keys: OwnerCryptoKeys,
-        routes: DataplaneLiveOwnerRoutes,
+        mut routes: DataplaneLiveOwnerRoutes,
         wrap: Option<DataplaneFspWrapRoute>,
         path: Option<TransportPath>,
     ) -> Result<(), DataplaneLiveOwnerError> {
@@ -450,6 +460,7 @@ impl DataplaneLiveNode {
         if !owner_state.install_fsp_session(config, keys) {
             return Err(DataplaneLiveOwnerError::OwnerMismatch);
         }
+        owner_state.install_source_paths(std::mem::take(&mut routes.source_paths));
         if !owner_state.set_fsp_wrap_route(wrap) {
             return Err(DataplaneLiveOwnerError::OwnerMismatch);
         }
@@ -840,7 +851,7 @@ impl DataplaneLiveNode {
     pub(crate) fn replace_owner_fsp_routes(
         &mut self,
         owner: OwnerId,
-        routes: DataplaneLiveOwnerRoutes,
+        mut routes: DataplaneLiveOwnerRoutes,
         wrap: Option<DataplaneFspWrapRoute>,
         path: Option<TransportPath>,
     ) -> Result<(), DataplaneLiveOwnerError> {
@@ -850,6 +861,7 @@ impl DataplaneLiveNode {
         let Some(owner_state) = self.driver.owner_mut(owner) else {
             return Err(DataplaneLiveOwnerError::UnknownOwner);
         };
+        owner_state.install_source_paths(std::mem::take(&mut routes.source_paths));
         if !owner_state.set_fsp_wrap_route(wrap) {
             return Err(DataplaneLiveOwnerError::OwnerMismatch);
         }
@@ -859,6 +871,10 @@ impl DataplaneLiveNode {
         }
         let next_hop = owner_state.fsp_wrap_next_hop();
 
+        #[cfg(test)]
+        {
+            self.fsp_route_replacements += 1;
+        }
         self.track_fsp_owner_next_hop(owner.node_addr(), next_hop);
         self.replace_registered_owner_routes(owner, routes);
         Ok(())

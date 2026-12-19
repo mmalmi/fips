@@ -275,6 +275,8 @@ pub struct Node {
     /// Optional application admission for native FMP transit.
     forwarding_policy: Option<std::sync::Arc<dyn ForwardingPolicy>>,
     source_routes: HashMap<NodeAddr, NodeAddr>,
+    // Subset of source_routes. The first path is the preferred control route.
+    source_paths: HashMap<NodeAddr, Vec<crate::endpoint::SourcePath>>,
     originated_session_observer: Option<std::sync::Arc<dyn OriginatedSessionObserver>>,
     /// Pre-routed established FMP packets accepted directly from UDP receive.
     dataplane_fast_ingress_rx: Option<DataplaneFastIngressRx>,

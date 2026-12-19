@@ -392,7 +392,22 @@ impl Node {
             .sessions
             .get(node_addr)
             .is_some_and(SessionEntry::remote_supports_direct_fsp_transport);
-        let (wrap, path) = if next_hop == *node_addr && direct_fsp_negotiated {
+        // Keep a single FSP owner/counter stream. Even a direct branch uses
+        // FMP wrapping in a mixed set, so headers never depend on send order.
+        let (wrap, path) = if let Some(paths) = self.source_paths.get(node_addr) {
+            for hint in paths {
+                let hop = *hint.next_hop.node_addr();
+                if self
+                    .peers
+                    .get(&hop)
+                    .is_some_and(|p| p.can_send() && (hop == *node_addr || !p.client_only))
+                    && let Some(route) = self.dataplane_fsp_wrap_route_to(node_addr, hop)
+                {
+                    routes.push_source_path(route, hint);
+                }
+            }
+            (routes.first_source_route(), None)
+        } else if next_hop == *node_addr && direct_fsp_negotiated {
             match self.dataplane_direct_fsp_path(node_addr) {
                 Some((path, path_mtu)) => {
                     direct_path_mtu = Some(path_mtu);
@@ -460,7 +475,7 @@ impl Node {
     }
 
     fn dataplane_fsp_wrap_route_to(
-        &mut self,
+        &self,
         dest_addr: &NodeAddr,
         next_hop: NodeAddr,
     ) -> Option<DataplaneFspWrapRoute> {

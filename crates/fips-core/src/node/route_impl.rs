@@ -120,6 +120,16 @@ impl Node {
     /// non-local destination.
     pub fn find_next_hop(&mut self, dest_node_addr: &NodeAddr) -> Option<&ActivePeer> {
         if let Some(next) = self.source_routes.get(dest_node_addr) {
+            if let Some(paths) = self.source_paths.get(dest_node_addr) {
+                return paths.iter().find_map(|path| {
+                    let hop = path.next_hop.node_addr();
+                    self.peers.get(hop).filter(|peer| {
+                        peer.can_send()
+                            && (hop == dest_node_addr || !peer.client_only)
+                            && self.dataplane_has_fmp_owner(hop)
+                    })
+                });
+            }
             return self
                 .peers
                 .get(next)

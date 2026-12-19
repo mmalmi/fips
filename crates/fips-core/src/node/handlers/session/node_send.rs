@@ -146,6 +146,13 @@ impl Node {
         command: NodeEndpointControlCommand,
     ) -> Option<NetworkRebindRequest> {
         match command {
+            NodeEndpointControlCommand::SetSourcePaths {
+                destination,
+                paths,
+                response_tx,
+            } => {
+                let _ = response_tx.send(self.set_endpoint_source_paths(destination, paths));
+            }
             NodeEndpointControlCommand::SetSourceRoute {
                 destination,
                 next_hop,

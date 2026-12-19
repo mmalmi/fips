@@ -272,3 +272,85 @@ fn queued_endpoint_and_tun_retry_obey_rebound_source_carrier() {
         cleanup_nodes(&mut nodes).await;
     });
 }
+
+#[test]
+fn multipath_one_session_uses_both_arms_of_a_real_diamond() {
+    run_large_stack_async_test("source-multipath", || async {
+        let _guard = lock_large_network_test().await;
+        let mut nodes = run_tree_test(4, &[(0, 1), (0, 2), (1, 3), (2, 3)], false).await;
+        let ids: Vec<_> = nodes
+            .iter()
+            .map(|n| PeerIdentity::from_pubkey_full(n.node.identity().pubkey_full()))
+            .collect();
+        for n in &mut nodes {
+            n.node.config.node.routing.mode = RoutingMode::ReplyLearned;
+        }
+        let mut endpoint = nodes[3].node.attach_endpoint_data_io(64).unwrap();
+        let destination = *ids[3].node_addr();
+        let observed = Arc::new(ApplicationCarriers {
+            destination,
+            carriers: Mutex::default(),
+        });
+        nodes[0]
+            .node
+            .set_originated_session_observer(Some(observed.clone()));
+        nodes[0]
+            .node
+            .set_endpoint_source_route(ids[3], Some(ids[1]))
+            .unwrap();
+        send_endpoint_data_via_dataplane(&mut nodes[0].node, ids[3], vec![0; 700])
+            .await
+            .unwrap();
+        let event = recv_endpoint_event_while_draining(
+            &mut nodes,
+            &mut endpoint.event_rx,
+            Duration::from_secs(5),
+            "establish",
+        )
+        .await;
+        endpoint.event_rx.release_messages(event.messages.len());
+        drain_to_quiescence(&mut nodes).await;
+        observed.carriers.lock().unwrap().clear();
+        let paths = [1, 2].map(|i| crate::SourcePath {
+            next_hop: ids[i],
+            bytes_per_second: 32_000,
+            delay_ms: 10,
+        });
+        nodes[0]
+            .node
+            .set_endpoint_source_paths(ids[3], paths.to_vec())
+            .unwrap();
+        let payloads = (1..=16)
+            .map(|i| crate::node::EndpointDataPayload::from_packet_payload(vec![i; 700]).unwrap())
+            .collect();
+        nodes[0]
+            .node
+            .handle_endpoint_data_batch_no_established_flush(
+                crate::node::NodeEndpointDataBatch::from_payloads(ids[3], payloads, None).unwrap(),
+            )
+            .await;
+        nodes[0].node.flush_pending_packets(&destination).await;
+        let mut got = BTreeSet::new();
+        while got.len() < 16 {
+            let event = recv_endpoint_event_while_draining(
+                &mut nodes,
+                &mut endpoint.event_rx,
+                Duration::from_secs(5),
+                "striped data",
+            )
+            .await;
+            endpoint.event_rx.release_messages(event.messages.len());
+            for message in event.messages {
+                let bytes = message.payload.as_slice();
+                assert_eq!(bytes, vec![bytes[0]; 700]);
+                assert!(got.insert(bytes[0]));
+            }
+        }
+        assert_eq!(got, (1..=16).collect());
+        assert_eq!(
+            *observed.carriers.lock().unwrap(),
+            BTreeSet::from([*ids[1].node_addr(), *ids[2].node_addr()])
+        );
+        cleanup_nodes(&mut nodes).await;
+    });
+}

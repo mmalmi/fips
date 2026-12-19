@@ -503,15 +503,20 @@ impl DataplaneOwnerShard {
 
             self.outbound_admission_run.reverse();
             while let Some(mut queued) = self.outbound_admission_run.pop() {
-                if source_wait.tracked.contains_key(&queued.ingress_seq)
-                    && queued.packet.generation != owner.generation
-                {
-                    source_wait.release(queued.ingress_seq);
-                    drops.push(PacketDrop::from_queued_outbound(
-                        &queued,
-                        PacketDropReason::StaleGeneration,
-                    ));
-                    continue;
+                if source_wait.tracked.contains_key(&queued.ingress_seq) {
+                    if queued.packet.generation != owner.generation
+                        || owner.fsp_wrap_next_hop().is_none()
+                    {
+                        source_wait.release(queued.ingress_seq);
+                        drops.push(PacketDrop::from_queued_outbound(
+                            &queued,
+                            PacketDropReason::StaleGeneration,
+                        ));
+                        continue;
+                    }
+                    // Parking is charged to the original hop. Retry against
+                    // the current binding, which may have lost that carrier.
+                    queued.packet.post_seal = OutboundPostSeal::Transport;
                 }
                 let class = queued.packet.class;
                 let ingress_seq = queued.ingress_seq;

@@ -7,6 +7,43 @@ impl Node {
         destination: PeerIdentity,
         next: Option<PeerIdentity>,
     ) -> Result<(), NodeError> {
+        self.bind_source_route(destination, next, None)
+    }
+
+    pub(in crate::node) fn set_endpoint_source_paths(
+        &mut self,
+        destination: PeerIdentity,
+        paths: Vec<crate::endpoint::SourcePath>,
+    ) -> Result<(), NodeError> {
+        if !(2..=4).contains(&paths.len()) {
+            return Err(NodeError::LocalRouteUnavailable(
+                "expected two to four source paths".into(),
+            ));
+        }
+        for (i, path) in paths.iter().enumerate() {
+            let addr = path.next_hop.node_addr();
+            if path.bytes_per_second == 0
+                || paths[..i].iter().any(|p| p.next_hop.node_addr() == addr)
+            {
+                return Err(NodeError::LocalRouteUnavailable(
+                    "invalid or duplicate source path".into(),
+                ));
+            }
+            if !self.peers.get(addr).is_some_and(|p| {
+                p.can_send() && (addr == destination.node_addr() || !p.client_only)
+            }) {
+                return Err(NodeError::PeerNotFound(*addr));
+            }
+        }
+        self.bind_source_route(destination, Some(paths[0].next_hop), Some(paths))
+    }
+
+    fn bind_source_route(
+        &mut self,
+        destination: PeerIdentity,
+        next: Option<PeerIdentity>,
+        paths: Option<Vec<crate::endpoint::SourcePath>>,
+    ) -> Result<(), NodeError> {
         let dest = *destination.node_addr();
         if dest == *self.node_addr() {
             return Err(NodeError::LocalRouteUnavailable("local destination".into()));
@@ -48,6 +85,11 @@ impl Node {
                 self.source_routes.remove(&dest);
             }
         }
+        if let Some(paths) = paths {
+            self.source_paths.insert(dest, paths);
+        } else {
+            self.source_paths.remove(&dest);
+        }
         self.dataplane.invalidate_fsp_carrier_activity(dest, &old);
         // Do not retain the old fast-path carrier when rebinding a paid path.
         self.dataplane.clear_fsp_output_route(dest);
@@ -63,6 +105,15 @@ impl Node {
         let Some(activity) = self.dataplane.fsp_owner_activity(&destination) else {
             return SourceRouteQuality::default();
         };
+        // Session reports cannot identify which branch delivered the bytes.
+        if self.source_paths.contains_key(&destination) {
+            let (sent_packets, _, sent_bytes, _) = activity.traffic_counters();
+            return SourceRouteQuality {
+                sent_packets,
+                sent_bytes,
+                ..Default::default()
+            };
+        }
         let next_hop = activity.last_outbound_next_hop();
         let now = Self::now_ms();
         let fresh = next_hop

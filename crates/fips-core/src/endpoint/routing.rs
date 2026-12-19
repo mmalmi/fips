@@ -1,6 +1,17 @@
 //! Explicit application source-route choice, backed by native FSP measurements.
 use super::*;
 
+/// One permitted first hop for locally originated application packets.
+/// Hints describe the entire path, including any downstream relays.
+#[derive(Clone, Copy, Debug)]
+pub struct SourcePath {
+    pub next_hop: PeerIdentity,
+    /// Expected sustainable wire bytes per second, strictly positive.
+    pub bytes_per_second: u32,
+    /// Estimated one-way propagation delay in milliseconds.
+    pub delay_ms: u16,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SourceRouteQuality {
     /// Actual most recent outbound carrier, not an advertised route.
@@ -43,6 +54,32 @@ impl FipsEndpoint {
             NodeEndpointControlCommand::SetSourceRoute {
                 destination,
                 next_hop,
+                response_tx,
+            }
+        })
+        .await?
+        .map_err(FipsEndpointError::Node)
+    }
+
+    /// Stripe application traffic across two to four authorized first hops.
+    /// Each packet travels once. Expect reordering. Setup and transit use native
+    /// routing, and reports use the first available bound hop. A missing set
+    /// fails closed. Rebind with set_source_route to clear or select one hop.
+    /// As with set_source_route, validate paths and payment authority first.
+    pub async fn set_source_paths(
+        &self,
+        destination: PeerIdentity,
+        paths: &[SourcePath],
+    ) -> Result<(), FipsEndpointError> {
+        if !(2..=4).contains(&paths.len()) {
+            return Err(FipsEndpointError::Node(NodeError::LocalRouteUnavailable(
+                "expected two to four source paths".into(),
+            )));
+        }
+        self.control("source paths", |response_tx| {
+            NodeEndpointControlCommand::SetSourcePaths {
+                destination,
+                paths: paths.to_vec(),
                 response_tx,
             }
         })

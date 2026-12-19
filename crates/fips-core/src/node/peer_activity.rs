@@ -47,6 +47,12 @@ impl Node {
     /// Attribute local queues to their explicit or currently installed carrier.
     /// An unresolved destination asks for itself; no historical path is revived.
     pub(in crate::node) fn peer_has_queued_application_demand(&self, peer: &NodeAddr) -> bool {
+        if self.source_paths.iter().any(|(dest, paths)| {
+            self.pending_session_traffic.has_traffic_for(dest)
+                && paths.iter().any(|p| p.next_hop.node_addr() == peer)
+        }) {
+            return true;
+        }
         let carrier = |destination: &NodeAddr| {
             self.source_routes
                 .get(destination)

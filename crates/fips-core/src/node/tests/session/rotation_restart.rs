@@ -362,12 +362,16 @@ async fn replay_requires_fresh_confirmation(advance_epoch: bool, hold_final_wake
     // the ordinary completion queue must still make progress without a new wake.
     let notify = nodes[1].node.dataplane.readiness_notify();
     let mut retained_wakeup = hold_final_wakeup.then(|| Box::pin(notify.notified()));
+    // Small single-packet handshakes normally complete inline without a wake.
+    // Exercise the real asynchronous completion path for this control case.
+    nodes[1].node.dataplane.force_worker_for_test(hold_final_wakeup);
     if let Some(wakeup) = &mut retained_wakeup {
         while wakeup.as_mut().enable() {
             *wakeup = Box::pin(notify.notified());
         }
     }
     establish_fsp(&mut nodes).await;
+    nodes[1].node.dataplane.force_worker_for_test(false);
     if let Some(wakeup) = &mut retained_wakeup {
         assert!(
             wakeup.as_mut().enable(),

@@ -293,6 +293,11 @@ impl NodeEndpointDataBatch {
 /// Control commands accepted by the node endpoint data service.
 #[derive(Debug)]
 pub(crate) enum NodeEndpointControlCommand {
+    SetSourcePaths {
+        destination: PeerIdentity,
+        paths: Vec<crate::endpoint::SourcePath>,
+        response_tx: tokio::sync::oneshot::Sender<Result<(), NodeError>>,
+    },
     SetSourceRoute {
         destination: PeerIdentity,
         next_hop: Option<PeerIdentity>,
