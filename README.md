@@ -58,6 +58,13 @@ All traffic over the FIPS mesh is encrypted and authenticated both
 hop-to-hop between peers and independently end-to-end between FIPS
 endpoints.
 
+## Volunteer forwarding
+
+[Sharing capacity](docs/design/sharing.md) describes the optional byte and packet
+limits, free donations and locally verified service balances. The foreground
+daemon accepts `--share-bytes-per-second` and free allowance options. Embedded
+hosts can share one policy between forwarded sessions and local uploads.
+
 ## Optional paid forwarding
 
 A FIPS node can run ordinary mesh routing without a wallet or a payment service.

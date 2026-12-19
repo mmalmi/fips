@@ -20,6 +20,9 @@ use tracing_subscriber::{EnvFilter, fmt};
     about
 )]
 struct Args {
+    #[command(flatten)]
+    sharing: SharingArgs,
+
     /// Path to configuration file (overrides default search paths)
     #[arg(short, long, value_name = "FILE")]
     config: Option<PathBuf>,
@@ -40,6 +43,22 @@ struct Args {
     uninstall_service: bool,
 }
 
+#[derive(clap::Args, Debug, Default)]
+struct SharingArgs {
+    /// Enable bounded volunteer forwarding, in session payload bytes per second.
+    #[arg(long)]
+    share_bytes_per_second: Option<u64>,
+    /// Free donation rate per neighbor, also subject to the aggregate cap.
+    #[arg(long, requires = "share_bytes_per_second")]
+    free_peer_rate: Option<u64>,
+    /// Aggregate free donation rate in bytes per second.
+    #[arg(long, requires = "share_bytes_per_second")]
+    free_total_rate: Option<u64>,
+    /// Free bytes shared across peers per rolling day.
+    #[arg(long, requires = "share_bytes_per_second")]
+    free_daily_bytes: Option<u64>,
+}
+
 /// Run the FIPS daemon (shared between foreground and service modes).
 ///
 /// `config_path` overrides the default config search. `shutdown_signal`
@@ -47,6 +66,7 @@ struct Args {
 /// Ctrl+C / SIGTERM, in service mode it's the service stop event.
 async fn run_daemon(
     config_path: Option<PathBuf>,
+    sharing: SharingArgs,
     shutdown_signal: impl std::future::Future<Output = ()>,
 ) {
     // Load configuration before initializing logging so we can use
@@ -140,6 +160,24 @@ async fn run_daemon(
             std::process::exit(1);
         }
     };
+    if let Some(rate) = sharing.share_bytes_per_second {
+        use fips::sharing::{PeerSharing, SharingLimits};
+        let defaults = SharingLimits::default();
+        let peer = sharing.free_peer_rate.unwrap_or(defaults.free_peer_rate);
+        let total = sharing.free_total_rate.unwrap_or(defaults.free_total_rate);
+        let limits = SharingLimits {
+            bytes_per_second: rate,
+            free_peer_rate: peer,
+            free_peer_burst: peer.saturating_mul(2),
+            free_total_rate: total,
+            free_total_burst: total.saturating_mul(2),
+            free_daily_bytes: sharing
+                .free_daily_bytes
+                .unwrap_or(defaults.free_daily_bytes),
+            ..defaults
+        };
+        node.set_forwarding_policy(Some(std::sync::Arc::new(PeerSharing::new(limits))));
+    }
     info!("Node created:");
     info!("      npub: {}", node.npub());
     info!("   node_addr: {}", hex::encode(node.node_addr().as_bytes()));
@@ -205,7 +243,7 @@ async fn foreground_shutdown_signal() {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args = Args::parse();
-    run_daemon(args.config, foreground_shutdown_signal()).await;
+    run_daemon(args.config, args.sharing, foreground_shutdown_signal()).await;
 }
 
 // ============================================================================
@@ -248,7 +286,11 @@ fn main() {
         .build()
         .expect("Failed to create tokio runtime");
 
-    rt.block_on(run_daemon(args.config, foreground_shutdown_signal()));
+    rt.block_on(run_daemon(
+        args.config,
+        args.sharing,
+        foreground_shutdown_signal(),
+    ));
 }
 
 #[cfg(windows)]
@@ -328,7 +370,7 @@ mod service {
         // Look for config file path from FIPS_CONFIG env var
         let config_path: Option<PathBuf> = std::env::var("FIPS_CONFIG").ok().map(PathBuf::from);
 
-        rt.block_on(super::run_daemon(config_path, async {
+        rt.block_on(super::run_daemon(config_path, Default::default(), async {
             let _ = shutdown_rx.await;
         }));
 
