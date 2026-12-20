@@ -655,8 +655,7 @@ impl Node {
             initiation.link_id,
         );
 
-        // Send msg1 on the existing link (same transport + address). Roll
-        // back every staged owner on failure so no unadvertised index leaks.
+        // Roll back staged owners on send failure so no unadvertised index leaks.
         let remote = &initiation.remote_addr;
         let send_result = match self.transports.get(&initiation.transport_id) {
             Some(transport) => transport.send_existing(remote, &wire_msg1).await,
