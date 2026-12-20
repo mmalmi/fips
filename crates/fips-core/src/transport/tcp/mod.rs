@@ -920,7 +920,14 @@ async fn connect_to_any_addr(
         )
         .await
         {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                if let DialBudget::Until(end) = budget
+                    && tokio::time::Instant::now() >= end
+                {
+                    return Err(TransportError::Timeout);
+                }
+                return Ok(stream);
+            }
             Ok(Err(error)) => {
                 trace!(
                     remote_addr = %socket_addr,

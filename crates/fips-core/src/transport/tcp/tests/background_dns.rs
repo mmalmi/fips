@@ -155,6 +155,11 @@ async fn slow_dns_and_candidates_share_one_background_deadline() {
         transport.connection_state_sync(&address),
         ConnectionState::Connecting
     );
+    // Repeated requests must not replace the task or restart its deadline.
+    let pending_id = || lock_pool(&transport.connecting)[&address].task.id();
+    let original = pending_id();
+    transport.connect_async(&address).await.unwrap();
+    assert_eq!(pending_id(), original);
     tokio::time::sleep_until(start + Duration::from_millis(101)).await;
     assert!(matches!(
         transport.connection_state_sync(&address),
