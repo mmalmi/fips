@@ -17,7 +17,6 @@ impl TorTransport {
         addr: &TransportAddr,
         data: &[u8],
     ) -> Result<usize, TransportError> {
-        let _ = self.connection_state_sync(addr);
         self.send_record(addr, data, false).await
     }
 
@@ -37,11 +36,27 @@ impl TorTransport {
             )));
         }
         let io = {
-            let pool = lock_pool(&self.pool);
-            pool.get(addr).map(|connection| connection.io.clone())
+            let mut pool = lock_pool(&self.pool);
+            match pool.get(addr) {
+                Some(connection) if !connection.io.is_closed() => {
+                    if !allow_connect {
+                        self.cancel_competing_dial(addr);
+                    }
+                    Some(connection.io.clone())
+                }
+                _ if !allow_connect => {
+                    // Only a miss or closed generation needs promotion.
+                    if self.poll_connecting(&mut pool, addr) == ConnectionState::Connected {
+                        pool.get(addr).map(|connection| connection.io.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
         };
         let io = match io {
-            Some(io) if !io.is_closed() => io,
+            Some(io) => io,
             _ if !allow_connect => {
                 self.stats.record_send_error();
                 return Err(TransportError::SendFailed(

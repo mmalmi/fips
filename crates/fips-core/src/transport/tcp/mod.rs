@@ -354,8 +354,6 @@ impl TcpTransport {
         data: &[u8],
         send_timeout: Duration,
     ) -> Result<usize, TransportError> {
-        // Promote a completed background dial, but never wait for one.
-        let _ = self.connection_state_sync(addr);
         self.send_record(addr, data, send_timeout, false).await
     }
 
@@ -380,25 +378,36 @@ impl TcpTransport {
 
         // Get or create connection
         let io = {
-            let pool = lock_pool(&self.pool);
-            pool.get(addr).map(|connection| connection.io.clone())
+            let mut pool = lock_pool(&self.pool);
+            match pool.get(addr) {
+                Some(connection) if !connection.io.is_closed() => {
+                    if !allow_connect {
+                        self.cancel_competing_dial(addr);
+                    }
+                    Some(connection.io.clone())
+                }
+                _ if !allow_connect => {
+                    // Only a miss or closed generation needs promotion.
+                    if self.poll_connecting(&mut pool, addr) == ConnectionState::Connected {
+                        pool.get(addr).map(|connection| connection.io.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
         };
 
         let io = match io {
-            Some(io) if !io.is_closed() => io,
+            Some(io) => io,
             _ if !allow_connect => {
                 self.stats.record_send_error();
                 return Err(TransportError::SendFailed(
                     "no existing TCP connection".into(),
                 ));
             }
-            None => {
-                // Connect-on-send
-                tokio::time::timeout_at(deadline, self.connect(addr))
-                    .await
-                    .map_err(|_| TransportError::Timeout)??
-            }
-            Some(_) => tokio::time::timeout_at(deadline, self.connect(addr))
+
+            _ => tokio::time::timeout_at(deadline, self.connect(addr))
                 .await
                 .map_err(|_| TransportError::Timeout)??,
         };
@@ -457,7 +466,7 @@ impl TcpTransport {
 
         let stream = match connect_to_any_addr(
             &socket_addrs,
-            timeout_ms,
+            DialBudget::PerAddress(Duration::from_millis(timeout_ms)),
             self.host_network.as_deref(),
         )
         .await
@@ -576,9 +585,8 @@ impl TcpTransport {
 
     /// Initiate a non-blocking connection to a remote address.
     ///
-    /// Spawns a background task that performs TCP connect with timeout,
-    /// configures socket options, and makes the connection available for
-    /// `send_async()` once the task completes successfully.
+    /// DNS and all candidate addresses share one connect timeout, starting
+    /// when the slot is reserved. Polling a finished failure frees the slot.
     ///
     /// Poll `connection_state_sync()` to check progress.
     pub async fn connect_async(&self, addr: &TransportAddr) -> Result<(), TransportError> {
@@ -633,36 +641,41 @@ impl TcpTransport {
         }
 
         let host_network = self.host_network.clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let task = tokio::spawn(async move {
-            let socket_addrs = tokio::time::timeout(
-                Duration::from_millis(timeout_ms),
+            let addresses = tokio::time::timeout_at(
+                deadline,
                 resolve_socket_addrs_with_network(&remote_addr, host_network.as_deref()),
             )
             .await
             .map_err(|_| TransportError::Timeout)??;
-            let stream =
-                match connect_to_any_addr(&socket_addrs, timeout_ms, host_network.as_deref()).await
-                {
-                    Ok(stream) => stream,
-                    Err(error @ TransportError::ConnectionRefused) => {
-                        debug!(
-                            transport_id = %transport_id,
-                            remote_addr = %remote_addr,
-                            error = %error,
-                            "Background TCP connect refused"
-                        );
-                        return Err(error);
-                    }
-                    Err(error @ TransportError::Timeout) => {
-                        debug!(
-                            transport_id = %transport_id,
-                            remote_addr = %remote_addr,
-                            "Background TCP connect timed out"
-                        );
-                        return Err(error);
-                    }
-                    Err(error) => return Err(error),
-                };
+            let stream = match connect_to_any_addr(
+                &addresses,
+                DialBudget::Until(deadline),
+                host_network.as_deref(),
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(error @ TransportError::ConnectionRefused) => {
+                    debug!(
+                        transport_id = %transport_id,
+                        remote_addr = %remote_addr,
+                        error = %error,
+                        "Background TCP connect refused"
+                    );
+                    return Err(error);
+                }
+                Err(error @ TransportError::Timeout) => {
+                    debug!(
+                        transport_id = %transport_id,
+                        remote_addr = %remote_addr,
+                        "Background TCP connect timed out"
+                    );
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
 
             // Configure socket options via socket2
             let std_stream = stream
@@ -683,6 +696,15 @@ impl TcpTransport {
         Ok(())
     }
 
+    // Called with the established pool locked so a replacement cannot race cleanup.
+    fn cancel_competing_dial(&self, addr: &TransportAddr) {
+        if let Some(mut connecting) = try_lock_pool(&self.connecting)
+            && let Some(entry) = connecting.remove(addr)
+        {
+            entry.task.abort();
+        }
+    }
+
     /// Query the state of a connection to a remote address.
     ///
     /// Checks both established and connecting pools. If a background
@@ -701,15 +723,18 @@ impl TcpTransport {
             .get(addr)
             .is_some_and(|connection| !connection.io.is_closed())
         {
-            if let Some(mut connecting) = try_lock_pool(&self.connecting)
-                && let Some(entry) = connecting.remove(addr)
-            {
-                entry.task.abort();
-            }
+            self.cancel_competing_dial(addr);
             return ConnectionState::Connected;
         }
 
-        // Check connecting pool
+        self.poll_connecting(&mut pool, addr)
+    }
+
+    fn poll_connecting(
+        &self,
+        pool: &mut HashMap<TransportAddr, TcpConnection>,
+        addr: &TransportAddr,
+    ) -> ConnectionState {
         let mut connecting = match try_lock_pool(&self.connecting) {
             Some(c) => c,
             None => return ConnectionState::Connecting,
@@ -736,7 +761,7 @@ impl TcpTransport {
         // Since the task is finished, we can safely poll it.
         match task.now_or_never() {
             Some(Ok(Ok(stream))) => {
-                self.promote_connection_in_pool(&mut pool, addr, stream);
+                self.promote_connection_in_pool(pool, addr, stream);
                 ConnectionState::Connected
             }
             Some(Ok(Err(e))) => ConnectionState::Failed(format!("{}", e)),
@@ -868,15 +893,29 @@ impl Transport for TcpTransport {
 // Socket Configuration Helpers
 // ============================================================================
 
+enum DialBudget {
+    // Preserve the public connect-on-send policy.
+    PerAddress(Duration),
+    Until(tokio::time::Instant),
+}
+
 async fn connect_to_any_addr(
     socket_addrs: &[SocketAddr],
-    timeout_ms: u64,
+    budget: DialBudget,
     host_network: Option<&dyn crate::host_network::HostNetwork>,
 ) -> Result<TcpStream, TransportError> {
     let mut last_error = None;
     for socket_addr in socket_addrs {
-        match tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
+        let now = tokio::time::Instant::now();
+        let deadline = match budget {
+            DialBudget::PerAddress(duration) => now + duration,
+            // timeout_at polls the future first. Do not open another socket
+            // if DNS or an earlier candidate has already used the budget.
+            DialBudget::Until(end) if now >= end => return Err(TransportError::Timeout),
+            DialBudget::Until(end) => end,
+        };
+        match tokio::time::timeout_at(
+            deadline,
             crate::host_network::connect_tcp(host_network, *socket_addr),
         )
         .await
@@ -893,7 +932,6 @@ async fn connect_to_any_addr(
             Err(_) => {
                 trace!(
                     remote_addr = %socket_addr,
-                    timeout_ms,
                     "TCP connect candidate timed out"
                 );
                 last_error = Some(TransportError::Timeout);

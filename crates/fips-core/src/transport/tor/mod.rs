@@ -779,6 +779,15 @@ impl TorTransport {
         Ok(())
     }
 
+    // Called with the established pool locked so a replacement cannot race cleanup.
+    fn cancel_competing_dial(&self, addr: &TransportAddr) {
+        if let Some(mut connecting) = try_lock_pool(&self.connecting)
+            && let Some(entry) = connecting.remove(addr)
+        {
+            entry.task.abort();
+        }
+    }
+
     /// Query the state of a connection to a remote address.
     ///
     /// Checks both established and connecting pools. If a background
@@ -797,15 +806,18 @@ impl TorTransport {
             .get(addr)
             .is_some_and(|connection| !connection.io.is_closed())
         {
-            if let Some(mut connecting) = try_lock_pool(&self.connecting)
-                && let Some(entry) = connecting.remove(addr)
-            {
-                entry.task.abort();
-            }
+            self.cancel_competing_dial(addr);
             return ConnectionState::Connected;
         }
 
-        // Check connecting pool
+        self.poll_connecting(&mut pool, addr)
+    }
+
+    fn poll_connecting(
+        &self,
+        pool: &mut HashMap<TransportAddr, TorConnection>,
+        addr: &TransportAddr,
+    ) -> ConnectionState {
         let mut connecting = match try_lock_pool(&self.connecting) {
             Some(c) => c,
             None => return ConnectionState::Connecting,
@@ -829,7 +841,7 @@ impl TorTransport {
         // Since the task is finished, we can safely poll it with now_or_never.
         match task.now_or_never() {
             Some(Ok(Ok(stream))) => {
-                self.promote_connection_in_pool(&mut pool, addr, stream);
+                self.promote_connection_in_pool(pool, addr, stream);
                 ConnectionState::Connected
             }
             Some(Ok(Err(e))) => ConnectionState::Failed(format!("{}", e)),
