@@ -101,3 +101,45 @@ async fn routed_setup_budget_is_keyed_on_authenticated_previous_hop() {
 
     assert_eq!(node.stats().sessions.setup_rate_limited, 1);
 }
+
+fn insert_established_session(node: &mut Node, peer: &Identity, active_ms: u64) {
+    let session = make_noise_session(node.identity(), peer);
+    let entry = crate::node::session::SessionEntry::new(
+        *peer.node_addr(),
+        peer.pubkey_full(),
+        EndToEndState::Established(session),
+        active_ms,
+        true,
+    );
+    node.sessions.insert(*peer.node_addr(), entry);
+    seed_dataplane_fsp_data_rx_for_test(node, *peer.node_addr(), *peer.node_addr(), active_ms);
+}
+
+#[test]
+fn full_table_reclaims_only_its_longest_idle_unconfigured_session() {
+    let [configured, idle, active] = std::array::from_fn(|_| Identity::generate());
+    let mut config = Config::new();
+    config.node.limits.max_sessions = 3;
+    config.peers = vec![crate::config::PeerConfig::new(
+        configured.npub(),
+        "udp",
+        "192.0.2.1:9",
+    )];
+    let mut node = Node::new(config).unwrap();
+    let now_ms = Node::now_ms();
+    insert_established_session(&mut node, &configured, now_ms - 900_000);
+    insert_established_session(&mut node, &idle, now_ms - 600_000);
+    insert_established_session(&mut node, &active, now_ms);
+
+    let stranger = Identity::generate();
+    assert!(node.admit_new_session(stranger.node_addr()));
+    assert!(node.get_session(idle.node_addr()).is_none());
+    assert!(node.get_session(configured.node_addr()).is_some());
+    assert!(node.get_session(active.node_addr()).is_some());
+
+    // Nothing left to reclaim: live sessions outrank newcomers.
+    insert_established_session(&mut node, &stranger, now_ms);
+    assert!(!node.admit_new_session(Identity::generate().node_addr()));
+    assert_eq!(node.stats().sessions.table_full, 1);
+    assert_eq!(node.session_count(), 3);
+}

@@ -134,7 +134,7 @@ Controls capacity for connections, peers, and links.
 | `node.limits.max_peers` | usize | `128` | Max authenticated peers |
 | `node.limits.max_links` | usize | `256` | Max active links |
 | `node.limits.max_pending_inbound` | usize | `1000` | Max pending inbound handshakes |
-| `node.limits.max_sessions` | usize | `1024` | Max end-to-end sessions; `0` restores unlimited behavior |
+| `node.limits.max_sessions` | usize | `1024` | Max end-to-end sessions; `0` restores unlimited behavior. Configured peers are always admitted. For others, a full table drops its longest-idle unconfigured session (idle 90 s or more), or refuses the new one |
 
 ### Optional Neighbor Rotation (`node.neighbor_rotation`)
 

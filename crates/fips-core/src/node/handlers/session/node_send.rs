@@ -1,5 +1,7 @@
 /// Share of the bounded table available to unauthenticated responder state.
 const HALF_OPEN_SHARE_DIVISOR: usize = 2;
+/// Idle time before a full table may reclaim an established session.
+const SESSION_RECLAIM_IDLE_MS: u64 = 90_000;
 
 impl Node {
     // === Session Initiation (Send Path) ===
@@ -7,7 +9,9 @@ impl Node {
     /// Decide whether creating a session for `addr` may grow the table.
     ///
     /// Existing entries are always admitted so duplicate handshakes, live
-    /// sessions, and rekeys continue to make progress at the limit.
+    /// sessions, and rekeys continue to make progress at the limit. Configured
+    /// peers are too: configuration already bounds them, and one that restarts
+    /// must not find its slot taken by a stranger.
     pub(in crate::node) fn admit_new_session(&mut self, addr: &NodeAddr) -> bool {
         self.admit_new_session_inner(addr, true)
     }
@@ -21,21 +25,15 @@ impl Node {
             return false;
         }
         let max_sessions = self.config.node.limits.max_sessions;
-        if max_sessions == 0 || self.sessions.contains_key(addr) {
+        if max_sessions == 0
+            || self.sessions.contains_key(addr)
+            || self.configured_peer(addr).is_some()
+        {
             return true;
         }
 
-        if self.sessions.len() >= max_sessions {
-            debug!(
-                peer = %self.peer_display_name(addr),
-                sessions = self.sessions.len(),
-                max_sessions,
-                "Session table full, refusing new session"
-            );
-            self.stats_mut().sessions.table_full += 1;
-            return false;
-        }
-
+        // Check this before reclaiming: unauthenticated setups may displace
+        // idle sessions only within their own share.
         if enforce_half_open_share {
             let half_open_share = (max_sessions / HALF_OPEN_SHARE_DIVISOR).max(1);
             if self.sessions.len() >= half_open_share {
@@ -57,6 +55,46 @@ impl Node {
             }
         }
 
+        if self.sessions.len() >= max_sessions && !self.reclaim_idle_session() {
+            debug!(
+                peer = %self.peer_display_name(addr),
+                sessions = self.sessions.len(),
+                max_sessions,
+                "Session table full, refusing new session"
+            );
+            self.stats_mut().sessions.table_full += 1;
+            return false;
+        }
+
+        true
+    }
+
+    /// Free one slot by dropping the longest-idle unconfigured session. Its
+    /// peer handshakes again on next use.
+    fn reclaim_idle_session(&mut self) -> bool {
+        let now_ms = Self::now_ms();
+        let longest_idle = self
+            .sessions
+            .iter()
+            .filter(|(addr, entry)| {
+                entry.is_established()
+                    && self.configured_peer(addr).is_none()
+                    && !self.pending_session_traffic.has_traffic_for(addr)
+            })
+            .map(|(addr, _)| {
+                let active_ms = self
+                    .dataplane
+                    .fsp_owner_activity(addr)
+                    .and_then(|activity| activity.session_idle_activity_ms())
+                    .unwrap_or(0);
+                (active_ms, *addr)
+            })
+            .min()
+            .filter(|(active_ms, _)| now_ms.saturating_sub(*active_ms) >= SESSION_RECLAIM_IDLE_MS);
+        let Some((_, addr)) = longest_idle else {
+            return false;
+        };
+        self.remove_idle_session(&addr, "session table full");
         true
     }
 

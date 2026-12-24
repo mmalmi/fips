@@ -1,6 +1,7 @@
 //! Timeout management for stale handshake connections, idle sessions,
 //! and handshake message resend scheduling.
 
+use crate::NodeAddr;
 use crate::node::Node;
 use crate::peer::HandshakeState;
 use crate::transport::LinkId;
@@ -604,23 +605,22 @@ impl Node {
             .collect();
 
         for (addr, reason) in expired {
-            // Compute display name before removing the session
-            let name = self.peer_display_name(&addr);
-
-            let session_mmp = self.session_mmp_snapshot(&addr);
-            self.remove_dataplane_fsp_owner(&addr);
-            self.sessions.remove(&addr);
-            if let Some(mmp) = session_mmp {
-                Self::log_session_mmp_teardown(&name, &mmp);
-            }
-            self.pending_session_traffic.remove_destination(&addr);
-            debug!(
-                dest = %name,
-                idle_secs = timeout_ms / 1000,
-                reason,
-                "Idle session removed"
-            );
+            self.remove_idle_session(&addr, reason);
         }
+    }
+
+    pub(in crate::node) fn remove_idle_session(&mut self, addr: &NodeAddr, reason: &'static str) {
+        // Compute display name before removing the session
+        let name = self.peer_display_name(addr);
+
+        let session_mmp = self.session_mmp_snapshot(addr);
+        self.remove_dataplane_fsp_owner(addr);
+        self.sessions.remove(addr);
+        if let Some(mmp) = session_mmp {
+            Self::log_session_mmp_teardown(&name, &mmp);
+        }
+        self.pending_session_traffic.remove_destination(addr);
+        debug!(dest = %name, reason, "Idle session removed");
     }
 
     /// Expire discovery-carried path-MTU clamps with the coordinate route that
