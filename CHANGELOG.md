@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Recognize OpenWrt `fw4` `input_fips` zones in `firewall_state`, mount `/run` as tmpfs when absent in the OpenWrt init script, and guard `uci commit` against full overlays in `90-fips-setup`.
   - Update locked crates for security advisories (`serde_json`, `url`, `rustls-webpki`, `lru`, `rustix`, `pin-project-lite`, `negentropy`) and refresh the pinned upstream interoperability harness to `63bdafe63`.
 
+## [0.4.136] - 2026-12-24
+
+- Keep a full end-to-end session table from locking peers out. Configured peers are always admitted; for other peers, the longest-idle unconfigured session is dropped once it has been idle for 90 seconds. Previously a peer that restarted could lose its slot to a stranger and stay unreachable while its link looked healthy.
+
 ## [0.4.127] - 2026-12-04
 
 - Optimize high-peer seed dataplane and control-plane hot paths: inline small-packet AEAD (`<= 512 B`, up to 8 inline per idle chunk), exact FMP/FSP headroom framing, O(1) `Dataplane::has_runnable_work` and lock-free `DeferredRawIngressCache`, per-shard MMP deadlines, single-pass `min_fsp_rx_ages_by_next_hop`, and reverse-indexed FSP owner route updates.
