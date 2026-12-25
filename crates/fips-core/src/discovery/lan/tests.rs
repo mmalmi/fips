@@ -157,6 +157,58 @@ async fn lan_discovery_stops_daemon_between_scan_windows() {
 }
 
 #[test]
+fn parse_advert_properties_checks_version_and_case_insensitive_keys() {
+    let own_npub = Identity::generate().npub();
+    let peer_npub = Identity::generate().npub();
+
+    let props_from = |entries: &[(&str, &str)]| {
+        let map: std::collections::HashMap<String, String> = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        mdns_sd::ServiceInfo::new(
+            "_fips._udp.local.",
+            "fips-peer",
+            "fips-peer.local.",
+            "127.0.0.1",
+            2121,
+            Some(map),
+        )
+        .unwrap()
+        .get_properties()
+        .clone()
+    };
+
+    // Matching version and uppercase TXT keys are accepted.
+    let upper = props_from(&[("NPUB", &peer_npub), ("SCOPE", "mesh-a"), ("V", "1")]);
+    assert_eq!(
+        super::parse_advert_properties(&upper, &own_npub, Some("mesh-a"), "fips-peer"),
+        Some((peer_npub.clone(), Some("mesh-a".to_string())))
+    );
+
+    // Missing `v` is still accepted for backwards compatibility.
+    let no_v = props_from(&[("npub", &peer_npub)]);
+    assert_eq!(
+        super::parse_advert_properties(&no_v, &own_npub, None, "fips-peer"),
+        Some((peer_npub.clone(), None))
+    );
+
+    // Adverts for another protocol version (e.g., future v2) are skipped.
+    let v2 = props_from(&[("npub", &peer_npub), ("v", "2")]);
+    assert_eq!(
+        super::parse_advert_properties(&v2, &own_npub, None, "fips-peer"),
+        None
+    );
+
+    // Own npub in uppercase is still recognized as our own advert.
+    let own_upper = props_from(&[("npub", &own_npub.to_ascii_uppercase()), ("v", "1")]);
+    assert_eq!(
+        super::parse_advert_properties(&own_upper, &own_npub, None, "fips-self"),
+        None
+    );
+}
+
+#[test]
 fn scoped_ipv4_advert_becomes_socket_addr() {
     let scoped = ScopedIp::from(IpAddr::V4(Ipv4Addr::new(192, 168, 178, 91)));
     let addr = super::socket_addr_from_scoped_ip(&scoped, 51820);

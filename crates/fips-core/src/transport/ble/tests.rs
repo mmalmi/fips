@@ -510,3 +510,19 @@ async fn test_link_mtu_reads_without_pool_lock_and_tracks_removal_and_eviction()
     transport.close_connection_async(&addr_b).await;
     assert_eq!(transport.link_mtu(&addr_b), 2048);
 }
+
+#[tokio::test]
+async fn accept_connections_false_suppresses_ble_advertising() {
+    let io = MockBleIo::new("hci0", test_addr(1));
+    let (tx, _rx) = crate::transport::packet_channel(64);
+    let config = BleConfig {
+        accept_connections: Some(false),
+        advertise: Some(true),
+        scan: Some(false),
+        ..BleConfig::default()
+    };
+    let mut transport = BleTransport::new(TransportId::new(1), None, config, io, tx);
+    transport.start_async().await.unwrap();
+    assert_eq!(transport.io().advertised_bootstrap(), None);
+    transport.stop_async().await.unwrap();
+}

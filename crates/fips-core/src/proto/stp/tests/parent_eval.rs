@@ -152,6 +152,63 @@ fn test_evaluate_parent_rejects_loop_candidate() {
 }
 
 #[test]
+fn test_evaluate_parent_ignores_loopy_smaller_root_and_joins_larger_root() {
+    // Regression (upstream be3c04624): root 0 leaves while child 8 still holds
+    // stale ancestry [8, 5, 0] through us (node 5). Meanwhile peer 3 offers a
+    // valid loop-free path [3, 2] to root 2 (< 5). Because peer 8's path
+    // contains us, root 0 is not actually offered; we must join peer 3 instead
+    // of stranding ourselves as root.
+    let my_node = make_node_addr(5);
+    let mut state = TreeState::new(my_node);
+
+    let child8 = make_node_addr(8);
+    let peer3 = make_node_addr(3);
+
+    state.update_peer(
+        ParentDeclaration::new(child8, my_node, 1, 1000),
+        make_coords(&[8, 5, 0]),
+    );
+    state.update_peer(
+        ParentDeclaration::new(peer3, make_node_addr(2), 1, 1000),
+        make_coords(&[3, 2]),
+    );
+
+    assert_eq!(state.evaluate_parent(&HashMap::new()), Some(peer3));
+}
+
+#[test]
+fn test_evaluate_parent_switches_to_larger_root_immediately_when_old_root_loops() {
+    // Node 5 was attached to peer 1 on root 0, then peer 1 loops through us
+    // ([1, 5, 0]) while peer 3 offers root 2 (< 5) at higher depth. Even under
+    // hold-down / hysteresis, switching away from a looping parent or vanished
+    // smaller root must be mandatory.
+    let my_node = make_node_addr(5);
+    let mut state = TreeState::new(my_node);
+    state.set_hold_down(60);
+
+    let peer1 = make_node_addr(1);
+    let peer3 = make_node_addr(3);
+
+    state.update_peer(
+        ParentDeclaration::new(peer1, make_node_addr(0), 1, 1000),
+        make_coords(&[1, 0]),
+    );
+    state.set_parent(peer1, 1, 1000);
+    state.recompute_coords();
+
+    state.update_peer(
+        ParentDeclaration::new(peer1, my_node, 2, 1001),
+        make_coords(&[1, 5, 0]),
+    );
+    state.update_peer(
+        ParentDeclaration::new(peer3, make_node_addr(4), 1, 1001),
+        make_coords(&[3, 4, 2]),
+    );
+
+    assert_eq!(state.evaluate_parent(&HashMap::new()), Some(peer3));
+}
+
+#[test]
 fn test_evaluate_parent_picks_loop_free_over_loopy() {
     // Two peers reach the same root. Peer 1's ancestry contains us (loop),
     // peer 2's does not. Should pick peer 2 even though peer 1 is shallower.

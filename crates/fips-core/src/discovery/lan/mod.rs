@@ -301,40 +301,14 @@ impl LanDiscovery {
                     };
                     match event {
                         ServiceEvent::ServiceResolved(info) => {
-                            let mut peer_npub: Option<String> = None;
-                            let mut peer_scope: Option<String> = None;
-                            for prop in info.get_properties().iter() {
-                                match prop.key() {
-                                    TXT_KEY_NPUB => {
-                                        peer_npub = Some(prop.val_str().to_string());
-                                    }
-                                    TXT_KEY_SCOPE => {
-                                        peer_scope = Some(prop.val_str().to_string());
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            let Some(peer_npub) = peer_npub else {
-                                debug!(
-                                    instance = info.get_fullname(),
-                                    "lan: skip advert without npub TXT"
-                                );
+                            let Some((peer_npub, peer_scope)) = parse_advert_properties(
+                                info.get_properties(),
+                                &own_npub,
+                                scope_filter.as_deref(),
+                                info.get_fullname(),
+                            ) else {
                                 continue;
                             };
-                            if peer_npub == own_npub {
-                                // Our own advert echoed back on a loopback
-                                // or multi-homed interface.
-                                continue;
-                            }
-                            if scope_filter.is_some() && scope_filter != peer_scope {
-                                debug!(
-                                    npub = %short(&peer_npub),
-                                    their_scope = ?peer_scope,
-                                    our_scope = ?scope_filter,
-                                    "lan: skip cross-scope advert"
-                                );
-                                continue;
-                            }
                             // Reject malformed identities before they can occupy
                             // the bounded queue or consume a Node tick's work.
                             if crate::PeerIdentity::from_npub(&peer_npub).is_err() {
@@ -510,6 +484,56 @@ fn next_browse_window_delay() -> Duration {
 
 fn browse_window_delay_at(now_ms: u128) -> Duration {
     Duration::from_millis((BROWSE_PERIOD_MS - now_ms % BROWSE_PERIOD_MS) as u64)
+}
+
+fn parse_advert_properties(
+    properties: &mdns_sd::TxtProperties,
+    own_npub: &str,
+    scope_filter: Option<&str>,
+    fullname: &str,
+) -> Option<(String, Option<String>)> {
+    let expected_version = super::nostr::PROTOCOL_VERSION.to_string();
+    let mut peer_npub: Option<String> = None;
+    let mut peer_scope: Option<String> = None;
+    let mut peer_version: Option<String> = None;
+    for prop in properties.iter() {
+        let key = prop.key();
+        if key.eq_ignore_ascii_case(TXT_KEY_NPUB) {
+            peer_npub = Some(prop.val_str().to_string());
+        } else if key.eq_ignore_ascii_case(TXT_KEY_SCOPE) {
+            peer_scope = Some(prop.val_str().to_string());
+        } else if key.eq_ignore_ascii_case(TXT_KEY_VERSION) {
+            peer_version = Some(prop.val_str().to_string());
+        }
+    }
+    let Some(peer_npub) = peer_npub else {
+        debug!(instance = fullname, "lan: skip advert without npub TXT");
+        return None;
+    };
+    if let Some(version) = peer_version
+        && version != expected_version
+    {
+        debug!(
+            instance = fullname,
+            version = ?version,
+            "lan: skip advert of another protocol version"
+        );
+        return None;
+    }
+    if peer_npub.eq_ignore_ascii_case(own_npub) {
+        // Our own advert echoed back on a loopback or multi-homed interface.
+        return None;
+    }
+    if scope_filter.is_some() && scope_filter != peer_scope.as_deref() {
+        debug!(
+            npub = %short(&peer_npub),
+            their_scope = ?peer_scope,
+            our_scope = ?scope_filter,
+            "lan: skip cross-scope advert"
+        );
+        return None;
+    }
+    Some((peer_npub, peer_scope))
 }
 
 fn short(npub: &str) -> &str {

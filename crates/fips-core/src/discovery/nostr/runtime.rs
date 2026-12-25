@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nostr::nips::nip19::ToBech32;
@@ -374,6 +374,8 @@ pub struct NostrDiscovery {
     peer_trust_scores: RwLock<HashMap<NostrPeerKey, NostrPeerTrustScore>>,
     local_advert: RwLock<Option<OverlayAdvert>>,
     current_advert_event_id: RwLock<Option<EventId>>,
+    last_advert_created_at: AtomicU64,
+    closed_sub_reopens: Mutex<HashMap<(String, String), notifications::ClosedSubReopenState>>,
     pending_answers: Mutex<HashMap<String, oneshot::Sender<SignalEnvelope<TraversalAnswer>>>>,
     answered_offers: Mutex<HashMap<String, CachedMeshTraversalAnswer>>,
     active_initiators: Mutex<HashMap<NostrPeerKey, u64>>,
@@ -514,6 +516,8 @@ impl NostrDiscovery {
             peer_trust_scores: RwLock::new(HashMap::new()),
             local_advert: RwLock::new(None),
             current_advert_event_id: RwLock::new(None),
+            last_advert_created_at: AtomicU64::new(0),
+            closed_sub_reopens: Mutex::new(HashMap::new()),
             pending_answers: Mutex::new(HashMap::new()),
             answered_offers: Mutex::new(HashMap::new()),
             active_initiators: Mutex::new(HashMap::new()),

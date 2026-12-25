@@ -986,3 +986,41 @@ fn deprecated_dm_and_webrtc_signal_relay_fields_are_rejected() {
             .expect_err("WebRTC signal_relays should no longer be configurable");
     assert!(signal_error.to_string().contains("signal_relays"));
 }
+
+#[test]
+fn write_key_file_saves_atomically_replaces_stale_tmp_and_refuses_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("fips.key");
+    let tmp_path = dir.path().join("fips.key.tmp");
+
+    // Pre-existing stale tmp file from an interrupted save is replaced cleanly.
+    std::fs::write(&tmp_path, "stale-partial\n").unwrap();
+    write_key_file(&key_path, "nsec1firstkey").unwrap();
+    assert_eq!(read_key_file(&key_path).unwrap(), "nsec1firstkey");
+    assert!(!tmp_path.exists());
+
+    // Overwriting an existing key replaces contents and keeps 0600 mode on Unix.
+    write_key_file(&key_path, "nsec1secondkey").unwrap();
+    assert_eq!(read_key_file(&key_path).unwrap(), "nsec1secondkey");
+    assert!(!tmp_path.exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&key_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let target = dir.path().join("real.key");
+        std::fs::write(&target, "untouched\n").unwrap();
+        let link = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            write_key_file(&link, "nsec1override"),
+            Err(ConfigError::KeyPathIsSymlink { .. })
+        ));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
+    }
+}

@@ -99,8 +99,30 @@ pub fn remove_stale_unix_socket(path: &Path, label: &str) -> Result<(), std::io:
     }
 }
 
-/// Bind a Unix listener at `path` without changing file creation permissions
-/// for threads in the embedding application.
+/// Grant `fips` group ownership and `0o770` access to a newly bound Unix
+/// socket, leaving it at `0o700` (owner-only) if the `fips` group is absent or
+/// `lchown` fails.
+pub fn grant_fips_group_access(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !lchown_to_fips_group(path) {
+        return false;
+    }
+    if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o770)) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %error,
+            "Failed to set group permissions on Unix socket after lchown to 'fips' group"
+        );
+        return false;
+    }
+    true
+}
+
+/// Bind a Unix listener at `path` for its owner alone (`0o700`) without
+/// changing file creation permissions for threads in the embedding application.
+/// Call [`grant_fips_group_access`] afterward to open the socket to the `fips`
+/// group when present.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     use socket2::{Domain, SockAddr, Socket, Type};
@@ -111,7 +133,7 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     // Linux derives the new filesystem socket's permissions from the socket
     // descriptor's mode, further restricted by the caller's umask.
     // SAFETY: the owned socket descriptor is valid throughout fchmod.
-    if unsafe { libc::fchmod(socket.as_raw_fd(), 0o770) } != 0 {
+    if unsafe { libc::fchmod(socket.as_raw_fd(), 0o700) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     socket.set_nonblocking(true)?;
@@ -120,9 +142,11 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     UnixListener::from_std(socket.into())
 }
 
-/// Bind a Unix listener without exposing its inode or changing the process
-/// umask. On BSD systems the listener's kernel address is its staging name.
-/// Clients reach the same socket inode at the requested path.
+/// Bind a Unix listener for its owner alone (`0o700`) without exposing its
+/// inode or changing the process umask. On BSD systems the listener's kernel
+/// address is its staging name. Clients reach the same socket inode at the
+/// requested path. Call [`grant_fips_group_access`] afterward to open the
+/// socket to the `fips` group when present.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -150,7 +174,7 @@ pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
         alias.path().join("d/s")
     };
     let listener = UnixListener::bind(bind_path)?;
-    let mode = std::fs::symlink_metadata(&staged)?.permissions().mode() & 0o770;
+    let mode = std::fs::symlink_metadata(&staged)?.permissions().mode() & 0o700;
     std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode))?;
     // Never replace an existing listener, file or symlink in the destination.
     std::fs::hard_link(&staged, path)?;
@@ -231,7 +255,7 @@ mod tests {
             let path = parent.join("control.sock");
             for _ in 0..32 {
                 let listener = bind(&path).unwrap();
-                assert_eq!(mode(&path), 0o770 & !mask);
+                assert_eq!(mode(&path), 0o700 & !mask);
                 assert!(bind(&path).is_err());
                 let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
                 drop(listener);

@@ -230,6 +230,21 @@ impl TreeState {
         }
     }
 
+    /// Smallest root_id offered by peers whose stored path does not contain
+    /// this node.
+    ///
+    /// A path that contains this node ends at a root this node would have to
+    /// reach through itself, so it offers nothing. Counted, it can name a
+    /// root that no usable peer offers, stranding this node as its own root
+    /// while peers offer a larger valid root.
+    fn offered_root(&self) -> Option<NodeAddr> {
+        self.peer_ancestry
+            .values()
+            .filter(|coords| !coords.contains(&self.my_node_addr))
+            .map(|coords| *coords.root_id())
+            .min()
+    }
+
     /// Smallest root_id visible across known peers.
     pub fn smallest_visible_root(&self) -> Option<NodeAddr> {
         self.peer_ancestry.values().map(|c| *c.root_id()).min()
@@ -364,29 +379,10 @@ impl TreeState {
     /// Returns `Some(peer_node_addr)` if a parent switch is recommended,
     /// or `None` if the current parent is adequate.
     pub fn evaluate_parent(&self, peer_costs: &HashMap<NodeAddr, f64>) -> Option<NodeAddr> {
-        if self.peer_ancestry.is_empty() {
-            return None;
-        }
+        // Find the smallest root offered by peers whose path avoids this node.
+        let smallest_root = self.offered_root()?;
 
-        // Find the smallest root visible across all peers
-        let mut smallest_root: Option<NodeAddr> = None;
-        for coords in self.peer_ancestry.values() {
-            let peer_root = coords.root_id();
-            smallest_root = Some(match smallest_root {
-                None => *peer_root,
-                Some(current) => {
-                    if *peer_root < current {
-                        *peer_root
-                    } else {
-                        current
-                    }
-                }
-            });
-        }
-
-        let smallest_root = smallest_root?;
-
-        // If our own NodeAddr is smaller than (or equal to) the smallest visible
+        // If our own NodeAddr is smaller than (or equal to) the smallest offered
         // root, we are the network's smallest node and must be root. Returning
         // `None` lets the caller promote us via `become_root` / `should_be_root`.
         // Picking any peer here would produce an invalid path, since prepending
@@ -437,17 +433,20 @@ impl TreeState {
 
         // --- Mandatory switches (bypass hold-down and hysteresis) ---
 
-        // If our current parent is gone from peer_ancestry, our path is broken — always switch
+        // If our current parent is gone from peer_ancestry or now loops through
+        // us, our path is broken — always switch.
         if !self.is_root()
-            && !self
+            && self
                 .peer_ancestry
-                .contains_key(self.my_declaration.parent_id())
+                .get(self.my_declaration.parent_id())
+                .is_none_or(|coords| coords.contains(&self.my_node_addr))
         {
             return Some(best_peer_id);
         }
 
-        // Switching roots (smaller root found) → always switch
-        if smallest_root < self.root || (self.is_root() && smallest_root < self.my_node_addr) {
+        // Switching roots (smaller root found, or old root only reachable via a
+        // loop through us so the smallest offered root is now larger) → always switch.
+        if smallest_root != self.root || (self.is_root() && smallest_root < self.my_node_addr) {
             return Some(best_peer_id);
         }
 

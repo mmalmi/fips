@@ -305,26 +305,103 @@ fn warn_unmanaged_key_file(path: &Path) {
     let _ = path;
 }
 
-/// Write a bare bech32 nsec to a key file with restricted permissions.
-///
-/// On Unix, the file is created with mode 0600 (owner read/write only).
-/// On Windows, the file inherits default ACLs from the parent directory.
-pub fn write_key_file(path: &Path, nsec: &str) -> Result<(), ConfigError> {
+/// Return the path beside `path` with `suffix` appended to its file name.
+fn path_beside(path: &Path, suffix: &str) -> Option<PathBuf> {
+    let mut name = path.file_name()?.to_os_string();
+    name.push(suffix);
+    Some(path.with_file_name(name))
+}
+
+/// Create the temporary file a key is written to, replacing any stale temp
+/// file left by an interrupted save without following symlinks.
+fn create_key_temp(temp: &Path) -> std::io::Result<std::fs::File> {
+    match std::fs::remove_file(temp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    opts.open(temp)
+}
+
+fn fill_key_temp(
+    mut file: std::fs::File,
+    nsec: &str,
+    replaced: Option<&std::fs::Metadata>,
+) -> std::io::Result<()> {
     use std::io::Write;
 
-    let mut file =
-        open_key_output(path, 0o600, true).map_err(|error| classify_key_open_error(path, error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 
-    file.write_all(nsec.as_bytes())
-        .map_err(|e| ConfigError::WriteKeyFile {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
-    file.write_all(b"\n")
-        .map_err(|e| ConfigError::WriteKeyFile {
-            path: path.to_path_buf(),
-            source: e,
-        })?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        if let Some(old) = replaced.filter(|old| old.is_file())
+            && old.uid() != file.metadata()?.uid()
+        {
+            fchown(&file, Some(old.uid()), Some(old.gid()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = replaced;
+
+    file.write_all(nsec.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()
+}
+
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Write a bare bech32 nsec to a key file with restricted permissions.
+///
+/// Writes to a sibling `.tmp` file (`0600` on Unix), syncs it, and renames it
+/// into place so a failed write (e.g., full disk) never destroys an existing
+/// key or leaves a partial `fips.key` behind. Refuses symlinks at `path`.
+pub fn write_key_file(path: &Path, nsec: &str) -> Result<(), ConfigError> {
+    let failed = |source| ConfigError::WriteKeyFile {
+        path: path.to_path_buf(),
+        source,
+    };
+
+    let replaced = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ConfigError::KeyPathIsSymlink {
+                path: path.to_path_buf(),
+            });
+        }
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(failed(e)),
+    };
+
+    let temp =
+        path_beside(path, ".tmp").ok_or_else(|| failed(std::io::ErrorKind::InvalidInput.into()))?;
+    let file = create_key_temp(&temp).map_err(failed)?;
+    if let Err(e) =
+        fill_key_temp(file, nsec, replaced.as_ref()).and_then(|()| std::fs::rename(&temp, path))
+    {
+        let _ = std::fs::remove_file(&temp);
+        return Err(failed(e));
+    }
+    sync_parent_dir(path);
     Ok(())
 }
 

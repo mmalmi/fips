@@ -95,6 +95,8 @@ impl NostrDiscovery {
             peer_trust_scores: RwLock::new(HashMap::new()),
             local_advert: RwLock::new(None),
             current_advert_event_id: RwLock::new(None),
+            last_advert_created_at: AtomicU64::new(0),
+            closed_sub_reopens: Mutex::new(HashMap::new()),
             pending_answers: Mutex::new(HashMap::new()),
             answered_offers: Mutex::new(HashMap::new()),
             active_initiators: Mutex::new(HashMap::new()),

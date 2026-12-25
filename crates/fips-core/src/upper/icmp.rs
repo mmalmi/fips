@@ -363,6 +363,38 @@ pub fn build_packet_too_big(
     Some(response)
 }
 
+/// Returns `true` if a reconstructed inbound IPv6 packet is an ICMPv6 error
+/// (types 1..=4) that does not quote traffic from our address to the sender,
+/// or is truncated before its ICMPv6 type can be determined.
+///
+/// The host acts on ICMPv6 errors based on the quoted packet inside them; a
+/// remote peer quoting traffic to a third node could otherwise reset flows or
+/// lower path MTU for unrelated peers. Later fragments pass because they carry
+/// no upper-layer header and are unusable without the first fragment.
+pub(crate) fn is_stray_inbound_icmpv6_error(packet: &[u8]) -> bool {
+    let at = match super::exthdr::upper(packet) {
+        super::exthdr::Chain::Upper {
+            proto: IPPROTO_ICMPV6,
+            at,
+            ..
+        } => at,
+        super::exthdr::Chain::Upper { .. } | super::exthdr::Chain::LaterFragment { .. } => {
+            return false;
+        }
+        super::exthdr::Chain::Truncated => return true,
+    };
+    let message = &packet[at..];
+    match message.first() {
+        None => true,
+        Some(1..=4) => {
+            message.get(ICMPV6_HEADER_LEN + 8..ICMPV6_HEADER_LEN + 24) != Some(&packet[24..40])
+                || message.get(ICMPV6_HEADER_LEN + 24..ICMPV6_HEADER_LEN + 40)
+                    != Some(&packet[8..24])
+        }
+        Some(_) => false,
+    }
+}
+
 /// Calculate ICMPv6 checksum per RFC 4443.
 ///
 /// The checksum is calculated over a pseudo-header plus the ICMPv6 message.
@@ -740,5 +772,56 @@ mod tests {
             u16::from_be_bytes([response[IPV6_HEADER_LEN + 2], response[IPV6_HEADER_LEN + 3]]);
         let recomputed = icmpv6_checksum(&response[IPV6_HEADER_LEN..], &remote_addr, &local_addr);
         assert_eq!(stored_checksum, recomputed, "ICMPv6 checksum must be valid");
+    }
+
+    #[test]
+    fn stray_inbound_icmpv6_error_validation() {
+        let addr = |b: u8| Ipv6Addr::from([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, b]);
+        let sender = addr(0x11);
+        let us = addr(0x22);
+        let third_party = addr(0x33);
+
+        // Legitimate ICMPv6 error quoting a packet we sent to sender.
+        let our_to_sender = make_ipv6_packet(us, sender, 17, &[0u8; 8]);
+        let mut valid_err_body = vec![1u8, 0, 0, 0, 0, 0, 0, 0];
+        valid_err_body.extend_from_slice(&our_to_sender);
+        let valid_err = make_ipv6_packet(sender, us, IPPROTO_ICMPV6, &valid_err_body);
+        assert!(!is_stray_inbound_icmpv6_error(&valid_err));
+
+        // Spoofed ICMPv6 Packet Too Big quoting traffic between us and a third party.
+        let our_to_third = make_ipv6_packet(us, third_party, 17, &[0u8; 8]);
+        let mut spoofed_body = vec![2u8, 0, 0, 0, 0, 0, 5, 0];
+        spoofed_body.extend_from_slice(&our_to_third);
+        let spoofed_err = make_ipv6_packet(sender, us, IPPROTO_ICMPV6, &spoofed_body);
+        assert!(is_stray_inbound_icmpv6_error(&spoofed_err));
+
+        // Spoofed error hidden behind a Hop-by-Hop extension header.
+        let mut ext_payload = vec![IPPROTO_ICMPV6, 0, 0, 0, 0, 0, 0, 0];
+        ext_payload.extend_from_slice(&spoofed_body);
+        let behind_ext = make_ipv6_packet(sender, us, 0, &ext_payload);
+        assert!(is_stray_inbound_icmpv6_error(&behind_ext));
+
+        // Error with a truncated quoted IPv6 header.
+        let short_quote =
+            make_ipv6_packet(sender, us, IPPROTO_ICMPV6, &[3, 0, 0, 0, 0, 0, 0, 0, 0x60]);
+        assert!(is_stray_inbound_icmpv6_error(&short_quote));
+
+        // Packet truncated before ICMPv6 type (first-fragment bypass attempt).
+        let empty_icmp = make_ipv6_packet(sender, us, IPPROTO_ICMPV6, &[]);
+        assert!(is_stray_inbound_icmpv6_error(&empty_icmp));
+
+        // Later IPv6 fragment passes (no upper-layer header to judge).
+        let mut later_frag = vec![IPPROTO_ICMPV6, 0, 0, 8, 0, 0, 0, 1];
+        later_frag.extend_from_slice(&[0u8; 16]);
+        let later_pkt = make_ipv6_packet(sender, us, 44, &later_frag);
+        assert!(!is_stray_inbound_icmpv6_error(&later_pkt));
+
+        // Non-error ICMPv6 (Echo Request = 128) passes.
+        let echo_req = make_ipv6_packet(sender, us, IPPROTO_ICMPV6, &[128, 0, 0, 0, 0, 1, 0, 1]);
+        assert!(!is_stray_inbound_icmpv6_error(&echo_req));
+
+        // Normal UDP traffic passes.
+        let udp = make_ipv6_packet(sender, us, 17, &[0u8; 8]);
+        assert!(!is_stray_inbound_icmpv6_error(&udp));
     }
 }

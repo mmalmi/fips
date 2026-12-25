@@ -1,7 +1,20 @@
 use super::*;
+use nostr::RelayMessage;
+use nostr_sdk::prelude::{ReqExitPolicy, SubscribeAutoCloseOptions};
 
 const MAX_ADVERT_CONTENT_BYTES: usize = 8 * 1024;
 const MAX_ADVERT_LIST_ENTRIES: usize = 32;
+/// Maximum seconds an advert's monotonic `created_at` may run ahead of wall
+/// clock when multiple republishes happen within one second.
+const MAX_ADVERT_CREATED_AT_AHEAD_SECS: u64 = 5;
+/// Maximum matching events retained per relay during a single advert fetch.
+const MAX_FETCH_EVENTS_PER_RELAY: usize = 4;
+
+pub(super) struct FetchedPeerAdverts {
+    pub(super) events: Vec<Event>,
+    pub(super) answered: bool,
+    pub(super) unmatched: bool,
+}
 
 pub(super) fn advert_fits_envelope(event: &Event) -> bool {
     if event.content.len() > MAX_ADVERT_CONTENT_BYTES || event.tags.len() > 64 {
@@ -236,57 +249,43 @@ impl NostrDiscovery {
             .get(&peer_key)
             .map(|c| c.created_at);
 
-        let events = match self
-            .client
-            .fetch_events_from(
+        let fetched = match self
+            .fetch_peer_advert_events(
                 relay_config.advert_relays.clone(),
-                self.peer_advert_filter(target_pubkey),
+                target_pubkey,
                 Duration::from_secs(2),
             )
             .await
         {
-            Ok(e) => e,
+            Ok(fetched) => fetched,
             Err(_) => return NostrRefetchOutcome::Skipped,
         };
 
-        let Some(ev) = Self::newest_event_by_author(events.iter(), target_pubkey) else {
-            if !events.is_empty() {
-                // A relay returning another author's event is not evidence
-                // that this peer withdrew its advert. Keep the last-good
-                // cache entry and do not let the foreign timestamp compete.
-                return NostrRefetchOutcome::Skipped;
+        if let Some(updated) =
+            self.select_newest_valid_advert(&fetched.events, peer_npub, target_pubkey)
+        {
+            if cached_created_at.is_some_and(|cached| updated.created_at <= cached) {
+                return NostrRefetchOutcome::SameAdvert;
             }
-            // Absent on relays. Evict any stale cache entry.
-            self.advert_cache.write().await.remove(&peer_key);
+            self.advert_cache.write().await.insert(peer_key, updated);
             self.failure_state.reset_streak_after_refresh(peer_key);
-            return NostrRefetchOutcome::Evicted;
-        };
-        let relay_created_at = Self::effective_created_at_secs(ev.created_at.as_secs(), now_ms());
-
-        match cached_created_at {
-            Some(cached) if relay_created_at <= cached => NostrRefetchOutcome::SameAdvert,
-            _ => {
-                let Some(valid_until_ms) = self.event_valid_until_ms(ev) else {
-                    return NostrRefetchOutcome::Skipped;
-                };
-                let Ok(verified_event) = self.verify_event(ev) else {
-                    return NostrRefetchOutcome::Skipped;
-                };
-                let Ok(advert) = Self::parse_overlay_advert_event(verified_event, &self.config.app)
-                else {
-                    return NostrRefetchOutcome::Skipped;
-                };
-                let updated = CachedOverlayAdvert {
-                    author_npub: peer_npub.to_string(),
-                    advert,
-                    created_at: relay_created_at,
-                    valid_until_ms,
-                };
-                self.advert_cache.write().await.insert(peer_key, updated);
-                self.failure_state.reset_streak_after_refresh(peer_key);
-                NostrRefetchOutcome::Refreshed
-            }
+            return NostrRefetchOutcome::Refreshed;
         }
+
+        // A relay that returned an authentic (non-forged) event whose content
+        // or freshness failed checks has not proved the advert is absent.
+        // Forged events count as not sent.
+        let had_authentic_unusable = fetched
+            .events
+            .iter()
+            .any(|event| self.verify_event(event).is_ok());
+        if fetched.unmatched || had_authentic_unusable || !fetched.answered {
+            return NostrRefetchOutcome::Skipped;
+        }
+
+        self.advert_cache.write().await.remove(&peer_key);
+        self.failure_state.reset_streak_after_refresh(peer_key);
+        NostrRefetchOutcome::Evicted
     }
 
     pub async fn request_advert_stale_check(self: &Arc<Self>, peer_npub: String) -> bool {
@@ -521,14 +520,39 @@ impl NostrDiscovery {
         self.sign_advert(advert).map(|(event, _)| Some(event))
     }
 
+    pub(super) fn next_advert_created_at_secs(&self, now_secs: u64) -> u64 {
+        let ceiling = now_secs.saturating_add(MAX_ADVERT_CREATED_AT_AHEAD_SECS);
+        let mut last = self.last_advert_created_at.load(Ordering::Acquire);
+        loop {
+            let next = if last == 0 {
+                now_secs
+            } else {
+                now_secs.max(last.saturating_add(1).min(ceiling))
+            };
+            match self.last_advert_created_at.compare_exchange_weak(
+                last,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return next,
+                Err(observed) => last = observed,
+            }
+        }
+    }
+
     fn sign_advert(&self, advert: OverlayAdvert) -> Result<(Event, OverlayAdvert), BootstrapError> {
         let advert = sanitize_advert_for_publish(advert)?;
-        let expires_at = now_ms() + self.config.advert_ttl_secs * 1000;
+        let now_secs = (now_ms() / 1000).max(1);
+        let created_at = self.next_advert_created_at_secs(now_secs);
+        let expires_at = created_at
+            .saturating_add(self.config.advert_ttl_secs)
+            .max(1);
         let tags = vec![
             Tag::identifier(advert_d_tag(&self.config.app)),
             Tag::custom(TagKind::custom("protocol"), [self.config.app.clone()]),
             Tag::custom(TagKind::custom("version"), [PROTOCOL_VERSION.to_string()]),
-            Tag::expiration(Timestamp::from((expires_at / 1000).max(1))),
+            Tag::expiration(Timestamp::from(expires_at)),
         ];
         let content = serde_json::to_string(&advert)?;
         if content.len() > MAX_ADVERT_CONTENT_BYTES {
@@ -537,10 +561,144 @@ impl NostrDiscovery {
             ));
         }
         let event = EventBuilder::new(Kind::Custom(ADVERT_KIND), content)
+            .custom_created_at(Timestamp::from(created_at))
             .tags(tags)
             .sign_with_keys(&self.keys)
             .map_err(|error| BootstrapError::Nostr(error.to_string()))?;
         Ok((event, advert))
+    }
+
+    pub(super) fn select_newest_valid_advert(
+        &self,
+        events: &[Event],
+        peer_npub: &str,
+        target_pubkey: PublicKey,
+    ) -> Option<CachedOverlayAdvert> {
+        let now = now_ms();
+        let mut best: Option<CachedOverlayAdvert> = None;
+        for event in events {
+            if !Self::advert_event_targets_app(event, &self.config.app) {
+                continue;
+            }
+            let Some(valid_until_ms) = self.event_valid_until_ms(event) else {
+                continue;
+            };
+            let Ok(verified_event) = self.verify_event(event) else {
+                continue;
+            };
+            if *verified_event.pubkey() != target_pubkey {
+                continue;
+            }
+            let Ok(advert) = Self::parse_overlay_advert_event(verified_event, &self.config.app)
+            else {
+                continue;
+            };
+            let created_at = Self::effective_created_at_secs(event.created_at.as_secs(), now);
+            let replace = best
+                .as_ref()
+                .map(|current| created_at >= current.created_at)
+                .unwrap_or(true);
+            if replace {
+                best = Some(CachedOverlayAdvert {
+                    author_npub: peer_npub.to_string(),
+                    advert,
+                    created_at,
+                    valid_until_ms,
+                });
+            }
+        }
+        best
+    }
+
+    async fn fetch_peer_advert_events(
+        &self,
+        relays: Vec<String>,
+        target_pubkey: PublicKey,
+        timeout: Duration,
+    ) -> Result<FetchedPeerAdverts, BootstrapError> {
+        let mut notifications = self.client.notifications();
+        let sub_id = SubscriptionId::new(format!("fips-fetch-{}", nonce()));
+        let auto_close = SubscribeAutoCloseOptions::default()
+            .exit_policy(ReqExitPolicy::ExitOnEOSE)
+            .timeout(Some(timeout));
+        let output = self
+            .client
+            .subscribe_with_id_to(
+                relays,
+                sub_id.clone(),
+                self.peer_advert_filter(target_pubkey),
+                Some(auto_close),
+            )
+            .await
+            .map_err(|e| BootstrapError::Nostr(e.to_string()))?;
+
+        let mut remaining: HashSet<_> = output.success.into_iter().collect();
+        if remaining.is_empty() {
+            return Ok(FetchedPeerAdverts {
+                events: Vec::new(),
+                answered: false,
+                unmatched: false,
+            });
+        }
+
+        let mut kept_per_relay: HashMap<nostr_sdk::RelayUrl, Vec<Event>> = HashMap::new();
+        let mut answered = false;
+        let mut unmatched = false;
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        while !remaining.is_empty() {
+            let remaining_time = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining_time.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining_time, notifications.recv()).await {
+                Ok(Ok(RelayPoolNotification::Message { relay_url, message })) => match message {
+                    RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } if *subscription_id == sub_id => {
+                        let event = event.into_owned();
+                        if event.pubkey == target_pubkey
+                            && Self::advert_event_targets_app(&event, &self.config.app)
+                        {
+                            retain_newest_bounded(
+                                kept_per_relay.entry(relay_url).or_default(),
+                                event,
+                                MAX_FETCH_EVENTS_PER_RELAY,
+                            );
+                        } else {
+                            unmatched = true;
+                        }
+                    }
+                    RelayMessage::EndOfStoredEvents(id) if *id == sub_id => {
+                        answered = true;
+                        remaining.remove(&relay_url);
+                    }
+                    RelayMessage::Closed {
+                        subscription_id, ..
+                    } if *subscription_id == sub_id => {
+                        remaining.remove(&relay_url);
+                    }
+                    _ => {}
+                },
+                Ok(Ok(_)) => {}
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    unmatched = true;
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
+
+        if !remaining.is_empty() {
+            self.client.unsubscribe(&sub_id).await;
+        }
+
+        let events = kept_per_relay.into_values().flatten().collect();
+        Ok(FetchedPeerAdverts {
+            events,
+            answered,
+            unmatched,
+        })
     }
 
     pub(super) async fn fetch_advert(
@@ -567,47 +725,17 @@ impl NostrDiscovery {
         if relay_config.advert_relays.is_empty() {
             return Err(BootstrapError::MissingAdvert(peer_npub.to_string()));
         }
-        let events = self
-            .client
-            .fetch_events_from(
+        let fetched = self
+            .fetch_peer_advert_events(
                 relay_config.advert_relays.clone(),
-                self.peer_advert_filter(target_pubkey),
+                target_pubkey,
                 Duration::from_secs(2),
             )
-            .await
-            .map_err(|e| BootstrapError::Nostr(e.to_string()))?;
+            .await?;
 
-        let mut best: Option<CachedOverlayAdvert> = None;
-        for event in events.iter() {
-            let Some(valid_until_ms) = self.event_valid_until_ms(event) else {
-                continue;
-            };
-            let Ok(verified_event) = self.verify_event(event) else {
-                continue;
-            };
-            if *verified_event.pubkey() != target_pubkey {
-                continue;
-            }
-            let Ok(advert) = Self::parse_overlay_advert_event(verified_event, &self.config.app)
-            else {
-                continue;
-            };
-            let created_at = Self::effective_created_at_secs(event.created_at.as_secs(), now_ms());
-            let replace = best
-                .as_ref()
-                .map(|current| created_at >= current.created_at)
-                .unwrap_or(true);
-            if replace {
-                best = Some(CachedOverlayAdvert {
-                    author_npub: peer_npub.to_string(),
-                    advert,
-                    created_at,
-                    valid_until_ms,
-                });
-            }
-        }
-
-        let cached = best.ok_or_else(|| BootstrapError::MissingAdvert(peer_npub.to_string()))?;
+        let cached = self
+            .select_newest_valid_advert(&fetched.events, peer_npub, target_pubkey)
+            .ok_or_else(|| BootstrapError::MissingAdvert(peer_npub.to_string()))?;
         debug!(
             peer = %short_npub(peer_npub),
             source = "relay-fetch-fallback",
@@ -766,6 +894,7 @@ impl NostrDiscovery {
     /// Select only events actually signed by the requested peer before the
     /// newest-timestamp contest. Relay pools verify signatures but are not a
     /// substitute for checking the query's author predicate.
+    #[cfg(test)]
     pub(in crate::discovery::nostr) fn newest_event_by_author<'a>(
         events: impl Iterator<Item = &'a Event>,
         author: PublicKey,
@@ -846,4 +975,21 @@ pub(super) fn sanitize_advert_for_publish(
     }
 
     Ok(advert)
+}
+
+pub(super) fn retain_newest_bounded(kept: &mut Vec<Event>, event: Event, limit: usize) {
+    if limit == 0 || kept.iter().any(|existing| existing.id == event.id) {
+        return;
+    }
+    kept.push(event);
+    if kept.len() > limit {
+        // Keep the newest events (highest created_at, then lexicographically
+        // smallest event id per NIP-01 tie-breaking).
+        kept.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        kept.truncate(limit);
+    }
 }

@@ -7,6 +7,7 @@
 
 pub mod config;
 pub mod dns;
+pub(crate) mod exthdr;
 pub mod hosts;
 pub mod icmp;
 pub mod icmp_rate_limit;

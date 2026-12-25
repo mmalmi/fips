@@ -772,3 +772,96 @@ fn advert_endpoint_checks_ipv6_embedded_ipv4_forms() {
         );
     }
 }
+
+#[test]
+fn advert_created_at_advances_monotonically_within_cap() {
+    let discovery = NostrDiscovery::new_for_test();
+    assert_eq!(discovery.next_advert_created_at_secs(1000), 1000);
+    assert_eq!(discovery.next_advert_created_at_secs(1000), 1001);
+    assert_eq!(discovery.next_advert_created_at_secs(1000), 1002);
+    assert_eq!(discovery.next_advert_created_at_secs(1000), 1003);
+    assert_eq!(discovery.next_advert_created_at_secs(1000), 1004);
+    assert_eq!(discovery.next_advert_created_at_secs(1000), 1005);
+    // Capped at now + 5s so events stay well inside peer skew tolerance.
+    assert_eq!(discovery.next_advert_created_at_secs(1000), 1005);
+    // Wall clock advancing resumes normal timestamping.
+    assert_eq!(discovery.next_advert_created_at_secs(1020), 1020);
+}
+
+#[test]
+fn select_newest_valid_advert_ignores_newer_invalid_or_forged_events() {
+    use crate::discovery::nostr::types::{
+        ADVERT_IDENTIFIER, ADVERT_VERSION, OverlayEndpointAdvert, OverlayTransportKind,
+    };
+
+    let discovery = NostrDiscovery::new_for_test();
+    let peer_keys = nostr::Keys::generate();
+    let peer_pubkey = peer_keys.public_key();
+    let peer_npub = peer_pubkey.to_bech32().unwrap();
+    let now_secs = (now_ms() / 1000).max(100);
+
+    let valid_advert = OverlayAdvert {
+        identifier: ADVERT_IDENTIFIER.to_string(),
+        version: ADVERT_VERSION,
+        endpoints: vec![OverlayEndpointAdvert {
+            transport: OverlayTransportKind::Udp,
+            addr: "8.8.8.8:2121".to_string(),
+        }],
+        stun_servers: None,
+    };
+    let valid_event = EventBuilder::new(
+        Kind::Custom(ADVERT_KIND),
+        serde_json::to_string(&valid_advert).unwrap(),
+    )
+    .custom_created_at(Timestamp::from(now_secs))
+    .tags([
+        Tag::identifier(advert_d_tag(&discovery.config.app)),
+        Tag::custom(TagKind::custom("protocol"), [discovery.config.app.clone()]),
+        Tag::custom(TagKind::custom("version"), [PROTOCOL_VERSION.to_string()]),
+        Tag::expiration(Timestamp::from(now_secs + 3600)),
+    ])
+    .sign_with_keys(&peer_keys)
+    .unwrap();
+
+    // Newer event signed by the same peer, but invalid JSON content.
+    let newer_bad_content = EventBuilder::new(Kind::Custom(ADVERT_KIND), "not-json")
+        .custom_created_at(Timestamp::from(now_secs + 10))
+        .tags([
+            Tag::identifier(advert_d_tag(&discovery.config.app)),
+            Tag::custom(TagKind::custom("protocol"), [discovery.config.app.clone()]),
+            Tag::custom(TagKind::custom("version"), [PROTOCOL_VERSION.to_string()]),
+            Tag::expiration(Timestamp::from(now_secs + 3600)),
+        ])
+        .sign_with_keys(&peer_keys)
+        .unwrap();
+
+    // Newer event with valid content, but forged signature.
+    let mut newer_forged = valid_event.clone();
+    newer_forged.created_at = Timestamp::from(now_secs + 20);
+
+    let selected = discovery
+        .select_newest_valid_advert(
+            &[newer_bad_content, newer_forged, valid_event.clone()],
+            &peer_npub,
+            peer_pubkey,
+        )
+        .expect("valid older advert must not be shadowed by newer invalid events");
+    assert_eq!(selected.created_at, now_secs);
+    assert_eq!(selected.advert.endpoints[0].addr, "8.8.8.8:2121");
+}
+
+#[test]
+fn retain_newest_bounded_caps_events_per_relay() {
+    let keys = nostr::Keys::generate();
+    let mut kept = Vec::new();
+    for ts in [10u64, 50, 20, 40, 30, 60] {
+        let ev = EventBuilder::new(Kind::Custom(ADVERT_KIND), format!("ts-{ts}"))
+            .custom_created_at(Timestamp::from(ts))
+            .sign_with_keys(&keys)
+            .unwrap();
+        advert::retain_newest_bounded(&mut kept, ev, 4);
+    }
+    assert_eq!(kept.len(), 4);
+    let timestamps: Vec<u64> = kept.iter().map(|e| e.created_at.as_secs()).collect();
+    assert_eq!(timestamps, vec![60, 50, 40, 30]);
+}

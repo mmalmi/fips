@@ -492,6 +492,15 @@ impl AuthenticatedSessionDispatch {
 
                         match self.into_ipv6_shim_packet(src_ipv6, dst_ipv6) {
                             Some(mut packet) => {
+                                if crate::upper::icmp::is_stray_inbound_icmpv6_error(
+                                    packet.as_slice(),
+                                ) {
+                                    debug!(
+                                        src = %node.peer_display_name(&source_addr),
+                                        "Dropping stray inbound ICMPv6 error packet"
+                                    );
+                                    return;
+                                }
                                 if ce_flag {
                                     mark_ipv6_ecn_ce(packet.as_mut_slice());
                                     node.stats_mut().congestion.record_ce_received();
@@ -613,6 +622,13 @@ impl AuthenticatedSessionDispatch {
 
         match self.into_ipv6_shim_packet(src_ipv6, dst_ipv6) {
             Some(mut packet) => {
+                if crate::upper::icmp::is_stray_inbound_icmpv6_error(packet.as_slice()) {
+                    debug!(
+                        src = %node.peer_display_name(&source_addr),
+                        "Dropping stray inbound ICMPv6 error packet"
+                    );
+                    return;
+                }
                 debug_ipv4_icmp_packet(
                     "dataplane IPv4 shim packet decompressed",
                     packet.as_slice(),

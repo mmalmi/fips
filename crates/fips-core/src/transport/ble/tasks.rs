@@ -359,8 +359,12 @@ where
                 });
             }
             Err(e) => {
-                warn!(error = %e, "BLE accept error");
-                break;
+                warn!(
+                    transport_id = %ctx.transport_id,
+                    error = %e,
+                    "BLE accept error"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
     }

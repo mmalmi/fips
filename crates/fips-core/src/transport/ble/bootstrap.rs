@@ -9,6 +9,9 @@ pub const BOOTSTRAP_LEN: usize = 8;
 const MAGIC: [u8; 2] = *b"FB";
 const VERSION: u8 = 2;
 
+/// Dynamic LE L2CAP PSM range accepted from peer advertisements/GATT (FRC-1301).
+pub const LEARNED_PSMS: std::ops::RangeInclusive<u16> = 0x0080..=0x00FF;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BleBootstrap {
     pub capabilities: u8,
@@ -64,6 +67,9 @@ impl BleBootstrap {
             psm: u16::from_be_bytes([bytes[4], bytes[5]]),
             max_packet: u16::from_be_bytes([bytes[6], bytes[7]]),
         };
+        if !LEARNED_PSMS.contains(&record.psm) {
+            return Err(BleBootstrapError::InvalidPsm);
+        }
         Self::new(record.psm, record.max_packet)
     }
 }
@@ -119,6 +125,17 @@ mod tests {
         assert_eq!(
             BleBootstrap::new(0x0085, 0),
             Err(BleBootstrapError::InvalidMaxPacket)
+        );
+
+        let out_of_range = BleBootstrap::new(0x007f, 2048).unwrap().encode();
+        assert_eq!(
+            BleBootstrap::decode(&out_of_range),
+            Err(BleBootstrapError::InvalidPsm)
+        );
+        let too_high = BleBootstrap::new(0x0100, 2048).unwrap().encode();
+        assert_eq!(
+            BleBootstrap::decode(&too_high),
+            Err(BleBootstrapError::InvalidPsm)
         );
     }
 }

@@ -223,8 +223,15 @@ impl<I: BleIo> BleTransport<I> {
             }
         }
 
-        // Start continuous advertising
-        if self.config.advertise() {
+        // Start continuous advertising only when accepting inbound connections.
+        // Without an L2CAP listener, advertising makes neighbors repeatedly dial
+        // and get refused on backoff.
+        if self.config.advertise() && !self.config.accept_connections() {
+            info!(
+                adapter = %adapter,
+                "BLE advertising suppressed because accept_connections is false"
+            );
+        } else if self.config.advertise() {
             let bootstrap = crate::transport::ble::bootstrap::BleBootstrap::new(
                 listener_psm,
                 self.config.mtu(),

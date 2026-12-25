@@ -72,8 +72,9 @@ impl GatewayControlSocket {
 
         let listener = crate::utils::sockperm::bind(&socket_path)?;
 
-        // Set group ownership to 'fips' without following symlinks.
-        crate::utils::sockperm::lchown_to_fips_group(&socket_path);
+        // Open the socket to the 'fips' group only after lchown succeeds;
+        // without that group it stays owner-only (0700).
+        crate::utils::sockperm::grant_fips_group_access(&socket_path);
         if created_parent && let Some(parent) = socket_path.parent() {
             crate::utils::sockperm::lchown_to_fips_group(parent);
         }

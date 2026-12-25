@@ -18,6 +18,34 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+/// Write to stdout without panicking when the reader closes the pipe early.
+macro_rules! println {
+    () => { to_stdout(format_args!("\n")) };
+    ($($arg:tt)*) => { to_stdout(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
+/// Write to stderr without panicking on a broken pipe.
+macro_rules! eprintln {
+    () => { eprintln!("") };
+    ($($arg:tt)*) => {{
+        let _ = write_out(&mut std::io::stderr(), format_args!("{}\n", format_args!($($arg)*)));
+    }};
+}
+
+fn to_stdout(text: std::fmt::Arguments) {
+    if let Err(e) = write_out(&mut std::io::stdout(), text) {
+        eprintln!("error: cannot write to stdout: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn write_out(out: &mut impl Write, text: std::fmt::Arguments) -> std::io::Result<()> {
+    match out.write_fmt(text) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        other => other,
+    }
+}
+
 /// FIPS control client
 #[derive(Parser, Debug)]
 #[command(
