@@ -926,11 +926,7 @@ impl PacketBufferPool {
                 PACKET_BUFFER_JUMBO_POOL_LIMIT,
             )
         } else {
-            (
-                &self.inner,
-                &self.available,
-                PACKET_BUFFER_POOL_LIMIT,
-            )
+            (&self.inner, &self.available, PACKET_BUFFER_POOL_LIMIT)
         };
 
         let mut guard = inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -1116,13 +1112,18 @@ mod packet_buffer_pool_tests {
         for _ in 0..PACKET_BUFFER_JUMBO_POOL_LIMIT + 4 {
             pool.put(Vec::with_capacity(PACKET_BUFFER_MAX_RETAINED_CAPACITY + 1));
         }
-        assert_eq!(pool.jumbo_available.load(Relaxed), PACKET_BUFFER_JUMBO_POOL_LIMIT);
+        assert_eq!(
+            pool.jumbo_available.load(Relaxed),
+            PACKET_BUFFER_JUMBO_POOL_LIMIT
+        );
     }
 
     #[test]
     fn oversized_buffers_are_discarded() {
         let pool = PacketBufferPool::new();
-        pool.put(Vec::with_capacity(PACKET_BUFFER_MAX_RETAINED_JUMBO_CAPACITY + 1));
+        pool.put(Vec::with_capacity(
+            PACKET_BUFFER_MAX_RETAINED_JUMBO_CAPACITY + 1,
+        ));
         assert_eq!(pool.available.load(Relaxed), 0);
         assert_eq!(pool.jumbo_available.load(Relaxed), 0);
     }
