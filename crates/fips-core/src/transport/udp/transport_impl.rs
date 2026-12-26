@@ -82,7 +82,8 @@ impl Drop for UdpTransport {
     target_os = "linux",
     target_os = "macos",
     target_os = "ios",
-    target_os = "android"
+    target_os = "android",
+    target_os = "openbsd"
 ))]
 fn debug_udp_fmp_batch(
     stage: &'static str,
@@ -174,11 +175,14 @@ async fn udp_receive_loop(
         addr
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "openbsd"))]
     {
         const BATCH: usize = UDP_RECV_BATCH_SIZE;
         let packet_buf_size = mtu as usize + 100;
+        #[cfg(target_os = "linux")]
         let udp_gro_enabled = socket.udp_gro_enabled();
+        #[cfg(target_os = "openbsd")]
+        let udp_gro_enabled = false;
         let recv_buf_size = if udp_gro_enabled {
             UDP_GRO_RECV_BUFFER_SIZE
         } else {
@@ -468,7 +472,8 @@ async fn udp_receive_loop(
         target_os = "linux",
         target_os = "macos",
         target_os = "ios",
-        target_os = "android"
+        target_os = "android",
+        target_os = "openbsd"
     )))]
     {
         let recv_batch_size = UDP_RECV_BATCH_SIZE.min(64);
