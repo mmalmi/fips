@@ -26,7 +26,8 @@ use tracing::warn;
     target_os = "linux",
     target_os = "macos",
     target_os = "ios",
-    target_os = "android"
+    target_os = "android",
+    target_os = "openbsd"
 ))]
 const RECV_BATCH_SIZE: usize = super::UDP_RECV_BATCH_SIZE;
 

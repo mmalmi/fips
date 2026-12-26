@@ -25,7 +25,8 @@ pub(crate) trait UdpPayloadBatch {
             target_os = "linux",
             target_os = "macos",
             target_os = "ios",
-            target_os = "android"
+            target_os = "android",
+            target_os = "openbsd"
         ))
     ))]
     fn copy_payload_into(&self, index: usize, out: &mut Vec<u8>) {
@@ -73,7 +74,8 @@ impl UdpSendSnapshot {
         target_os = "linux",
         target_os = "macos",
         target_os = "ios",
-        target_os = "android"
+        target_os = "android",
+        target_os = "openbsd"
     ))]
     pub(crate) async fn send_payload_batch_to<B>(
         &self,
@@ -124,7 +126,8 @@ impl UdpSendSnapshot {
         target_os = "linux",
         target_os = "macos",
         target_os = "ios",
-        target_os = "android"
+        target_os = "android",
+        target_os = "openbsd"
     )))]
     pub(crate) async fn send_payload_batch_to<B>(
         &self,
@@ -144,7 +147,8 @@ impl UdpSendSnapshot {
             target_os = "linux",
             target_os = "macos",
             target_os = "ios",
-            target_os = "android"
+            target_os = "android",
+            target_os = "openbsd"
         ))
     ))]
     async fn send_payload_batch_portable_to<B>(&self, payloads: &B, remote_addr: SocketAddr) -> usize
