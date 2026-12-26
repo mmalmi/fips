@@ -452,7 +452,7 @@ fn record_udp_send_batch_tail_buckets(
 
 /// Record Linux UDP_GRO receives split back into FIPS datagrams by userspace.
 #[inline]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 pub(crate) fn record_udp_recv_gro_split(segments: usize, bytes: usize) {
     if !enabled() || segments == 0 || bytes == 0 {
         return;
@@ -464,7 +464,7 @@ pub(crate) fn record_udp_recv_gro_split(segments: usize, bytes: usize) {
 
 /// Record ordinary Linux UDP receives that do not need userspace GRO splitting.
 #[inline]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 pub(crate) fn record_udp_recv_plain_packet() {
     record_event(Event::UdpRecvPlainPackets);
 }
