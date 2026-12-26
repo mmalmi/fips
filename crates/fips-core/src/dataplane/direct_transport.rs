@@ -126,12 +126,13 @@ impl DataplaneDirectFspReassembly {
         if !self.is_complete() {
             return None;
         }
-        let mut payload = Vec::with_capacity(self.total_len);
+        let first = self.fragments.iter().flatten().next()?;
+        let mut payload = first.buffer.empty_with_same_pool(self.total_len);
         for fragment in self.fragments {
             let DataplaneDirectFspFragmentPayload { buffer, range } = fragment?;
             payload.extend_from_slice(&buffer.as_slice()[range]);
         }
-        (payload.len() == self.total_len).then_some(PacketBuffer::new(payload))
+        (payload.len() == self.total_len).then_some(payload)
     }
 }
 
