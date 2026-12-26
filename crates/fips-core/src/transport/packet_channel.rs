@@ -265,6 +265,19 @@ impl PacketBuffer {
         true
     }
 
+    pub(crate) fn empty_with_same_pool(&self, capacity: usize) -> Self {
+        let Some(pool) = self.pool.as_ref() else {
+            return Self::new(Vec::with_capacity(capacity));
+        };
+        let mut data = pool.take(capacity);
+        data.clear();
+        Self {
+            data,
+            start: 0,
+            pool: Some(pool.clone()),
+        }
+    }
+
     pub(crate) fn replace_visible_prefix(&mut self, remove_len: usize, prefix: &[u8]) -> bool {
         if remove_len > self.len() {
             return false;
@@ -442,6 +455,9 @@ const PACKET_BATCH_MAX_RETAINED_CAPACITY: usize = 256;
 const PACKET_BUFFER_POOL_LIMIT: usize = 4096;
 /// Avoid pinning oversized receive buffers in the hot-path pool.
 const PACKET_BUFFER_MAX_RETAINED_CAPACITY: usize = 16 * 1024;
+/// Retain whole-TSO/fragmentation buffers without letting them displace small buffers.
+const PACKET_BUFFER_MAX_RETAINED_JUMBO_CAPACITY: usize = 72 * 1024;
+const PACKET_BUFFER_JUMBO_POOL_LIMIT: usize = 64;
 
 /// Packet count at which the transport receive channel is visibly backlogged.
 ///
@@ -504,6 +520,8 @@ struct PacketBatchPool {
 pub(crate) struct PacketBufferPool {
     inner: Arc<Mutex<Vec<Vec<u8>>>>,
     available: Arc<AtomicUsize>,
+    jumbo_inner: Arc<Mutex<Vec<Vec<u8>>>>,
+    jumbo_available: Arc<AtomicUsize>,
 }
 
 #[derive(Debug)]
@@ -777,17 +795,24 @@ impl PacketBufferPool {
         Self {
             inner: Arc::new(Mutex::new(Vec::new())),
             available: Arc::new(AtomicUsize::new(0)),
+            jumbo_inner: Arc::new(Mutex::new(Vec::new())),
+            jumbo_available: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub(crate) fn take(&self, capacity: usize) -> Vec<u8> {
-        if self.available.load(Relaxed) > 0 {
+        let (inner, available) = if capacity > PACKET_BUFFER_MAX_RETAINED_CAPACITY {
+            (&self.jumbo_inner, &self.jumbo_available)
+        } else {
+            (&self.inner, &self.available)
+        };
+        if available.load(Relaxed) > 0 {
             let buffer = {
-                let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+                let mut guard = inner.lock().unwrap_or_else(|error| error.into_inner());
                 guard.pop()
             };
             if let Some(mut buffer) = buffer {
-                self.available.fetch_sub(1, Relaxed);
+                available.fetch_sub(1, Relaxed);
                 crate::perf_profile::record_event(
                     crate::perf_profile::Event::PacketBufferPoolReuse,
                 );
@@ -819,6 +844,7 @@ impl PacketBufferPool {
     fn put_iter<'a>(&self, packets: impl Iterator<Item = &'a mut PacketBuffer>) {
         let mut returned = 0usize;
         let mut discarded = 0usize;
+        let mut jumbo = Vec::new();
         let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let available_slots = PACKET_BUFFER_POOL_LIMIT.saturating_sub(guard.len());
         for packet in packets {
@@ -833,9 +859,15 @@ impl PacketBufferPool {
             packet.start = 0;
             let mut buffer = mem::take(&mut packet.data);
             buffer.clear();
-            if buffer.capacity() <= PACKET_BUFFER_MAX_RETAINED_CAPACITY
-                && returned < available_slots
-            {
+            if buffer.capacity() > PACKET_BUFFER_MAX_RETAINED_CAPACITY {
+                if buffer.capacity() <= PACKET_BUFFER_MAX_RETAINED_JUMBO_CAPACITY {
+                    jumbo.push(buffer);
+                } else {
+                    discarded += 1;
+                }
+                continue;
+            }
+            if returned < available_slots {
                 guard.push(buffer);
                 returned += 1;
             } else {
@@ -846,6 +878,26 @@ impl PacketBufferPool {
             self.available.fetch_add(returned, Relaxed);
         }
         drop(guard);
+        let mut jumbo_returned = 0usize;
+        if !jumbo.is_empty() {
+            let mut jguard = self
+                .jumbo_inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let slots = PACKET_BUFFER_JUMBO_POOL_LIMIT.saturating_sub(jguard.len());
+            for buffer in jumbo {
+                if jumbo_returned < slots {
+                    jguard.push(buffer);
+                    jumbo_returned += 1;
+                } else {
+                    discarded += 1;
+                }
+            }
+            if jumbo_returned > 0 {
+                self.jumbo_available.fetch_add(jumbo_returned, Relaxed);
+            }
+        }
+        let returned = returned + jumbo_returned;
         if returned > 0 {
             crate::perf_profile::record_event_count(
                 crate::perf_profile::Event::PacketBufferPoolReturn,
@@ -862,15 +914,29 @@ impl PacketBufferPool {
 
     fn put(&self, mut buffer: Vec<u8>) {
         buffer.clear();
-        if buffer.capacity() > PACKET_BUFFER_MAX_RETAINED_CAPACITY {
+        let capacity = buffer.capacity();
+        if capacity > PACKET_BUFFER_MAX_RETAINED_JUMBO_CAPACITY {
             crate::perf_profile::record_event(crate::perf_profile::Event::PacketBufferPoolDiscard);
             return;
         }
+        let (inner, available, limit) = if capacity > PACKET_BUFFER_MAX_RETAINED_CAPACITY {
+            (
+                &self.jumbo_inner,
+                &self.jumbo_available,
+                PACKET_BUFFER_JUMBO_POOL_LIMIT,
+            )
+        } else {
+            (
+                &self.inner,
+                &self.available,
+                PACKET_BUFFER_POOL_LIMIT,
+            )
+        };
 
-        let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if guard.len() < PACKET_BUFFER_POOL_LIMIT {
+        let mut guard = inner.lock().unwrap_or_else(|error| error.into_inner());
+        if guard.len() < limit {
             guard.push(buffer);
-            self.available.fetch_add(1, Relaxed);
+            available.fetch_add(1, Relaxed);
             crate::perf_profile::record_event(crate::perf_profile::Event::PacketBufferPoolReturn);
         } else {
             crate::perf_profile::record_event(crate::perf_profile::Event::PacketBufferPoolDiscard);
@@ -884,15 +950,22 @@ impl PacketBufferPool {
     fn put_batch(&self, packets: &mut [PacketBuffer]) {
         let mut returned = 0usize;
         let mut discarded = 0usize;
+        let mut jumbo = Vec::new();
         let mut guard = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         let available_slots = PACKET_BUFFER_POOL_LIMIT.saturating_sub(guard.len());
         for packet in packets {
             packet.start = 0;
             let mut buffer = mem::take(&mut packet.data);
             buffer.clear();
-            if buffer.capacity() <= PACKET_BUFFER_MAX_RETAINED_CAPACITY
-                && returned < available_slots
-            {
+            if buffer.capacity() > PACKET_BUFFER_MAX_RETAINED_CAPACITY {
+                if buffer.capacity() <= PACKET_BUFFER_MAX_RETAINED_JUMBO_CAPACITY {
+                    jumbo.push(buffer);
+                } else {
+                    discarded += 1;
+                }
+                continue;
+            }
+            if returned < available_slots {
                 guard.push(buffer);
                 returned += 1;
             } else {
@@ -903,6 +976,26 @@ impl PacketBufferPool {
             self.available.fetch_add(returned, Relaxed);
         }
         drop(guard);
+        let mut jumbo_returned = 0usize;
+        if !jumbo.is_empty() {
+            let mut jguard = self
+                .jumbo_inner
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let slots = PACKET_BUFFER_JUMBO_POOL_LIMIT.saturating_sub(jguard.len());
+            for buffer in jumbo {
+                if jumbo_returned < slots {
+                    jguard.push(buffer);
+                    jumbo_returned += 1;
+                } else {
+                    discarded += 1;
+                }
+            }
+            if jumbo_returned > 0 {
+                self.jumbo_available.fetch_add(jumbo_returned, Relaxed);
+            }
+        }
+        let returned = returned + jumbo_returned;
         if returned > 0 {
             crate::perf_profile::record_event_count(
                 crate::perf_profile::Event::PacketBufferPoolReturn,
@@ -993,3 +1086,53 @@ impl PendingPackets {
 }
 
 include!("packet_channel_io.rs");
+
+#[cfg(test)]
+mod packet_buffer_pool_tests {
+    use super::*;
+
+    #[test]
+    fn small_buffers_stay_in_small_pool() {
+        let pool = PacketBufferPool::new();
+        pool.put(Vec::with_capacity(PACKET_BUFFER_MAX_RETAINED_CAPACITY));
+        assert_eq!(pool.available.load(Relaxed), 1);
+        assert_eq!(pool.jumbo_available.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn jumbo_buffers_use_separate_pool() {
+        let pool = PacketBufferPool::new();
+        pool.put(Vec::with_capacity(PACKET_BUFFER_MAX_RETAINED_CAPACITY + 1));
+        assert_eq!(pool.available.load(Relaxed), 0);
+        assert_eq!(pool.jumbo_available.load(Relaxed), 1);
+        let buffer = pool.take(PACKET_BUFFER_MAX_RETAINED_CAPACITY + 1);
+        assert!(buffer.capacity() > PACKET_BUFFER_MAX_RETAINED_CAPACITY);
+        assert_eq!(pool.jumbo_available.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn jumbo_pool_is_bounded() {
+        let pool = PacketBufferPool::new();
+        for _ in 0..PACKET_BUFFER_JUMBO_POOL_LIMIT + 4 {
+            pool.put(Vec::with_capacity(PACKET_BUFFER_MAX_RETAINED_CAPACITY + 1));
+        }
+        assert_eq!(pool.jumbo_available.load(Relaxed), PACKET_BUFFER_JUMBO_POOL_LIMIT);
+    }
+
+    #[test]
+    fn oversized_buffers_are_discarded() {
+        let pool = PacketBufferPool::new();
+        pool.put(Vec::with_capacity(PACKET_BUFFER_MAX_RETAINED_JUMBO_CAPACITY + 1));
+        assert_eq!(pool.available.load(Relaxed), 0);
+        assert_eq!(pool.jumbo_available.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn jumbo_take_does_not_consume_small_buffer() {
+        let pool = PacketBufferPool::new();
+        pool.put(Vec::with_capacity(PACKET_BUFFER_MAX_RETAINED_CAPACITY));
+        let buffer = pool.take(PACKET_BUFFER_MAX_RETAINED_CAPACITY + 1);
+        assert!(buffer.capacity() > PACKET_BUFFER_MAX_RETAINED_CAPACITY);
+        assert_eq!(pool.available.load(Relaxed), 1);
+    }
+}
