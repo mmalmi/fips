@@ -420,7 +420,7 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 pub(crate) use platform::LinuxRecvBatchScratch;
 pub use platform::{AsyncUdpSocket, UdpRawSocket};
 

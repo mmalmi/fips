@@ -9,12 +9,12 @@ use tokio::io::unix::AsyncFd;
 /// Darwin sendmsg_x; 64 matches the macOS TUN read burst so a full tunnel
 /// burst can leave in one syscall without growing the stack frame as much
 /// as the Linux path.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "openbsd"))]
 const SEND_BATCH_SIZE: usize = 256;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
-    all(test, not(any(target_os = "linux", target_os = "android")))
+    all(test, not(any(target_os = "linux", target_os = "android", target_os = "openbsd")))
 ))]
 const SEND_BATCH_SIZE: usize = 64;
 #[cfg(target_os = "linux")]
@@ -75,15 +75,16 @@ const RECV_CMSG_BUF_SIZE: usize = unsafe { libc::CMSG_SPACE(std::mem::size_of::<
 /// Reusing this scratch buffer avoids re-zeroing and rebuilding ~32 KiB of
 /// stack-allocated `mmsghdr` / `sockaddr_storage` / `cmsg` arrays on every
 /// short batch or `WouldBlock` drain.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 struct LinuxRecvBatchStorage {
+    #[cfg(target_os = "linux")]
     cmsg_bufs: [std::mem::MaybeUninit<CmsgBuf<RECV_CMSG_BUF_SIZE>>; RECV_BATCH_SIZE],
     iovs: [std::mem::MaybeUninit<libc::iovec>; RECV_BATCH_SIZE],
     storages: [std::mem::MaybeUninit<libc::sockaddr_storage>; RECV_BATCH_SIZE],
     msgs: [std::mem::MaybeUninit<libc::mmsghdr>; RECV_BATCH_SIZE],
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 pub(crate) struct LinuxRecvBatchScratch {
     storage: Box<LinuxRecvBatchStorage>,
     initialized: usize,
@@ -95,14 +96,15 @@ pub(crate) struct LinuxRecvBatchScratch {
 // stable across moves of `LinuxRecvBatchScratch`. `iov_base` pointers are only
 // dereferenced synchronously inside `libc::recvmmsg` while `&mut [Vec<u8>]` is
 // exclusively borrowed.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 unsafe impl Send for LinuxRecvBatchScratch {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 impl LinuxRecvBatchScratch {
     pub(crate) fn new() -> Self {
         Self {
             storage: Box::new(LinuxRecvBatchStorage {
+                #[cfg(target_os = "linux")]
                 cmsg_bufs: [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE],
                 iovs: [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE],
                 storages: [const { std::mem::MaybeUninit::uninit() }; RECV_BATCH_SIZE],
@@ -218,15 +220,50 @@ unsafe fn parse_linux_recv_cmsgs(msg: &libc::msghdr) -> LinuxRecvCmsgs {
     parsed
 }
 
+#[cfg(target_os = "openbsd")]
+fn set_openbsd_buffer_size(
+    sock: &Socket,
+    is_recv: bool,
+    requested: usize,
+) -> std::io::Result<()> {
+    let mut size = requested;
+    loop {
+        let result = if is_recv {
+            sock.set_recv_buffer_size(size)
+        } else {
+            sock.set_send_buffer_size(size)
+        };
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENOBUFS) && size > 4096 =>
+            {
+                size = (size / 2).max(4096);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn configure_socket_buffer_sizes(
     sock: &Socket,
     recv_buf_size: usize,
     send_buf_size: usize,
 ) -> Result<(), TransportError> {
-    sock.set_recv_buffer_size(recv_buf_size)
-        .map_err(|e| TransportError::StartFailed(format!("set recv buffer: {}", e)))?;
-    sock.set_send_buffer_size(send_buf_size)
-        .map_err(|e| TransportError::StartFailed(format!("set send buffer: {}", e)))?;
+    #[cfg(target_os = "openbsd")]
+    {
+        set_openbsd_buffer_size(sock, true, recv_buf_size)
+            .map_err(|e| TransportError::StartFailed(format!("set recv buffer: {}", e)))?;
+        set_openbsd_buffer_size(sock, false, send_buf_size)
+            .map_err(|e| TransportError::StartFailed(format!("set send buffer: {}", e)))?;
+    }
+    #[cfg(not(target_os = "openbsd"))]
+    {
+        sock.set_recv_buffer_size(recv_buf_size)
+            .map_err(|e| TransportError::StartFailed(format!("set recv buffer: {}", e)))?;
+        sock.set_send_buffer_size(send_buf_size)
+            .map_err(|e| TransportError::StartFailed(format!("set send buffer: {}", e)))?;
+    }
 
     let actual_recv = sock
         .recv_buffer_size()
