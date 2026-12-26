@@ -14,7 +14,10 @@ const SEND_BATCH_SIZE: usize = 256;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
-    all(test, not(any(target_os = "linux", target_os = "android", target_os = "openbsd")))
+    all(
+        test,
+        not(any(target_os = "linux", target_os = "android", target_os = "openbsd"))
+    )
 ))]
 const SEND_BATCH_SIZE: usize = 64;
 #[cfg(target_os = "linux")]
@@ -221,11 +224,7 @@ unsafe fn parse_linux_recv_cmsgs(msg: &libc::msghdr) -> LinuxRecvCmsgs {
 }
 
 #[cfg(target_os = "openbsd")]
-fn set_openbsd_buffer_size(
-    sock: &Socket,
-    is_recv: bool,
-    requested: usize,
-) -> std::io::Result<()> {
+fn set_openbsd_buffer_size(sock: &Socket, is_recv: bool, requested: usize) -> std::io::Result<()> {
     let mut size = requested;
     loop {
         let result = if is_recv {
@@ -235,9 +234,7 @@ fn set_openbsd_buffer_size(
         };
         match result {
             Ok(()) => return Ok(()),
-            Err(error)
-                if error.raw_os_error() == Some(libc::ENOBUFS) && size > 4096 =>
-            {
+            Err(error) if error.raw_os_error() == Some(libc::ENOBUFS) && size > 4096 => {
                 size = (size / 2).max(4096);
             }
             Err(error) => return Err(error),
