@@ -94,15 +94,14 @@ impl UdpRawSocket {
         configure_socket_nonblocking(&sock)?;
 
         apply_darwin_udp_tuning(&sock, "udp-listen");
-        let bind_addr =
-            crate::transport::udp::underlay::bind_socket_to_interface(
-                &sock,
-                bind_addr,
-                bind_interface,
-            )
-            .map_err(|error| {
-                TransportError::StartFailed(format!("bind UDP socket to interface: {error}"))
-            })?;
+        let bind_addr = crate::transport::udp::underlay::bind_socket_to_interface(
+            &sock,
+            bind_addr,
+            bind_interface,
+        )
+        .map_err(|error| {
+            TransportError::StartFailed(format!("bind UDP socket to interface: {error}"))
+        })?;
 
         sock.bind(&bind_addr.into())
             .map_err(|error| TransportError::bind_failed(bind_addr, error))?;
@@ -144,15 +143,14 @@ impl UdpRawSocket {
 
         apply_darwin_udp_tuning(&sock, "udp-adopted");
         let local_addr = socket_local_addr(&sock)?;
-        let resolved_addr =
-            crate::transport::udp::underlay::bind_socket_to_interface(
-                &sock,
-                local_addr,
-                bind_interface,
-            )
-            .map_err(|error| {
-                TransportError::StartFailed(format!("bind UDP socket to interface: {error}"))
-            })?;
+        let resolved_addr = crate::transport::udp::underlay::bind_socket_to_interface(
+            &sock,
+            local_addr,
+            bind_interface,
+        )
+        .map_err(|error| {
+            TransportError::StartFailed(format!("bind UDP socket to interface: {error}"))
+        })?;
         if resolved_addr != local_addr && !local_addr.ip().is_unspecified() {
             return Err(TransportError::StartFailed(format!(
                 "adopted UDP socket bound to {local_addr} cannot be rebound to interface address {resolved_addr}"
