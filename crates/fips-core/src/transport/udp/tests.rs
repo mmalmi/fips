@@ -364,9 +364,9 @@ async fn adopted_rebind_apply_failure_rolls_back_live_socket_and_port() {
 #[cfg(unix)]
 #[tokio::test]
 async fn explicit_network_rebind_moves_configured_carrier_to_new_interface() {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "openbsd"))]
     const LOOPBACK_INTERFACE: &str = "lo0";
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "openbsd")))]
     const LOOPBACK_INTERFACE: &str = "lo";
 
     let (tx, _rx) = packet_channel(100);

@@ -15,7 +15,8 @@ mod stats;
     target_os = "android",
     target_os = "ios",
     target_os = "linux",
-    target_os = "macos"
+    target_os = "macos",
+    target_os = "openbsd"
 ))]
 pub(crate) mod underlay;
 use super::resolve::resolve_socket_addr_with_network;
@@ -67,17 +68,17 @@ const LINUX_UDP_RCVBUF_ERRORS_POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// priority/bulk lane contract at the packet channel boundary.
 pub(crate) const UDP_RECV_BATCH_SIZE: usize = 128;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 const UDP_GRO_RECV_BUFFER_SIZE: usize = u16::MAX as usize;
 
 include!("send.rs");
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 pub(crate) fn reset_recv_buffer(buffer: &mut Vec<u8>) {
     buffer.clear();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "openbsd"))]
 fn udp_gro_segment_count(len: usize, segment_size: usize) -> usize {
     if len == 0 || segment_size == 0 {
         0

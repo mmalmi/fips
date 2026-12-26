@@ -54,7 +54,7 @@ fn bind_traversal_udp_socket(
     bind_interface: Option<&str>,
     network: Option<&dyn crate::host_network::HostNetwork>,
 ) -> std::io::Result<std::net::UdpSocket> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "openbsd"))]
     {
         use socket2::{Domain, Protocol, Socket, Type};
 
@@ -65,7 +65,7 @@ fn bind_traversal_udp_socket(
         let _ = socket.set_reuse_address(true);
         let _ = socket.set_reuse_port(true);
         let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
-        crate::transport::udp::underlay::bind_socket_to_interface(
+        let bind_addr = crate::transport::udp::underlay::bind_socket_to_interface(
             &socket,
             bind_addr,
             bind_interface,
@@ -75,7 +75,7 @@ fn bind_traversal_udp_socket(
         socket.set_nonblocking(true)?;
         Ok(socket)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "openbsd")))]
     {
         let _ = bind_interface;
         let socket = std::net::UdpSocket::bind(("0.0.0.0", 0))?;
