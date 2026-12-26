@@ -950,7 +950,8 @@ impl PacketBatch {
         target_os = "linux",
         target_os = "macos",
         target_os = "ios",
-        target_os = "android"
+        target_os = "android",
+        target_os = "openbsd"
     ))]
     pub(crate) fn as_slice(&self) -> &[ReceivedPacket] {
         &self.packets
