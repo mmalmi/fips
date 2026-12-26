@@ -106,6 +106,58 @@
             }
         }
 
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "openbsd"
+        )))]
+        pub async fn recv_buf_from(
+            &self,
+            buf: &mut Vec<u8>,
+        ) -> Result<(usize, SocketAddr), TransportError> {
+            let cap = buf.capacity();
+            buf.clear();
+            buf.resize(cap, 0);
+            match self.recv_from(buf.as_mut_slice()).await {
+                Ok((len, addr, _, _)) => {
+                    buf.truncate(len);
+                    Ok((len, addr))
+                }
+                Err(error) => {
+                    buf.clear();
+                    Err(error)
+                }
+            }
+        }
+
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "openbsd"
+        )))]
+        pub fn try_recv_buf_from(
+            &self,
+            buf: &mut Vec<u8>,
+        ) -> std::io::Result<(usize, SocketAddr)> {
+            let cap = buf.capacity();
+            buf.clear();
+            buf.resize(cap, 0);
+            match self.inner.get_ref().recv_from(buf.as_mut_slice()) {
+                Ok((len, addr, _, _)) => {
+                    buf.truncate(len);
+                    Ok((len, addr))
+                }
+                Err(error) => {
+                    buf.clear();
+                    Err(error)
+                }
+            }
+        }
+
         /// Drain up to `RECV_BATCH_SIZE` datagrams from the kernel via
         /// `recvmmsg` (Linux), `recvmsg_x` (macOS), or nonblocking `recvmsg`
         /// calls sharing one readiness turn (iOS/Android). Returns
@@ -115,9 +167,10 @@
             target_os = "linux",
             target_os = "macos",
             target_os = "ios",
-            target_os = "android"
+            target_os = "android",
+            target_os = "openbsd"
         ))]
-        #[cfg_attr(all(target_os = "linux", not(test)), allow(dead_code))]
+        #[cfg_attr(all(any(target_os = "linux", target_os = "openbsd"), not(test)), allow(dead_code))]
         pub async fn recv_batch(
             &self,
             bufs: &mut [Vec<u8>],
@@ -160,7 +213,7 @@
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "openbsd"))]
         pub(crate) async fn recv_batch_with_scratch(
             &self,
             bufs: &mut [Vec<u8>],
@@ -194,7 +247,10 @@
                         {
                             // Linux nonblocking `recvmmsg(..., flags=0)` only returns
                             // fewer than `n` datagrams after observing EAGAIN, so the
-                            // receive queue is already drained.
+                            // receive queue is already drained. OpenBSD keeps readiness
+                            // so datagrams arriving during batch processing are drained
+                            // without an extra kqueue wait/wakeup.
+                            #[cfg(not(target_os = "openbsd"))]
                             guard.clear_ready();
                         }
                         return Ok(result);
@@ -207,7 +263,13 @@
 
         /// Push same-destination datagrams to the kernel in batches without
         /// building a per-packet address tuple batch first.
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", target_os = "android"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "android",
+            target_os = "openbsd"
+        ))]
         pub async fn send_batch_to<B>(
             &self,
             payloads: &B,
@@ -274,7 +336,7 @@
     /// Convert a raw kernel-populated `sockaddr_storage` prefix of length `len`
     /// to `std::net::SocketAddr` without requiring trailing unused bytes to be
     /// initialized.
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, target_os = "linux", target_os = "openbsd"))]
     unsafe fn sockaddr_from_raw(
         storage: *const libc::sockaddr_storage,
         len: libc::socklen_t,
