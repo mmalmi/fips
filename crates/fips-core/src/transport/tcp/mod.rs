@@ -22,10 +22,12 @@
 //! No additional framing overhead — packets are written directly to the TCP
 //! stream and the receiver uses phase- and direct-transport-aware sizes.
 
+mod dial;
 pub mod stats;
 pub mod stream;
 mod tasks;
 
+use dial::{DialBudget, connect_to_any_addr};
 use stream::{DEFAULT_FRAME_COMPLETION_TIMEOUT, validate_stream_record};
 use tasks::{AcceptConfig, TcpReceiveContext, accept_loop, tcp_receive_loop};
 
@@ -335,6 +337,35 @@ impl TcpTransport {
         data: &[u8],
         send_timeout: Duration,
     ) -> Result<usize, TransportError> {
+        self.send_record(addr, data, send_timeout, true).await
+    }
+
+    /// Send on a pooled connection only. Never resolve or dial from the node.
+    pub(crate) async fn send_existing(
+        &self,
+        addr: &TransportAddr,
+        data: &[u8],
+    ) -> Result<usize, TransportError> {
+        self.send_existing_with_timeout(addr, data, TCP_SEND_TIMEOUT)
+            .await
+    }
+
+    pub(crate) async fn send_existing_with_timeout(
+        &self,
+        addr: &TransportAddr,
+        data: &[u8],
+        send_timeout: Duration,
+    ) -> Result<usize, TransportError> {
+        self.send_record(addr, data, send_timeout, false).await
+    }
+
+    async fn send_record(
+        &self,
+        addr: &TransportAddr,
+        data: &[u8],
+        send_timeout: Duration,
+        allow_connect: bool,
+    ) -> Result<usize, TransportError> {
         if !self.state.is_operational() {
             return Err(TransportError::NotStarted);
         }
@@ -349,19 +380,36 @@ impl TcpTransport {
 
         // Get or create connection
         let io = {
-            let pool = lock_pool(&self.pool);
-            pool.get(addr).map(|connection| connection.io.clone())
+            let mut pool = lock_pool(&self.pool);
+            match pool.get(addr) {
+                Some(connection) if !connection.io.is_closed() => {
+                    if !allow_connect {
+                        self.cancel_competing_dial(addr);
+                    }
+                    Some(connection.io.clone())
+                }
+                _ if !allow_connect => {
+                    // Only a miss or closed generation needs promotion.
+                    if self.poll_connecting(&mut pool, addr) == ConnectionState::Connected {
+                        pool.get(addr).map(|connection| connection.io.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
         };
 
         let io = match io {
-            Some(io) if !io.is_closed() => io,
-            None => {
-                // Connect-on-send
-                tokio::time::timeout_at(deadline, self.connect(addr))
-                    .await
-                    .map_err(|_| TransportError::Timeout)??
+            Some(io) => io,
+            _ if !allow_connect => {
+                self.stats.record_send_error();
+                return Err(TransportError::SendFailed(
+                    "no existing TCP connection".into(),
+                ));
             }
-            Some(_) => tokio::time::timeout_at(deadline, self.connect(addr))
+
+            _ => tokio::time::timeout_at(deadline, self.connect(addr))
                 .await
                 .map_err(|_| TransportError::Timeout)??,
         };
@@ -420,7 +468,7 @@ impl TcpTransport {
 
         let stream = match connect_to_any_addr(
             &socket_addrs,
-            timeout_ms,
+            DialBudget::PerAddress(Duration::from_millis(timeout_ms)),
             self.host_network.as_deref(),
         )
         .await
@@ -539,9 +587,8 @@ impl TcpTransport {
 
     /// Initiate a non-blocking connection to a remote address.
     ///
-    /// Spawns a background task that performs TCP connect with timeout,
-    /// configures socket options, and makes the connection available for
-    /// `send_async()` once the task completes successfully.
+    /// DNS and all candidate addresses share one connect timeout, starting
+    /// when the slot is reserved. Polling a finished failure frees the slot.
     ///
     /// Poll `connection_state_sync()` to check progress.
     pub async fn connect_async(&self, addr: &TransportAddr) -> Result<(), TransportError> {
@@ -568,8 +615,6 @@ impl TcpTransport {
             }
         }
 
-        let socket_addrs =
-            resolve_socket_addrs_with_network(addr, self.host_network.as_deref()).await?;
         let timeout_ms = self.config.connect_timeout_ms();
         let config = self.config.clone();
         let transport_id = self.transport_id;
@@ -598,30 +643,41 @@ impl TcpTransport {
         }
 
         let host_network = self.host_network.clone();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let task = tokio::spawn(async move {
-            let stream =
-                match connect_to_any_addr(&socket_addrs, timeout_ms, host_network.as_deref()).await
-                {
-                    Ok(stream) => stream,
-                    Err(error @ TransportError::ConnectionRefused) => {
-                        debug!(
-                            transport_id = %transport_id,
-                            remote_addr = %remote_addr,
-                            error = %error,
-                            "Background TCP connect refused"
-                        );
-                        return Err(error);
-                    }
-                    Err(error @ TransportError::Timeout) => {
-                        debug!(
-                            transport_id = %transport_id,
-                            remote_addr = %remote_addr,
-                            "Background TCP connect timed out"
-                        );
-                        return Err(error);
-                    }
-                    Err(error) => return Err(error),
-                };
+            let addresses = tokio::time::timeout_at(
+                deadline,
+                resolve_socket_addrs_with_network(&remote_addr, host_network.as_deref()),
+            )
+            .await
+            .map_err(|_| TransportError::Timeout)??;
+            let stream = match connect_to_any_addr(
+                &addresses,
+                DialBudget::Until(deadline),
+                host_network.as_deref(),
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(error @ TransportError::ConnectionRefused) => {
+                    debug!(
+                        transport_id = %transport_id,
+                        remote_addr = %remote_addr,
+                        error = %error,
+                        "Background TCP connect refused"
+                    );
+                    return Err(error);
+                }
+                Err(error @ TransportError::Timeout) => {
+                    debug!(
+                        transport_id = %transport_id,
+                        remote_addr = %remote_addr,
+                        "Background TCP connect timed out"
+                    );
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
 
             // Configure socket options via socket2
             let std_stream = stream
@@ -642,6 +698,15 @@ impl TcpTransport {
         Ok(())
     }
 
+    // Called with the established pool locked so a replacement cannot race cleanup.
+    fn cancel_competing_dial(&self, addr: &TransportAddr) {
+        if let Some(mut connecting) = try_lock_pool(&self.connecting)
+            && let Some(entry) = connecting.remove(addr)
+        {
+            entry.task.abort();
+        }
+    }
+
     /// Query the state of a connection to a remote address.
     ///
     /// Checks both established and connecting pools. If a background
@@ -660,15 +725,18 @@ impl TcpTransport {
             .get(addr)
             .is_some_and(|connection| !connection.io.is_closed())
         {
-            if let Some(mut connecting) = try_lock_pool(&self.connecting)
-                && let Some(entry) = connecting.remove(addr)
-            {
-                entry.task.abort();
-            }
+            self.cancel_competing_dial(addr);
             return ConnectionState::Connected;
         }
 
-        // Check connecting pool
+        self.poll_connecting(&mut pool, addr)
+    }
+
+    fn poll_connecting(
+        &self,
+        pool: &mut HashMap<TransportAddr, TcpConnection>,
+        addr: &TransportAddr,
+    ) -> ConnectionState {
         let mut connecting = match try_lock_pool(&self.connecting) {
             Some(c) => c,
             None => return ConnectionState::Connecting,
@@ -695,7 +763,7 @@ impl TcpTransport {
         // Since the task is finished, we can safely poll it.
         match task.now_or_never() {
             Some(Ok(Ok(stream))) => {
-                self.promote_connection_in_pool(&mut pool, addr, stream);
+                self.promote_connection_in_pool(pool, addr, stream);
                 ConnectionState::Connected
             }
             Some(Ok(Err(e))) => ConnectionState::Failed(format!("{}", e)),
@@ -826,42 +894,6 @@ impl Transport for TcpTransport {
 // ============================================================================
 // Socket Configuration Helpers
 // ============================================================================
-
-async fn connect_to_any_addr(
-    socket_addrs: &[SocketAddr],
-    timeout_ms: u64,
-    host_network: Option<&dyn crate::host_network::HostNetwork>,
-) -> Result<TcpStream, TransportError> {
-    let mut last_error = None;
-    for socket_addr in socket_addrs {
-        match tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            crate::host_network::connect_tcp(host_network, *socket_addr),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(error)) => {
-                trace!(
-                    remote_addr = %socket_addr,
-                    error = %error,
-                    "TCP connect candidate failed"
-                );
-                last_error = Some(TransportError::ConnectionRefused);
-            }
-            Err(_) => {
-                trace!(
-                    remote_addr = %socket_addr,
-                    timeout_ms,
-                    "TCP connect candidate timed out"
-                );
-                last_error = Some(TransportError::Timeout);
-            }
-        }
-    }
-    Err(last_error
-        .unwrap_or_else(|| TransportError::InvalidAddress("no TCP addresses to dial".to_string())))
-}
 
 /// Configure a TCP socket with the transport's settings.
 fn configure_socket(
